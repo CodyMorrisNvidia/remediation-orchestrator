@@ -15,45 +15,36 @@ import (
 // failure. extraModuleConfig is appended to the -module-config file, so a
 // binary that links more modules can document their tables too.
 func Run(extraModuleConfig string) {
-	outJSON := flag.String("out-json", "", "output JSON file")
-	outDocsDir := flag.String("out-docs-dir", "", "output directory for generated MDX pages")
-	starlarkSpec := flag.String("starlark-spec", "", "vendored Starlark spec.md file")
+	outJSON := flag.String("out-json", "", "optional output JSON file of the reference data")
+	outDocsDir := flag.String("out-docs-dir", "", "output directory for generated Fern MDX pages")
 	moduleConfig := flag.String("module-config", "", "Remediation Orchestrator module TOML config for static module docs")
 	flag.Parse()
 
-	if *outJSON == "" {
-		exitf("-out-json is required")
-	}
 	if *outDocsDir == "" {
 		exitf("-out-docs-dir is required")
 	}
-	if *starlarkSpec == "" {
-		exitf("-starlark-spec is required")
-	}
-
-	specData, err := os.ReadFile(*starlarkSpec)
-	if err != nil {
-		exitf("read Starlark spec: %v", err)
-	}
-
 	var moduleConfigData []byte
 	if *moduleConfig != "" {
+		var err error
 		moduleConfigData, err = os.ReadFile(*moduleConfig)
 		if err != nil {
 			exitf("read module config: %v", err)
 		}
 	}
 
-	ref, err := starlarkreference.Generate(starlarkreference.ParseSpecDocs(specData), string(moduleConfigData)+"\n"+extraModuleConfig)
+	ref, err := starlarkreference.Generate(string(moduleConfigData) + "\n" + extraModuleConfig)
 	if err != nil {
 		exitf("%v", err)
 	}
 
-	if err := starlarkreference.WriteJSON(*outJSON, ref); err != nil {
-		exitf("%v", err)
-	}
 	if err := starlarkreference.WritePages(*outDocsDir, ref); err != nil {
 		exitf("%v", err)
+	}
+	// WritePages replaces the directory, so the data goes in afterward.
+	if *outJSON != "" {
+		if err := starlarkreference.WriteJSON(*outJSON, ref); err != nil {
+			exitf("%v", err)
+		}
 	}
 }
 

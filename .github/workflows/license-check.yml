@@ -92,7 +92,6 @@ jobs:
           "${RUNNER_TEMP}/bazelisk" run @rules_go//go -- mod download $(cat .licensecheck/go-modules.txt)
           "${RUNNER_TEMP}/bazelisk" run @rules_go//go -- mod verify
           "${RUNNER_TEMP}/bazelisk" run -- @pnpm --dir "${GITHUB_WORKSPACE}" install --frozen-lockfile
-          "${RUNNER_TEMP}/bazelisk" run -- @pnpm --dir "${GITHUB_WORKSPACE}/docs" install --frozen-lockfile
 
       - name: Install Trivy
         env:

@@ -1,9 +1,7 @@
 ---
-sidebar_position: 7
+title: "Handling Files"
 description: Store and exchange files with Remediation Orchestrator
 ---
-
-# Handling Files
 
 Starlark scripts move files through Remediation Orchestrator as small `File` references, not as
 bytes. Modules stream contents only inside Temporal activities; never put file

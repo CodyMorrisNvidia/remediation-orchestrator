@@ -1,9 +1,7 @@
 ---
-sidebar_position: 10
+title: "Deploying Scripts from CI"
 description: Set up a script repository whose GitLab CI validates, plans, and deploys tenant bundles with maestroctl
 ---
-
-# Deploying Scripts from CI
 
 This guide sets up a script repository for one or more Remediation Orchestrator deployments.
 Each tenant's scripts live in their own directory, and GitLab CI turns them
@@ -334,8 +332,7 @@ command for each one. A tunnel that is not ready within 30 seconds is left
 out, so `maestroctl` fails only that deployment's tenants and still runs
 the rest. Without Teleport deployments it runs the command unchanged.
 
-<details>
-<summary><code>ci/with-teleport-app.sh</code></summary>
+<Accordion title="ci/with-teleport-app.sh">
 
 ```sh
 #!/bin/sh
@@ -448,7 +445,7 @@ fi
 "$@"
 ```
 
-</details>
+</Accordion>
 
 ### 6.2 install-maestroctl.sh
 
@@ -459,8 +456,7 @@ publishes `maestroctl-linux-amd64`, `maestroctl-darwin-arm64`, and a
 update them together with the release URL. If your release location needs
 authentication, add the header to the `curl` call.
 
-<details>
-<summary><code>ci/install-maestroctl.sh</code></summary>
+<Accordion title="ci/install-maestroctl.sh">
 
 ```sh
 #!/bin/sh
@@ -500,7 +496,7 @@ if [ "${actual_sha256}" != "${expected_sha256}" ]; then
 fi
 chmod +x "${destination}"
 ```
-</details>
+</Accordion>
 
 ### 6.3 install-tbot.sh
 
@@ -511,8 +507,7 @@ extracts `tbot` from it. Teleport publishes the archive at
 checksum at the same URL with `.sha256` appended. If you download it from a
 mirror that needs authentication, add the header to the `curl` call.
 
-<details>
-<summary><code>ci/install-tbot.sh</code></summary>
+<Accordion title="ci/install-tbot.sh">
 
 ```sh
 #!/bin/sh
@@ -534,7 +529,7 @@ mkdir -p "$(dirname "${destination}")"
 tar -xzf "${archive}" -O teleport/tbot >"${destination}"
 chmod +x "${destination}"
 ```
-</details>
+</Accordion>
 
 ## 7. Add the pipeline
 
@@ -542,8 +537,7 @@ Add this `.gitlab-ci.yml` at the repository root. Replace the example values in
 `variables`, the plan and deploy client IDs, and for Teleport the join tokens
 and the `aud` of `TBOT_GITLAB_JWT`.
 
-<details>
-<summary><code>.gitlab-ci.yml</code></summary>
+<Accordion title=".gitlab-ci.yml">
 
 ```yaml
 stages:
@@ -695,7 +689,7 @@ deploy:
       - results/
       - tbot.log
 ```
-</details>
+</Accordion>
 
 ## 8. Check it end to end
 

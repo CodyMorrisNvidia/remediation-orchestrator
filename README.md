@@ -122,17 +122,19 @@ To build without starting the service, or run the repository's tests:
 
 ```sh
 bazelisk build //cmd/maestro
-bazelisk test -- //... -//docs:docusaurus_test
+bazelisk test -- //...
 ```
 
-The Documentation workflow builds the site and generated API, Starlark, and Helm
-references with GitHub Pages routing. To check the documentation locally:
+The documentation is a Fern site: `fern/` holds the configuration and `docs/docs/` the pages.
+The API, Starlark, and Helm references are generated and committed. After changing
+what they document, refresh them and check the site:
 
 ```sh
-bazelisk build //docs:build
+bazelisk run //docs:sync
+cd fern && fern check
 ```
 
-See [Pages setup](.github/PAGES.md) for publishing and custom-domain configuration.
+See [docs/README.md](docs/README.md) for the full checks and previewing the site.
 The independent Helm module has its own CI workflow. Root `//...` does not
 cover it.
 
@@ -169,14 +171,14 @@ cd helm
 bazelisk test //...
 ```
 
-The [Docusaurus site sources](docs/) publish the Helm landing page, the guides under
+The [Fern site sources](docs/) publish the Helm landing page, the guides under
 `helm/docs/`, the root design, Bazel and validation guides, and both chart READMEs
-under `/docs/deployment/helm/`, with the landing page at
-`/docs/deployment/helm/index`. To build the site locally, run this
-from the repository root:
+under `deployment/helm/`, with the landing page at
+`deployment/helm/index`. After changing those guides, refresh the generated
+pages from the repository root:
 
 ```sh
-bazelisk build //docs:build
+bazelisk run //docs:sync
 ```
 
 ## Usage

@@ -16,3 +16,6 @@ sdk/htmlutil/templates/table.html
 
 # The NICo REST generator owns this catalog's deterministic JSON formatting.
 modules/nico/rest/gen/catalog_generated.json
+
+# Copied from sdk/docserver/swagger_docs.json by `bazel run //docs:sync`; CI compares it byte-for-byte.
+fern/apis/rest/openapi/openapi.json

@@ -1,12 +1,7 @@
 ---
-sidebar_label: Platform SLOs
-sidebar_position: 1
+title: "Remediation Orchestrator Platform SLOs"
 description: SLOs for the Remediation Orchestrator platform itself, owned by the operator team running it
 ---
-
-# Remediation Orchestrator Platform SLOs
-
-<a id="maestro-platform-slos"></a>
 
 These signals cover the health of the Remediation Orchestrator database, Temporal runtime, and API. They are the responsibility of the operator team running the Remediation Orchestrator deployment, not the Remediation Orchestrator engineering team.
 
@@ -30,8 +25,6 @@ Temporal is the durable execution runtime for all Remediation Orchestrator workf
 The Temporal UI is proxied through Remediation Orchestrator at `/temporal/`. If it is unreachable, operators lose visibility into running workflows.
 
 Monitor the Temporal host key metrics such as CPU, memory, and I/O etc. Any of these directly slows workflow task dispatch and history.
-
-<a id="maestro-api-and-operator-tooling"></a>
 
 ## Remediation Orchestrator API and Operator Tooling
 

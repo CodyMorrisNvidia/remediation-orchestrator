@@ -1,11 +1,6 @@
 ---
-sidebar_label: Using Agents
-sidebar_position: 5
+title: "Using the Remediation Orchestrator Agent"
 ---
-
-# Using the Remediation Orchestrator Agent
-
-<a id="using-the-maestro-agent"></a>
 
 ## What Are Agents?
 

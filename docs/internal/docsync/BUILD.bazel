@@ -1,0 +1,21 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+load("@rules_go//go:def.bzl", "go_library")
+load("//rules/go:defs.bzl", "go_test")
+
+go_library(
+    name = "docsync",
+    srcs = [
+        "openapi.go",
+        "sync.go",
+    ],
+    importpath = "github.com/dsx-ai-factory/remediation-orchestrator/docs/internal/docsync",
+    visibility = ["//docs:__subpackages__"],
+)
+
+go_test(
+    name = "docsync_test",
+    srcs = ["sync_test.go"],
+    embed = [":docsync"],
+)

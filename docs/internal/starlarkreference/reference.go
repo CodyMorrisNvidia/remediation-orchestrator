@@ -21,32 +21,12 @@ import (
 
 type Reference struct {
 	SchemaVersion  int                      `json:"schemaVersion"`
-	Language       LanguageReference        `json:"language"`
 	CoreModules    []scriptrt.StarModuleDoc `json:"coreModules"`
 	MaestroModules []scriptrt.StarModuleDoc `json:"maestroModules"`
 	MaestroGlobals scriptrt.StarModuleDoc   `json:"maestroGlobals"`
 }
 
-type LanguageReference struct {
-	Constants []LanguageSymbol `json:"constants"`
-	Functions []LanguageSymbol `json:"functions"`
-	Types     []LanguageType   `json:"types"`
-}
-
-type LanguageSymbol struct {
-	Name        string `json:"name"`
-	Type        string `json:"type,omitempty"`
-	Signature   string `json:"signature,omitempty"`
-	Description string `json:"description"`
-}
-
-type LanguageType struct {
-	Name        string           `json:"name"`
-	Description string           `json:"description"`
-	Methods     []LanguageSymbol `json:"methods"`
-}
-
-func Generate(specDocs SpecDocs, moduleConfigTOML ...string) (*Reference, error) {
+func Generate(moduleConfigTOML ...string) (*Reference, error) {
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	rt := scriptrt.NewRuntime(logger)
 
@@ -114,8 +94,7 @@ func Generate(specDocs SpecDocs, moduleConfigTOML ...string) (*Reference, error)
 	sortModuleDoc(maestroGlobals)
 
 	return &Reference{
-		SchemaVersion:  2,
-		Language:       languageReference(specDocs),
+		SchemaVersion:  3,
 		CoreModules:    coreModules,
 		MaestroModules: maestroModules,
 		MaestroGlobals: *maestroGlobals,

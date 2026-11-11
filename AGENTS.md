@@ -29,7 +29,7 @@ Remediation Orchestrator manages automated diagnostic and remediation workflows 
 - Commit messages and PR titles must follow Conventional Commits.
 - After adding files or changing imports, run `bazel run //tools/gazelle`.
 - Use `bazel run //tools/format` when formatting or import cleanup is required. Follow neighboring code and the repository's formatters.
-- Run tests for the code you changed, for example `bazel test //modules/slurm/...`. For broad changes, follow CI's test scope with `bazel test -- //... -//docs:docusaurus_test`. Build documentation changes with `bazel build //docs:build`.
+- Run tests for the code you changed, for example `bazel test //modules/slurm/...`. For broad changes, follow CI's test scope with `bazel test -- //...`. Bazel generates documentation but does not build the site: for documentation changes, run `bazel run //docs:sync`, then `fern check` in `fern/`.
 - Root `//...` excludes the independent `helm/` module. Follow [helm/VALIDATION.md](helm/VALIDATION.md) for Helm checks. Some integration tests need Docker or external services; state which checks you ran and which you could not run.
 
 ### Contribution scope
