@@ -84,14 +84,16 @@ Detailed usage is covered below:
 
 ### 2. HTTP (`http`)
 
-Use `http` when the bytes live at a URL or must be posted as multipart form
-data. Prefer `http.file` / `http.upload` over `http.get` response bodies for
-anything that may be large.
+Use `http.file` when bytes live at a URL. `http.upload` sends one File as a
+multipart POST and buffers the encoded body inside the activity. For large
+uploads, or ordered parts containing both text and Files, pass a list of
+`http.part` values as `body` to `http.post`, `post_result`, `put` or `patch`.
 
 | API | Role |
 | --- | --- |
 | `http.file(url, name="", auth="")` | Build a `File` that streams an authenticated GET when an activity opens it. The bearer token is minted at open time and never enters workflow history. |
-| `http.upload(url, file, field="file", headers={}, auth="")` | POST a `File` as `multipart/form-data`. The activity opens and streams the file. |
+| `http.part(name, text=None, file=None, content_type="")` | Describe one literal text or known-size File part. Pass a list or tuple of parts as the request body; Files stream inside the activity. |
+| `http.upload(url, file, field="file", headers={}, auth="")` | Send one File as a multipart POST, buffering the encoded body inside the activity. |
 
 ```starlark
 artifact = http.file(
@@ -113,7 +115,55 @@ for the profile configuration.
 
 `http.get` / `post` / `put` / `patch` return a response body as a string. That
 is fine for small JSON or status payloads; do not use it for logs, archives, or
-binaries.
+binaries. Responses also expose `status_code` and `retry_after`. Response bodies
+are recorded in workflow history and can contain secrets; do not log them.
+The response body limit is 32 MiB.
+
+#### Stream multipart uploads
+
+For a large upload or ordered text and File parts, pass a list or tuple of
+`http.part` values as `body`. Supply exactly one of `text` or `file` per part;
+`text=""` is a valid empty part. Text stays literal, without secret interpolation
+or JSON inference. Its default Content-Type is `text/plain`; a File defaults to
+`application/octet-stream` and uses the File's name as the filename. Part order
+and repeated names are preserved. A string request body remains raw text,
+while even a single-part sequence uses multipart framing.
+
+Files must have a positive known `size`; `objectstore.get_file` supplies one,
+while `http.file` does not discover a size. Empty and unknown-size Files are
+not supported.
+
+This fragment belongs inside an existing workflow with `http` and
+`objectstore` enabled:
+
+```starlark
+artifact = objectstore.get_file(object_path)
+body = [
+    http.part("metadata", text=json.encode({"kind": "diagnostic"}), content_type="application/json"),
+    http.part("artifact", file=artifact),
+]
+response = http.post(
+    "https://intake.example.com/upload",
+    body=body,
+    auth="intake-service",
+    retry=http.retry_policy(maximum_attempts=1),
+)
+```
+
+The request streams File bytes and generates its multipart boundary and exact
+Content-Length. Leave the request's `content_type` at its default and do not
+supply framing headers. Literal part text and responses enter workflow history;
+keep secret values out of them.
+
+The HTTP module's timeout defaults to two minutes and covers the whole upload
+and response. Ask your operator to configure enough time for the file size and
+connection. The explicit one-attempt policy avoids automatic resubmission;
+the default retry policy can send the upload again after a transport failure.
+A missing response does not prove the server rejected the upload.
+
+A 301, 302 or 303 may turn the request into a bodyless GET. A 307 or 308 is
+returned without following it because the client cannot replay the stream.
+Authenticated redirects must also satisfy the OAuth profile's URL allowlist.
 
 ### 3. Host I/O (`ssh`)
 

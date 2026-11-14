@@ -18,6 +18,7 @@ import (
 	"go.temporal.io/sdk/workflow"
 	"google.golang.org/protobuf/types/known/durationpb"
 
+	"github.com/dsx-ai-factory/remediation-orchestrator/sdk/scriptrt"
 	"github.com/dsx-ai-factory/remediation-orchestrator/sdk/temporalutil"
 )
 
@@ -48,6 +49,31 @@ func TestHTTPDefaultRetryPolicyReplaysLegacyHistory(t *testing.T) {
 		httpLegacyRetryHistory(t, workflowName, taskQueue),
 	); err != nil {
 		t.Fatalf("replaying HTTP history recorded before configurable retry policies: %v", err)
+	}
+}
+
+func TestHTTPStarlarkPostReplaysLegacyHistory(t *testing.T) {
+	const workflowName = "http-legacy-starlark-post"
+	m := &Module{postFn: temporalutil.NewExecuteActivityFunc[requestActivityArgs, Response]("http", "post", nil, temporalutil.Timeout{
+		StartToClose: 150 * time.Second, ScheduleToClose: 4 * time.Minute,
+	})}
+	rt := scriptrt.NewRuntimeWithModules(slogt.New(t), scriptrt.NewModules(scriptrt.WithModule("http", m)))
+	replayer := worker.NewWorkflowReplayer()
+	replayer.RegisterWorkflowWithOptions(func(ctx workflow.Context) error {
+		session, err := rt.LoadScript(&scriptrt.Script{Name: "legacy.star", Contents: `def run():
+    return http.post("https://example.invalid/tickets", body = "{}")`}, scriptrt.WithWorkflowContext(ctx))
+		if err != nil {
+			return err
+		}
+		fn, err := session.GetGlobal("run")
+		if err != nil {
+			return err
+		}
+		_, err = session.Execute(fn, &scriptrt.Args{}, scriptrt.WithTemporalThreadModifier(ctx))
+		return err
+	}, workflow.RegisterOptions{Name: workflowName})
+	if err := replayer.ReplayWorkflowHistory(temporallog.NewStructuredLogger(slogt.New(t)), httpLegacyRetryHistory(t, workflowName, "http-replay")); err != nil {
+		t.Fatalf("replaying legacy string POST through the public binding: %v", err)
 	}
 }
 

@@ -39,8 +39,7 @@ type Response struct {
 }
 
 // RaiseForStatus returns an error unless the status code is 2xx. The error
-// includes only the status code: response bodies and headers can carry
-// credentials or other secrets, so they must never end up in error text.
+// includes only the status code because response bodies can carry secrets.
 func (r *Response) RaiseForStatus() error {
 	if r.StatusCode >= 200 && r.StatusCode < 300 {
 		return nil
@@ -63,7 +62,7 @@ func (r *Response) Attrs() scriptrt.StarDict {
 		"status_code": scriptrt.MakeStarValue("HTTP status code.", r.StatusCode),
 		"retry_after": scriptrt.MakeStarValue("Positive Retry-After duration, or zero when the response did not provide one.", startime.Duration(r.RetryAfter)),
 		"raise_for_status": scriptrt.MakeStarFn(
-			"Fail unless the status code is 2xx. The error carries only the status code, never the response body or headers. Combine with maestro={\"use_result\": True} to branch instead of failing.",
+			"Fail unless the status code is 2xx. The error carries only the status code, never the response body. Combine with maestro={\"use_result\": True} to branch instead of failing.",
 			nil,
 			nil,
 			func(_ *starlark.Thread) error { return r.RaiseForStatus() },
@@ -121,9 +120,9 @@ func NewModule(cfg *ModuleConfig, w worker.Worker) (*Module, error) {
 	m := &Module{
 		sa:         sa,
 		getFn:      temporalutil.RegisterActivity(w, "http", "get", sa.Get, t),
-		postFn:     temporalutil.RegisterActivity(w, "http", "post", sa.Post, t),
-		putFn:      temporalutil.RegisterActivity(w, "http", "put", sa.Put, t),
-		patchFn:    temporalutil.RegisterActivity(w, "http", "patch", sa.Patch, t),
+		postFn:     withMultipartHeartbeat(temporalutil.RegisterActivity(w, "http", "post", sa.Post, t)),
+		putFn:      withMultipartHeartbeat(temporalutil.RegisterActivity(w, "http", "put", sa.Put, t)),
+		patchFn:    withMultipartHeartbeat(temporalutil.RegisterActivity(w, "http", "patch", sa.Patch, t)),
 		uploadFn:   temporalutil.RegisterActivity(w, "http", "upload", sa.Upload, t),
 		pollJSONFn: temporalutil.RegisterActivity(w, "http", "poll_json", sa.PollJSON, t),
 	}
@@ -133,8 +132,9 @@ func NewModule(cfg *ModuleConfig, w worker.Worker) (*Module, error) {
 // StarTypes implements scriptrt.Module.
 func (m *Module) StarTypes() []scriptrt.StarType {
 	return []scriptrt.StarType{
-		scriptrt.MakeStarType("HTTP response body and status code.", &Response{}),
+		scriptrt.MakeStarType("HTTP response body, status code and Retry-After.", &Response{}),
 		scriptrt.MakeStarType("Temporal retry policy for one HTTP activity.", &RetryPolicy{}),
+		scriptrt.MakeStarType("One multipart part containing literal text or a File reference.", &multipartPart{}),
 	}
 }
 
@@ -186,6 +186,17 @@ func (m *Module) OpenFile(ctx context.Context, _ string, internalID string) (io.
 // ToStarDict implements scriptrt.Module.
 func (m *Module) ToStarDict(_ *scriptrt.Session, _ *slog.Logger) scriptrt.StarDict {
 	return scriptrt.StarDict{
+		"part": scriptrt.MakeStarFn(
+			"Describe one multipart part without opening Files. Supply exactly one of text or file. Pass a list or tuple of parts as body to post, post_result, put or patch.",
+			[]scriptrt.Param{
+				{Name: "name", Doc: "Multipart field name."},
+				{Name: "text", Doc: "Literal text, including an empty string.", Optional: true, Default: starlark.None},
+				{Name: "file", Doc: "File reference with positive known size.", Optional: true, Default: (*scriptrt.File)(nil)},
+				{Name: "content_type", Doc: "Part Content-Type; defaults to text/plain for text or application/octet-stream for a File.", Optional: true, Default: ""},
+			},
+			[]scriptrt.Return{{Name: "part", Doc: "Workflow-safe multipart part."}},
+			newPart, scriptrt.AllowDuringValidation(),
+		),
 		"retry_policy": scriptrt.MakeStarFn(
 			"Build a Temporal activity retry policy for an HTTP request. Zero values use Temporal defaults; maximum_attempts=1 disables retries. HTTP status codes are returned responses unless http.poll_json explicitly marks them retryable.",
 			[]scriptrt.Param{
@@ -274,10 +285,10 @@ func (m *Module) ToStarDict(_ *scriptrt.Session, _ *slog.Logger) scriptrt.StarDi
 			},
 		),
 		"post": scriptrt.MakeStarFn(
-			"HTTP POST from the worker. Header placeholders and explicit secret fields resolve inside the activity; URL and body text stay literal. Set `auth` to a configured OAuth2 profile name. Returns Response with body and status_code.",
+			"HTTP POST from the worker. Body accepts a literal string or sequence of http.part values; Files open only inside the activity. Header placeholders and explicit secret fields resolve there; body_secrets is only for JSON strings. Set `auth` to a configured OAuth2 profile name.",
 			[]scriptrt.Param{
 				{Name: "url", Doc: "Full URL to POST."},
-				{Name: "body", Doc: "Request body.", Optional: true, Default: ""},
+				{Name: "body", Doc: "Literal string or list/tuple of http.part values.", Optional: true, Default: ""},
 				{Name: "headers", Doc: "Request headers (string to string).", Optional: true, Default: map[string]string{}},
 				{Name: "auth", Doc: "OAuth2 client-credentials profile name.", Optional: true, Default: ""},
 				{Name: "content_type", Doc: "Content-Type header for the body.", Optional: true, Default: "application/json"},
@@ -286,19 +297,23 @@ func (m *Module) ToStarDict(_ *scriptrt.Session, _ *slog.Logger) scriptrt.StarDi
 				retryParam(),
 			},
 			[]scriptrt.Return{{Name: "response", Doc: "Response with body and status_code."}},
-			func(ctx workflow.Context, url, body string, headers map[string]string, auth, contentType string, urlBaseSecret string, bodySecrets map[string]string, retry starlark.Value) (*Response, error) {
+			func(ctx workflow.Context, url string, body any, headers map[string]string, auth, contentType string, urlBaseSecret string, bodySecrets map[string]string, retry starlark.Value) (*Response, error) {
 				policy, err := retryPolicyFromStar(retry)
 				if err != nil {
 					return nil, err
 				}
-				return m.postRequestWithSecrets(ctx, url, body, headers, auth, contentType, policy, urlBaseSecret, bodySecrets)
+				normalizedBody, err := parseRequestBody(body)
+				if err != nil {
+					return nil, err
+				}
+				return m.postRequestWithSecrets(ctx, url, normalizedBody, headers, auth, contentType, policy, urlBaseSecret, bodySecrets)
 			},
 		),
 		"post_result": scriptrt.MakeStarFn(
-			"HTTP POST from the worker with explicit activity-error handling. HTTP responses of every status return normally. A non-cancellation activity failure returns None and a safe error string; workflow cancellation still propagates.",
+			"HTTP POST with a literal string or sequence of http.part values and explicit activity-error handling. HTTP responses of every status return normally. A non-cancellation activity failure returns None and a safe error string; workflow cancellation still propagates.",
 			[]scriptrt.Param{
 				{Name: "url", Doc: "Full URL to POST."},
-				{Name: "body", Doc: "Request body.", Optional: true, Default: ""},
+				{Name: "body", Doc: "Literal string or list/tuple of http.part values.", Optional: true, Default: ""},
 				{Name: "headers", Doc: "Request headers (string to string).", Optional: true, Default: map[string]string{}},
 				{Name: "auth", Doc: "OAuth2 client-credentials profile name.", Optional: true, Default: ""},
 				{Name: "content_type", Doc: "Content-Type header for the body.", Optional: true, Default: "application/json"},
@@ -310,33 +325,40 @@ func (m *Module) ToStarDict(_ *scriptrt.Session, _ *slog.Logger) scriptrt.StarDi
 				{Name: "response", Doc: "Response of any HTTP status, or None when the activity failed before recording one."},
 				{Name: "error", Doc: "Empty when response is set; otherwise a safe ambiguous-request error."},
 			},
-			func(ctx workflow.Context, url, body string, headers map[string]string, auth, contentType string, urlBaseSecret string, bodySecrets map[string]string, retry starlark.Value) (*Response, string, error) {
+			func(ctx workflow.Context, url string, body any, headers map[string]string, auth, contentType string, urlBaseSecret string, bodySecrets map[string]string, retry starlark.Value) (*Response, string, error) {
 				policy, err := retryPolicyFromStar(retry)
 				if err != nil {
 					return nil, "", err
 				}
-				return m.postResultWithSecrets(ctx, url, body, headers, auth, contentType, policy, urlBaseSecret, bodySecrets)
+				normalizedBody, err := parseRequestBody(body)
+				if err != nil {
+					return nil, "", err
+				}
+				return m.postResultWithSecrets(ctx, url, normalizedBody, headers, auth, contentType, policy, urlBaseSecret, bodySecrets)
 			},
 		),
 		"put": scriptrt.MakeStarFn(
 			"HTTP PUT from the worker. Header values may use `{secret:NAME}` placeholders. Set `auth` to a configured OAuth2 profile name. Returns Response with body and status_code.",
 			[]scriptrt.Param{
 				{Name: "url", Doc: "Full URL to PUT."},
-				{Name: "body", Doc: "Request body.", Optional: true, Default: ""},
+				{Name: "body", Doc: "Literal string or list/tuple of http.part values.", Optional: true, Default: ""},
 				{Name: "headers", Doc: "Request headers (string to string).", Optional: true, Default: map[string]string{}},
 				{Name: "auth", Doc: "OAuth2 client-credentials profile name.", Optional: true, Default: ""},
 				{Name: "content_type", Doc: "Content-Type header for the body.", Optional: true, Default: "application/json"},
 				retryParam(),
 			},
 			[]scriptrt.Return{{Name: "response", Doc: "Response with body and status_code."}},
-			func(ctx workflow.Context, url, body string, headers map[string]string, auth, contentType string, retry starlark.Value) (*Response, error) {
+			func(ctx workflow.Context, url string, body any, headers map[string]string, auth, contentType string, retry starlark.Value) (*Response, error) {
 				policy, err := retryPolicyFromStar(retry)
 				if err != nil {
 					return nil, err
 				}
-				return m.request(ctx, m.putFn, requestActivityArgs{
+				normalizedBody, err := parseRequestBody(body)
+				if err != nil {
+					return nil, err
+				}
+				return m.requestWithBody(ctx, m.putFn, normalizedBody, requestActivityArgs{
 					URL:         url,
-					Body:        body,
 					Headers:     headers,
 					AuthProfile: auth,
 					ContentType: contentType,
@@ -348,21 +370,24 @@ func (m *Module) ToStarDict(_ *scriptrt.Session, _ *slog.Logger) scriptrt.StarDi
 			"HTTP PATCH from the worker. Header values may use `{secret:NAME}` placeholders. Set `auth` to a configured OAuth2 profile name. Returns Response with body and status_code.",
 			[]scriptrt.Param{
 				{Name: "url", Doc: "Full URL to PATCH."},
-				{Name: "body", Doc: "Request body.", Optional: true, Default: ""},
+				{Name: "body", Doc: "Literal string or list/tuple of http.part values.", Optional: true, Default: ""},
 				{Name: "headers", Doc: "Request headers (string to string).", Optional: true, Default: map[string]string{}},
 				{Name: "auth", Doc: "OAuth2 client-credentials profile name.", Optional: true, Default: ""},
 				{Name: "content_type", Doc: "Content-Type header for the body.", Optional: true, Default: "application/json"},
 				retryParam(),
 			},
 			[]scriptrt.Return{{Name: "response", Doc: "Response with body and status_code."}},
-			func(ctx workflow.Context, url, body string, headers map[string]string, auth, contentType string, retry starlark.Value) (*Response, error) {
+			func(ctx workflow.Context, url string, body any, headers map[string]string, auth, contentType string, retry starlark.Value) (*Response, error) {
 				policy, err := retryPolicyFromStar(retry)
 				if err != nil {
 					return nil, err
 				}
-				return m.request(ctx, m.patchFn, requestActivityArgs{
+				normalizedBody, err := parseRequestBody(body)
+				if err != nil {
+					return nil, err
+				}
+				return m.requestWithBody(ctx, m.patchFn, normalizedBody, requestActivityArgs{
 					URL:         url,
-					Body:        body,
 					Headers:     headers,
 					AuthProfile: auth,
 					ContentType: contentType,
@@ -371,7 +396,7 @@ func (m *Module) ToStarDict(_ *scriptrt.Session, _ *slog.Logger) scriptrt.StarDi
 			},
 		),
 		"upload": scriptrt.MakeStarFn(
-			"HTTP POST of a single file as multipart/form-data. The file is opened and streamed inside the activity. Set `auth` to a configured OAuth2 profile name. Returns Response with body and status_code.",
+			"HTTP POST of a single file as multipart/form-data. The file is read inside the activity and the body is buffered; pass a list of http.part values for large known-size Files. Set `auth` to a configured OAuth2 profile name. Returns Response with body and status_code.",
 			[]scriptrt.Param{
 				{Name: "url", Doc: "Full URL to POST the multipart body to."},
 				{Name: "file", Doc: "The file to upload (scriptrt.File)."},
@@ -390,7 +415,7 @@ func (m *Module) ToStarDict(_ *scriptrt.Session, _ *slog.Logger) scriptrt.StarDi
 					URL:         url,
 					Headers:     headers,
 					AuthProfile: auth,
-					Multipart:   []multipartPart{{Field: field, File: file}},
+					Multipart:   []multipartPart{{Name: field, File: file}},
 					retryPolicy: policy,
 				})
 			},
@@ -447,14 +472,13 @@ func (m *Module) ValidateAuthProfileURL(name, rawURL string) error {
 }
 
 func (m *Module) postRequest(ctx workflow.Context, url, body string, headers map[string]string, auth, contentType string, retryPolicy *RetryPolicy) (*Response, error) {
-	return m.postRequestWithSecrets(ctx, url, body, headers, auth, contentType, retryPolicy, "", nil)
+	return m.postRequestWithSecrets(ctx, url, requestBody{Text: body}, headers, auth, contentType, retryPolicy, "", nil)
 }
 
-func (m *Module) postRequestWithSecrets(ctx workflow.Context, url, body string, headers map[string]string, auth, contentType string, retryPolicy *RetryPolicy, urlBaseSecret string, bodySecrets map[string]string) (*Response, error) {
-	return m.request(ctx, m.postFn, requestActivityArgs{
+func (m *Module) postRequestWithSecrets(ctx workflow.Context, url string, body requestBody, headers map[string]string, auth, contentType string, retryPolicy *RetryPolicy, urlBaseSecret string, bodySecrets map[string]string) (*Response, error) {
+	return m.requestWithBody(ctx, m.postFn, body, requestActivityArgs{
 		URL:           url,
 		URLBaseSecret: urlBaseSecret,
-		Body:          body,
 		BodySecrets:   bodySecrets,
 		Headers:       headers,
 		AuthProfile:   auth,
@@ -464,11 +488,25 @@ func (m *Module) postRequestWithSecrets(ctx workflow.Context, url, body string, 
 }
 
 func (m *Module) postResult(ctx workflow.Context, url, body string, headers map[string]string, auth, contentType string, retryPolicy *RetryPolicy) (*Response, string, error) {
-	return m.postResultWithSecrets(ctx, url, body, headers, auth, contentType, retryPolicy, "", nil)
+	return m.postResultWithSecrets(ctx, url, requestBody{Text: body}, headers, auth, contentType, retryPolicy, "", nil)
 }
 
-func (m *Module) postResultWithSecrets(ctx workflow.Context, url, body string, headers map[string]string, auth, contentType string, retryPolicy *RetryPolicy, urlBaseSecret string, bodySecrets map[string]string) (*Response, string, error) {
-	response, err := m.postRequestWithSecrets(ctx, url, body, headers, auth, contentType, retryPolicy, urlBaseSecret, bodySecrets)
+func (m *Module) postResultWithSecrets(ctx workflow.Context, url string, body requestBody, headers map[string]string, auth, contentType string, retryPolicy *RetryPolicy, urlBaseSecret string, bodySecrets map[string]string) (*Response, string, error) {
+	args := requestActivityArgs{
+		Body:          body.Text,
+		Multipart:     body.Multipart,
+		URL:           url,
+		URLBaseSecret: urlBaseSecret,
+		BodySecrets:   bodySecrets,
+		Headers:       headers,
+		AuthProfile:   auth,
+		ContentType:   contentType,
+		retryPolicy:   retryPolicy,
+	}
+	if err := validateMultipartRequest(args); err != nil {
+		return nil, "", err
+	}
+	response, err := m.request(ctx, m.postFn, args)
 	if err == nil {
 		return response, "", nil
 	}
@@ -494,7 +532,7 @@ func (m *Module) Upload(ctx workflow.Context, url string, file *scriptrt.File, f
 		URL:         url,
 		Headers:     headers,
 		AuthProfile: auth,
-		Multipart:   []multipartPart{{Field: field, File: file}},
+		Multipart:   []multipartPart{{Name: field, File: file}},
 	})
 }
 
@@ -502,6 +540,25 @@ func (m *Module) Upload(ctx workflow.Context, url string, file *scriptrt.File, f
 // ticket.attach); the token is minted at open time and never enters history.
 func (m *Module) File(url, name, auth string) (*scriptrt.File, error) {
 	return newHTTPFile(url, name, auth)
+}
+
+func (m *Module) requestWithBody(ctx workflow.Context, fn temporalutil.ExecuteActivityFunc[requestActivityArgs, Response], body requestBody, args requestActivityArgs) (*Response, error) {
+	args.Body, args.Multipart = body.Text, body.Multipart
+	if err := validateMultipartRequest(args); err != nil {
+		return nil, err
+	}
+	return m.request(ctx, fn, args)
+}
+
+// Only POST/PUT/PATCH part requests schedule heartbeats. Raw requests and
+// buffered Upload retain their existing activity options.
+func withMultipartHeartbeat(fn temporalutil.ExecuteActivityFunc[requestActivityArgs, Response]) temporalutil.ExecuteActivityFunc[requestActivityArgs, Response] {
+	return func(ctx workflow.Context, args requestActivityArgs, options ...temporalutil.ActivityOption) temporalutil.Future[Response] {
+		if args.Multipart != nil {
+			options = append(options, func(o *workflow.ActivityOptions) { o.HeartbeatTimeout = multipartHeartbeatTimeout })
+		}
+		return fn(ctx, args, options...)
+	}
 }
 
 // request authorizes placeholders for expansion inside the activity. The HTTP
@@ -514,10 +571,11 @@ func (m *Module) request(ctx workflow.Context, activityFn temporalutil.ExecuteAc
 	if len(names) > 0 {
 		ctx = secrets.Provide(ctx, names)
 	}
+	var options []temporalutil.ActivityOption
 	if args.retryPolicy != nil {
-		return activityFn(ctx, args, temporalutil.WithActivityRetryPolicy(args.retryPolicy.temporalPolicy())).Get(ctx)
+		options = append(options, temporalutil.WithActivityRetryPolicy(args.retryPolicy.temporalPolicy()))
 	}
-	return activityFn(ctx, args).Get(ctx)
+	return activityFn(ctx, args, options...).Get(ctx)
 }
 
 // newHTTPFile builds a File whose FileSourceInternalID encodes the URL and auth

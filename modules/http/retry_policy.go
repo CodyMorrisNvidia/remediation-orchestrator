@@ -11,8 +11,21 @@ import (
 	"go.temporal.io/sdk/temporal"
 
 	"github.com/dsx-ai-factory/remediation-orchestrator/sdk/scriptrt"
+	"github.com/dsx-ai-factory/remediation-orchestrator/sdk/temporalutil"
 	"github.com/dsx-ai-factory/remediation-orchestrator/third_party/starlark-go/starlark"
 )
+
+// RetryActivityOption applies http.retry_policy to a consumer's HTTP activity.
+func RetryActivityOption(value starlark.Value) (temporalutil.ActivityOption, error) {
+	policy, err := retryPolicyFromStar(value)
+	if err != nil {
+		return nil, err
+	}
+	if policy == nil {
+		return temporalutil.WithDefaultRetryPolicy(), nil
+	}
+	return temporalutil.WithActivityRetryPolicy(policy.temporalPolicy()), nil
+}
 
 // RetryPolicy configures Temporal retries for one HTTP activity.
 type RetryPolicy struct {
