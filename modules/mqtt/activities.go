@@ -9,90 +9,39 @@ import (
 
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
+	"go.temporal.io/sdk/temporal"
 
 	"github.com/dsx-ai-factory/remediation-orchestrator/sdk/temporalutil"
 	"github.com/dsx-ai-factory/remediation-orchestrator/sdk/worker"
 )
 
-type registerArgs struct {
-	Topic      string `json:"topic"`
-	WorkflowID string `json:"workflow_id"`
-	RunID      string `json:"run_id"`
-	SignalName string `json:"signal_name"`
-}
-
-type registerResult struct{}
-
-type deregisterWorkflowArgs struct {
-	WorkflowID string `json:"workflow_id"`
-	RunID      string `json:"run_id"`
-}
-
-type deregisterWorkflowResult struct{}
-
-type ensureConnectedArgs struct{}
-
-type ensureConnectedResult struct{}
-
-var mqttActivityTimeout = temporalutil.Timeout{
-	StartToClose: 10 * time.Second,
+type collectorState struct {
+	BrokerURL string
+	ClientID  string
+	Topics    []string
 }
 
 func (m *Module) registerActivities(w worker.Worker) {
-	m.registerFn = temporalutil.RegisterActivity(
-		w, "mqtt", "register",
-		m.registerActivity,
-		mqttActivityTimeout,
-	)
-	m.deregisterWorkflowFn = temporalutil.RegisterActivity(
-		w, "mqtt", "deregister-workflow",
-		m.deregisterWorkflowActivity,
-		mqttActivityTimeout,
-	)
-	m.ensureConnectedFn = temporalutil.RegisterActivity(
-		w, "mqtt", "ensure-connected",
-		m.ensureConnectedActivity,
-		mqttActivityTimeout,
-	)
+	m.collectFn = temporalutil.RegisterActivity(w, "mqtt", "collect", m.collectActivity,
+		temporalutil.Timeout{
+			StartToClose:     365 * 24 * time.Hour,
+			HeartbeatTimeout: 5 * time.Second,
+		}, temporalutil.WithActivityRetryPolicy(&temporal.RetryPolicy{
+			InitialInterval:    time.Second,
+			BackoffCoefficient: 2,
+			MaximumInterval:    10 * time.Second,
+		}))
 }
 
-func (m *Module) registerActivity(ctx context.Context, args registerArgs) (*registerResult, error) {
-	if err := m.runtime.register(ctx, args.Topic, args.WorkflowID, args.RunID, args.SignalName); err != nil {
-		return nil, err
+func (m *Module) collectActivity(ctx context.Context, previous collectorState) (*collectorState, error) {
+	current, err := m.runtime.collect(ctx, previous)
+	outcome := "connected"
+	if err != nil {
+		outcome = "error"
 	}
-	return &registerResult{}, nil
-}
-
-func (m *Module) deregisterWorkflowActivity(_ context.Context, args deregisterWorkflowArgs) (*deregisterWorkflowResult, error) {
-	m.runtime.deregisterWorkflow(args.WorkflowID, args.RunID)
-	return &deregisterWorkflowResult{}, nil
-}
-
-func (m *Module) ensureConnectedActivity(ctx context.Context, _ ensureConnectedArgs) (*ensureConnectedResult, error) {
-	err := m.runtime.ensureConnected(ctx)
-	m.recordConsumerHealth(ctx, err)
+	m.consumerHealthChecks.Add(ctx, 1, metric.WithAttributes(attribute.String("outcome", outcome)))
 	if err != nil {
 		return nil, err
 	}
-	return &ensureConnectedResult{}, nil
-}
-
-func (m *Module) recordConsumerHealth(ctx context.Context, checkErr error) {
-	if m.consumerHealthChecks == nil {
-		return
-	}
-	outcome := "disconnected"
-	if checkErr != nil {
-		outcome = "error"
-	} else if registry := m.runtime.initializedRegistry(); registry != nil {
-		registry.mu.RLock()
-		mqttClient := registry.client
-		registry.mu.RUnlock()
-		if mqttClient != nil && mqttClient.IsConnectionOpen() {
-			outcome = "connected"
-		}
-	}
-	// Silence on an incident topic is normal. Check the actual transport and
-	// entrypoint refresh instead of inferring consumer health from event volume.
-	m.consumerHealthChecks.Add(ctx, 1, metric.WithAttributes(attribute.String("outcome", outcome)))
+	return &current, nil
 }

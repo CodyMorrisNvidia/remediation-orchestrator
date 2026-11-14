@@ -4,7 +4,9 @@
 package mqtt
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -28,7 +30,6 @@ import (
 	"github.com/dsx-ai-factory/remediation-orchestrator/sdk/core"
 	"github.com/dsx-ai-factory/remediation-orchestrator/sdk/scriptrt"
 	"github.com/dsx-ai-factory/remediation-orchestrator/sdk/signalstore"
-	"github.com/dsx-ai-factory/remediation-orchestrator/sdk/temporalutil"
 	"github.com/dsx-ai-factory/remediation-orchestrator/sdk/tenantcontext"
 )
 
@@ -71,39 +72,49 @@ func TestMQTTTopicMatch(t *testing.T) {
 
 func newTestRegistry(t *testing.T, mqttClient *mockMQTTClient, tc *mockTemporalClient, sc *mockSignalstoreClient) *topicRegistry {
 	t.Helper()
-	var ssc signalstore.Client
-	if sc != nil {
-		ssc = sc
+	if sc == nil {
+		sc = &mockSignalstoreClient{}
 	}
-	r, err := newTopicRegistry(mqttClient, tc, ssc, slogt.New(t))
+	r, err := newTopicRegistry(mqttClient, tc, sc, slogt.New(t))
 	if err != nil {
 		t.Fatalf("newTopicRegistry() error = %v", err)
 	}
 	if mqttClient != nil {
-		mqttClient.defaultHandler = r.messageHandler
+		handler, _, drain := newCollectorCallbacks(t.Context(), r)
+		mqttClient.defaultHandler = handler
+		t.Cleanup(drain)
 	}
 	return r
 }
 
-func TestRegistryRegisterDeregister(t *testing.T) {
-	mqtt := newMockMQTTClient()
-	tc := &mockTemporalClient{}
-	r := newTestRegistry(t, mqtt, tc, nil)
-
-	if err := r.register("/test/topic", "wf-1", "run-1", "sig-1"); err != nil {
-		t.Fatalf("register failed: %v", err)
+func registerTestSubscription(t *testing.T, r *topicRegistry, topic, workflowID, runID, signalName string) string {
+	t.Helper()
+	if sc, ok := r.sc.(*mockSignalstoreClient); ok {
+		id, err := uuid.Parse(signalName)
+		if err != nil {
+			id = uuid.New()
+			signalName = id.String()
+		}
+		if !slices.ContainsFunc(sc.signals, func(sig signalstore.Signal) bool { return sig.ID == id }) {
+			sc.signals = append(sc.signals, signalstore.Signal{
+				ID: id, Kind: signalKind, WorkflowID: workflowID, RunID: runID,
+				Metadata: map[string]any{"topic": topic},
+			})
+		}
 	}
-
-	if !slices.Contains(mqtt.subscribedTopics(), "/test/topic") {
-		t.Error("expected Paho Subscribe to be called for /test/topic")
+	r.register(topic, workflowID, runID, signalName)
+	if err := r.reconcileBrokerSession(t.Context(), nil, true); err != nil {
+		t.Fatal(err)
 	}
+	return signalName
+}
 
-	r.deregister("sig-1")
-
-	unsubs := mqtt.unsubscribedTopics()
-	if len(unsubs) == 0 || unsubs[0] != "/test/topic" {
-		t.Error("expected Paho Unsubscribe to be called for /test/topic")
+func refreshTestMachineStateEntrypoints(t *testing.T, r *topicRegistry, entrypoints []*scriptrt.Entrypoint) error {
+	t.Helper()
+	if err := r.refreshMachineStateEntrypoints(entrypoints); err != nil {
+		return err
 	}
+	return r.reconcileBrokerSession(t.Context(), nil, true)
 }
 
 func TestRegistryRegisterIdempotent(t *testing.T) {
@@ -111,12 +122,8 @@ func TestRegistryRegisterIdempotent(t *testing.T) {
 	tc := &mockTemporalClient{}
 	r := newTestRegistry(t, mqtt, tc, nil)
 
-	if err := r.register("/test/topic", "wf-1", "run-1", "sig-1"); err != nil {
-		t.Fatalf("first register failed: %v", err)
-	}
-	if err := r.register("/test/topic", "wf-1", "run-1", "sig-1"); err != nil {
-		t.Fatalf("second register failed: %v", err)
-	}
+	r.register("/test/topic", "wf-1", "run-1", "sig-1")
+	r.register("/test/topic", "wf-1", "run-1", "sig-1")
 
 	if got := r.subscriberCount("/test/topic"); got != 1 {
 		t.Errorf("expected 1 subscriber, got %d", got)
@@ -130,9 +137,7 @@ func TestRegistryRegisterNilClient(t *testing.T) {
 		t.Fatalf("newTopicRegistry() error = %v", registryErr)
 	}
 
-	if err := r.register("/test/topic", "wf-1", "run-1", "sig-1"); err != nil {
-		t.Fatalf("register with nil client failed: %v", err)
-	}
+	registerTestSubscription(t, r, "/test/topic", "wf-1", "run-1", "sig-1")
 
 	if got := r.subscriberCount("/test/topic"); got != 1 {
 		t.Errorf("expected 1 subscriber in subs map, got %d", got)
@@ -140,51 +145,100 @@ func TestRegistryRegisterNilClient(t *testing.T) {
 
 	mqtt := newMockMQTTClient()
 	r.setClient(mqtt)
-	r.resubscribeAll()
+	if err := r.reconcileBrokerSession(t.Context(), nil, false); err != nil {
+		t.Fatal(err)
+	}
 
 	if !slices.Contains(mqtt.subscribedTopics(), "/test/topic") {
-		t.Error("expected Paho Subscribe after setClient + resubscribeAll")
+		t.Error("expected Paho Subscribe after connecting a fresh session")
 	}
 	if mqtt.subscriptions["/test/topic"] != nil {
-		t.Fatal("expected /test/topic resubscribe callback to use default handler")
+		t.Fatal("expected /test/topic subscription to use default handler")
 	}
 }
 
-func TestRegistryRegisterSubscribeFails(t *testing.T) {
+func TestRegistryReconcileSubscribeFails(t *testing.T) {
 	mqttClient := newMockMQTTClient()
 	mqttClient.subscribeErr = fmt.Errorf("ACL denied")
 	tc := &mockTemporalClient{}
 	r := newTestRegistry(t, mqttClient, tc, nil)
 
-	err := r.register("/test/topic", "wf-1", "run-1", "sig-1")
-	if err == nil {
-		t.Fatal("expected error from register when Subscribe fails")
+	r.register("/test/topic", "wf-1", "run-1", "sig-1")
+	if err := r.reconcileBrokerSession(t.Context(), nil, true); err == nil {
+		t.Fatal("expected error from Subscribe during reconciliation")
 	}
-	if r.subscriberCount("/test/topic") != 0 {
-		t.Error("expected subs map to be rolled back after Subscribe failure")
+	if r.subscriberCount("/test/topic") != 1 {
+		t.Error("failed broker subscription must retain the waiter for retry")
 	}
 }
 
-func TestRegistryMultipleSubscribersSameTopic(t *testing.T) {
-	mqtt := newMockMQTTClient()
-	tc := &mockTemporalClient{}
-	r := newTestRegistry(t, mqtt, tc, nil)
-
-	if err := r.register("/test/topic", "wf-1", "run-1", "sig-1"); err != nil {
-		t.Fatalf("first register failed: %v", err)
+func TestRegistryReconcileChecksSubscribeGrant(t *testing.T) {
+	for _, grant := range []byte{0, 1, 2, 0x80, 0x81} {
+		t.Run(fmt.Sprintf("grant_%02x", grant), func(t *testing.T) {
+			mqtt := newMockMQTTClient()
+			mqtt.subscribeGrant = &grant
+			r := newTestRegistry(t, mqtt, &mockTemporalClient{}, nil)
+			r.register("events", "workflow", "run", "signal")
+			err := r.reconcileBrokerSession(t.Context(), nil, true)
+			if expectedError := grant != 0x80 && grant > 2; (err != nil) != expectedError {
+				t.Fatalf("SUBACK result 0x%02x: reconcile error = %v", grant, err)
+			}
+			if grant == 0x80 && r.subscriberCount("events") != 1 {
+				t.Fatal("denied waiter must remain available for subscription retry")
+			}
+			if recorded := slices.Contains(r.brokerTopicsSnapshot(), "events"); recorded != (grant <= 2) {
+				t.Fatalf("SUBACK result 0x%02x recorded in brokerTopics = %t", grant, recorded)
+			}
+		})
 	}
-	if err := r.register("/test/topic", "wf-2", "run-2", "sig-2"); err != nil {
-		t.Fatalf("second register failed: %v", err)
-	}
+}
 
-	if got := r.subscriberCount("/test/topic"); got != 2 {
-		t.Errorf("expected 2 subscribers, got %d", got)
-	}
-
-	r.deregister("sig-1")
-
-	if len(mqtt.unsubscribedTopics()) != 0 {
-		t.Error("should not unsubscribe from Paho when other subscribers remain")
+func TestRegistryReconcileCancelledBrokerGrant(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		unsubscribe bool
+		wantTopics  []string
+	}{
+		{name: "subscribe"},
+		{name: "unsubscribe", unsubscribe: true, wantTopics: []string{"events"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mqtt := newMockMQTTClient()
+			r := newTestRegistry(t, mqtt, &mockTemporalClient{}, nil)
+			started := make(chan struct{})
+			pending := &mockToken{done: make(chan struct{})}
+			if tc.unsubscribe {
+				r.brokerTopics["events"] = true
+				mqtt.unsubscribeToken = pending
+				mqtt.unsubscribeStarted = started
+			} else {
+				r.register("events", "workflow", "run", "signal")
+				mqtt.subscribeToken = pending
+				mqtt.subscribeStarted = started
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			result := make(chan error, 1)
+			go func() { result <- r.reconcileBrokerSession(ctx, nil, true) }()
+			select {
+			case <-started:
+			case <-time.After(time.Second):
+				t.Fatal("broker operation did not start")
+			}
+			cancel()
+			select {
+			case err := <-result:
+				if !errors.Is(err, context.Canceled) {
+					t.Fatalf("reconcileBrokerSession() = %v, want cancellation", err)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("reconciliation waited for the pending broker grant after cancellation")
+			}
+			topics := r.brokerTopicsSnapshot()
+			if !slices.Equal(topics, tc.wantTopics) {
+				t.Fatalf("broker topics after cancellation = %v, want known %v", topics, tc.wantTopics)
+			}
+		})
 	}
 }
 
@@ -199,11 +253,10 @@ func TestRegistryMessageFanOut(t *testing.T) {
 	}
 	r := newTestRegistry(t, mqtt, tc, nil)
 
-	if err := r.register("/test/topic", "wf-1", "run-1", "sig-1"); err != nil {
-		t.Fatalf("first register failed: %v", err)
-	}
-	if err := r.register("/test/topic", "wf-2", "run-2", "sig-2"); err != nil {
-		t.Fatalf("second register failed: %v", err)
+	registerTestSubscription(t, r, "/test/topic", "wf-1", "run-1", "sig-1")
+	registerTestSubscription(t, r, "/test/topic", "wf-2", "run-2", "sig-2")
+	if err := r.reconcileBrokerSession(t.Context(), nil, true); err != nil {
+		t.Fatal(err)
 	}
 	if mqtt.subscriptions["/test/topic"] != nil {
 		t.Fatal("expected /test/topic callback to use default handler")
@@ -227,9 +280,7 @@ func TestRegistryMessageWildcardMatch(t *testing.T) {
 	}
 	r := newTestRegistry(t, mqtt, tc, nil)
 
-	if err := r.register("sensors/+/temp", "wf-1", "run-1", "sig-1"); err != nil {
-		t.Fatalf("register failed: %v", err)
-	}
+	registerTestSubscription(t, r, "sensors/+/temp", "wf-1", "run-1", "sig-1")
 
 	mqtt.simulateMessage("sensors/room1/temp", "25.5")
 
@@ -249,29 +300,26 @@ func TestRegistryOverlappingWildcardsDeliverOncePerSubscriber(t *testing.T) {
 	}
 	r := newTestRegistry(t, mqtt, tc, nil)
 
-	if err := r.register("sensors/#", "wf-1", "run-1", "sig-1"); err != nil {
-		t.Fatalf("register sensors/# failed: %v", err)
-	}
-	if err := r.register("sensors/+/temp", "wf-2", "run-2", "sig-2"); err != nil {
-		t.Fatalf("register sensors/+/temp failed: %v", err)
-	}
+	first := registerTestSubscription(t, r, "sensors/#", "wf-1", "run-1", "sig-1")
+	second := registerTestSubscription(t, r, "sensors/+/temp", "wf-2", "run-2", "sig-2")
 
 	mqtt.simulateMessage("sensors/room1/temp", "25.5")
 
 	if len(signaled) != 2 {
 		t.Fatalf("expected 2 signals, got %d: %v", len(signaled), signaled)
 	}
-	if !slices.Contains(signaled, "wf-1:sig-1") {
+	if !slices.Contains(signaled, "wf-1:"+first) {
 		t.Fatalf("expected sensors/# subscriber to be signaled, got %v", signaled)
 	}
-	if !slices.Contains(signaled, "wf-2:sig-2") {
+	if !slices.Contains(signaled, "wf-2:"+second) {
 		t.Fatalf("expected sensors/+/temp subscriber to be signaled, got %v", signaled)
 	}
 }
 
 func TestRegistryDeadSubscriberCleanup(t *testing.T) {
 	mqtt := newMockMQTTClient()
-	sc := &mockSignalstoreClient{}
+	signalID := uuid.New()
+	sc := &mockSignalstoreClient{signals: []signalstore.Signal{{ID: signalID, WorkflowID: "wf-1", RunID: "run-1", Metadata: map[string]any{"topic": "/test/topic"}}}}
 	tc := &mockTemporalClient{
 		SignalWorkflowFunc: func(context.Context, string, string, string, interface{}) error {
 			return &serviceerror.NotFound{}
@@ -279,42 +327,63 @@ func TestRegistryDeadSubscriberCleanup(t *testing.T) {
 	}
 	r := newTestRegistry(t, mqtt, tc, sc)
 
-	if err := r.register("/test/topic", "wf-1", "run-1", "sig-1"); err != nil {
-		t.Fatalf("register failed: %v", err)
-	}
+	registerTestSubscription(t, r, "/test/topic", "wf-1", "run-1", signalID.String())
 	mqtt.simulateMessage("/test/topic", "hello")
 
-	if r.subscriberCount("/test/topic") != 0 {
-		t.Error("expected dead subscriber to be deregistered")
+	if len(sc.removed) != 1 || sc.removed[0] != signalID.String() || len(sc.signals) != 0 {
+		t.Fatalf("expected signalstore row removed for %s, attempts=%v rows=%v", signalID, sc.removed, sc.signals)
 	}
-
-	if len(sc.removed) != 1 || sc.removed[0] != "sig-1" {
-		t.Errorf("expected signalstore Remove for sig-1, got %v", sc.removed)
+	if r.subscriberCount("/test/topic") != 1 {
+		t.Fatal("interest must remain until discovery sees the removed row")
+	}
+	if err := r.rebuildFromStore(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.reconcileBrokerSession(t.Context(), nil, true); err != nil {
+		t.Fatal(err)
+	}
+	if r.subscriberCount("/test/topic") != 0 || !slices.Contains(mqtt.unsubscribedTopics(), "/test/topic") {
+		t.Fatal("discovery did not prune the removed waiter and broker interest")
 	}
 }
 
-func TestRegistryDeadSubscriberCleanupNilSignalstore(t *testing.T) {
+func TestRegistryDeadSubscriberRemovalRetriesOnNextDelivery(t *testing.T) {
 	mqtt := newMockMQTTClient()
-	tc := &mockTemporalClient{
-		SignalWorkflowFunc: func(context.Context, string, string, string, interface{}) error {
-			return &serviceerror.NotFound{}
-		},
-	}
-	r := newTestRegistry(t, mqtt, tc, nil)
+	sc := &mockSignalstoreClient{removeErr: errors.New("store unavailable")}
+	tc := &mockTemporalClient{SignalWorkflowFunc: func(context.Context, string, string, string, interface{}) error {
+		return &serviceerror.NotFound{}
+	}}
+	r := newTestRegistry(t, mqtt, tc, sc)
+	id := registerTestSubscription(t, r, "events", "workflow", "run", uuid.NewString())
 
-	if err := r.register("/test/topic", "wf-1", "run-1", "sig-1"); err != nil {
-		t.Fatalf("register failed: %v", err)
+	for range 2 {
+		if msg := mqtt.simulateMessage("events", "payload"); !msg.isAcknowledged() {
+			t.Fatal("completed handoff attempts must acknowledge")
+		}
 	}
-	mqtt.simulateMessage("/test/topic", "hello")
+	if !slices.Equal(sc.removed, []string{id, id}) || len(sc.signals) != 1 || r.subscriberCount("events") != 1 {
+		t.Fatalf("failed removals changed waiter lifetime: attempts=%v rows=%v interest=%d", sc.removed, sc.signals, r.subscriberCount("events"))
+	}
 
-	if r.subscriberCount("/test/topic") != 0 {
-		t.Error("expected dead subscriber to be deregistered")
+	sc.removeErr = nil
+	if msg := mqtt.simulateMessage("events", "payload"); !msg.isAcknowledged() {
+		t.Fatal("completed cleanup must acknowledge")
+	}
+	if len(sc.signals) != 0 {
+		t.Fatal("successful removal did not delete the signalstore row")
+	}
+	if err := r.rebuildFromStore(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if r.subscriberCount("events") != 0 {
+		t.Fatal("discovery retained an absent waiter")
 	}
 }
 
 func TestRegistryTransientErrorKeepsSubscriber(t *testing.T) {
 	mqtt := newMockMQTTClient()
-	sc := &mockSignalstoreClient{}
+	signalID := uuid.New()
+	sc := &mockSignalstoreClient{signals: []signalstore.Signal{{ID: signalID, WorkflowID: "wf-1", RunID: "run-1", Metadata: map[string]any{"topic": "/test/topic"}}}}
 	tc := &mockTemporalClient{
 		SignalWorkflowFunc: func(context.Context, string, string, string, interface{}) error {
 			return fmt.Errorf("temporary network error")
@@ -322,10 +391,11 @@ func TestRegistryTransientErrorKeepsSubscriber(t *testing.T) {
 	}
 	r := newTestRegistry(t, mqtt, tc, sc)
 
-	if err := r.register("/test/topic", "wf-1", "run-1", "sig-1"); err != nil {
-		t.Fatalf("register failed: %v", err)
+	registerTestSubscription(t, r, "/test/topic", "wf-1", "run-1", signalID.String())
+	msg := mqtt.simulateMessage("/test/topic", "hello")
+	if !msg.isAcknowledged() {
+		t.Fatal("completed handoff attempts must acknowledge the MQTT message")
 	}
-	mqtt.simulateMessage("/test/topic", "hello")
 
 	if r.subscriberCount("/test/topic") != 1 {
 		t.Error("transient error should not deregister subscriber")
@@ -334,6 +404,202 @@ func TestRegistryTransientErrorKeepsSubscriber(t *testing.T) {
 	if len(sc.removed) != 0 {
 		t.Error("transient error should not remove from signalstore")
 	}
+}
+
+func TestRegistryDeliveryIncludesWaiterCommittedAfterSubscription(t *testing.T) {
+	mqtt := newMockMQTTClient()
+	first, second := uuid.New(), uuid.New()
+	sc := &mockSignalstoreClient{signals: []signalstore.Signal{
+		{ID: first, WorkflowID: "first", RunID: "run", Metadata: map[string]any{"topic": "events"}},
+		{ID: second, WorkflowID: "second", RunID: "run", Metadata: map[string]any{"topic": "events"}},
+	}}
+	var delivered []string
+	tc := &mockTemporalClient{
+		SignalWorkflowFunc: func(_ context.Context, id, _, _ string, _ interface{}) error {
+			delivered = append(delivered, id)
+			return nil
+		},
+		DescribeWorkflowExecutionFunc: func(context.Context, string, string) (*workflowservice.DescribeWorkflowExecutionResponse, error) {
+			return &workflowservice.DescribeWorkflowExecutionResponse{WorkflowExecutionInfo: &workflow.WorkflowExecutionInfo{Status: enums.WORKFLOW_EXECUTION_STATUS_RUNNING}}, nil
+		},
+	}
+	r := newTestRegistry(t, mqtt, tc, sc)
+	registerTestSubscription(t, r, "events", "first", "run", first.String())
+	if msg := mqtt.simulateMessage("events", "payload"); !msg.isAcknowledged() || !slices.Equal(delivered, []string{"first", "second"}) {
+		t.Fatalf("received delivery did not reach both current waiters: ack=%t delivered=%v", msg.isAcknowledged(), delivered)
+	}
+	sc.getErr = serviceerror.NewUnavailable("signalstore unavailable")
+	handler, reconnect, drain := newCollectorCallbacks(t.Context(), r)
+	defer drain()
+	mqtt.defaultHandler = handler
+	if msg := mqtt.simulateMessage("events", "retry"); msg.isAcknowledged() || len(delivered) != 2 {
+		t.Fatalf("lookup failure must not ACK or hand off: ack=%t delivered=%v", msg.isAcknowledged(), delivered)
+	}
+	select {
+	case <-reconnect:
+	default:
+		t.Fatal("lookup failure must request reconnect")
+	}
+}
+
+func mqttLogRecord(t *testing.T, logs *bytes.Buffer, message string) map[string]any {
+	t.Helper()
+	for _, line := range bytes.Split(bytes.TrimSpace(logs.Bytes()), []byte("\n")) {
+		var record map[string]any
+		if err := json.Unmarshal(line, &record); err != nil {
+			t.Fatal(err)
+		}
+		if record["msg"] == message {
+			return record
+		}
+	}
+	t.Fatalf("log %q not found in %s", message, logs.String())
+	return nil
+}
+
+func TestCollectorCallbackDeliveryAndShutdown(t *testing.T) {
+	t.Run("lookup failure", func(t *testing.T) {
+		mqtt := newMockMQTTClient()
+		r := newTestRegistry(t, mqtt, &mockTemporalClient{}, &mockSignalstoreClient{getErr: serviceerror.NewUnavailable("lookup failed")})
+		var logs bytes.Buffer
+		r.logger = slog.New(slog.NewJSONHandler(&logs, nil))
+		registerTestSubscription(t, r, "events", "workflow", "run", "signal")
+		handler, reconnect, drain := newCollectorCallbacks(t.Context(), r)
+		defer drain()
+		mqtt.defaultHandler = handler
+		if msg := mqtt.simulateMessage("events", "café"); msg.isAcknowledged() {
+			t.Fatal("failed lookup acknowledged the delivery")
+		}
+		record := mqttLogRecord(t, &logs, "cannot resolve MQTT recipients; leaving message unacknowledged")
+		if record["topic"] != "events" || record["payload_bytes"] != float64(len("café")) || record["error"] == nil {
+			t.Fatalf("lookup log missing message context: %v", record)
+		}
+		if _, present := record["payload"]; present {
+			t.Fatalf("lookup log contains raw payload: %v", record)
+		}
+		select {
+		case <-reconnect:
+		default:
+			t.Fatal("failed lookup did not request broker redelivery")
+		}
+	})
+
+	t.Run("canceled activity", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		mqtt := newMockMQTTClient()
+		r := newTestRegistry(t, mqtt, &mockTemporalClient{}, &mockSignalstoreClient{})
+		registerTestSubscription(t, r, "events", "workflow", "run", "signal")
+		handler, reconnect, drain := newCollectorCallbacks(ctx, r)
+		defer drain()
+		mqtt.defaultHandler = handler
+		cancel()
+		if msg := mqtt.simulateMessage("events", "payload"); msg.isAcknowledged() {
+			t.Fatal("interrupted delivery acknowledged before fanout")
+		}
+		select {
+		case <-reconnect:
+			t.Fatal("canceled activity requested an extra reconnect")
+		default:
+		}
+	})
+
+	t.Run("rejected recipient and healthy sibling", func(t *testing.T) {
+		mqtt := newMockMQTTClient()
+		calls := map[string]int{}
+		tc := &mockTemporalClient{SignalWorkflowFunc: func(_ context.Context, workflowID, _, _ string, value interface{}) error {
+			if value != "café" {
+				t.Errorf("delivered payload = %v, want café", value)
+			}
+			calls[workflowID]++
+			if workflowID == "rejected" {
+				return serviceerror.NewUnavailable("handoff failed")
+			}
+			return nil
+		}}
+		r := newTestRegistry(t, mqtt, tc, nil)
+		var logs bytes.Buffer
+		r.logger = slog.New(slog.NewJSONHandler(&logs, nil))
+		signalNames := make(map[string]string)
+		for _, name := range []string{"rejected", "healthy"} {
+			signalNames[name] = registerTestSubscription(t, r, "events", name, "run", name)
+		}
+		handler, reconnect, drain := newCollectorCallbacks(t.Context(), r)
+		defer drain()
+		mqtt.defaultHandler = handler
+		if msg := mqtt.simulateMessage("events", "café"); !msg.isAcknowledged() {
+			t.Fatal("completed fanout did not acknowledge after a rejected recipient")
+		}
+		if calls["rejected"] != 1 || calls["healthy"] != 1 {
+			t.Fatalf("handoff attempts = %v; healthy sibling must be attempted once", calls)
+		}
+		for _, want := range []struct{ message, recipient, level string }{
+			{"failed to signal MQTT subscriber", "rejected", "WARN"},
+			{"MQTT signal delivered", "healthy", "INFO"},
+		} {
+			record := mqttLogRecord(t, &logs, want.message)
+			if record["level"] != want.level || record["topic"] != "events" || record["payload_bytes"] != float64(len("café")) || record["workflow_id"] != want.recipient || record["run_id"] != "run" || record["signal_name"] != signalNames[want.recipient] {
+				t.Fatalf("%s log missing delivery context: %v", want.recipient, record)
+			}
+			if _, present := record["payload"]; present {
+				t.Fatalf("%s log contains raw payload: %v", want.recipient, record)
+			}
+		}
+		select {
+		case <-reconnect:
+			t.Fatal("rejected recipient requested broker replay")
+		default:
+		}
+	})
+
+	t.Run("interrupted handoff", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		mqtt := newMockMQTTClient()
+		var calls []string
+		tc := &mockTemporalClient{SignalWorkflowFunc: func(_ context.Context, workflowID, _, _ string, _ interface{}) error {
+			calls = append(calls, workflowID)
+			cancel()
+			return ctx.Err()
+		}}
+		r := newTestRegistry(t, mqtt, tc, nil)
+		for _, name := range []string{"first", "second"} {
+			registerTestSubscription(t, r, "events", name, "run", name)
+		}
+		handler, reconnect, drain := newCollectorCallbacks(ctx, r)
+		defer drain()
+		mqtt.defaultHandler = handler
+		if msg := mqtt.simulateMessage("events", "payload"); msg.isAcknowledged() || !slices.Equal(calls, []string{"first"}) {
+			t.Fatalf("interrupted fanout: ack=%t calls=%v", msg.isAcknowledged(), calls)
+		}
+		select {
+		case <-reconnect:
+			t.Fatal("canceled activity requested an extra reconnect")
+		default:
+		}
+	})
+
+	t.Run("successful handoff as activity ends", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		mqtt := newMockMQTTClient()
+		tc := &mockTemporalClient{SignalWorkflowFunc: func(context.Context, string, string, string, interface{}) error {
+			cancel()
+			return nil
+		}}
+		r := newTestRegistry(t, mqtt, tc, nil)
+		registerTestSubscription(t, r, "events", "workflow", "run", "signal")
+		handler, reconnect, drain := newCollectorCallbacks(ctx, r)
+		defer drain()
+		mqtt.defaultHandler = handler
+		if msg := mqtt.simulateMessage("events", "payload"); !msg.isAcknowledged() {
+			t.Fatal("successful handoff did not ACK when the activity ended")
+		}
+		select {
+		case <-reconnect:
+			t.Fatal("successful handoff requested a reconnect")
+		default:
+		}
+	})
 }
 
 func TestRegistryRebuildFromStore(t *testing.T) {
@@ -441,8 +707,59 @@ func TestRegistryRebuildFromStore(t *testing.T) {
 	}
 }
 
+func TestRegistryDiscoveryReusesKnownWaitersAndPrunesRemovedRows(t *testing.T) {
+	first, second := uuid.New(), uuid.New()
+	sc := &mockSignalstoreClient{signals: []signalstore.Signal{
+		{ID: first, Kind: signalKind, WorkflowID: "workflow", RunID: "run", Metadata: map[string]any{"topic": "events"}},
+		{ID: second, Kind: signalKind, WorkflowID: "other", RunID: "run", Metadata: map[string]any{"topic": "events"}},
+	}}
+	calls := 0
+	tc := &mockTemporalClient{DescribeWorkflowExecutionFunc: func(_ context.Context, _, _ string) (*workflowservice.DescribeWorkflowExecutionResponse, error) {
+		calls++
+		return &workflowservice.DescribeWorkflowExecutionResponse{
+			WorkflowExecutionInfo: &workflow.WorkflowExecutionInfo{Status: enums.WORKFLOW_EXECUTION_STATUS_RUNNING},
+		}, nil
+	}}
+	mqtt := newMockMQTTClient()
+	r := newTestRegistry(t, mqtt, tc, sc)
+	for range 3 {
+		if err := r.rebuildFromStore(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if err := r.reconcileBrokerSession(t.Context(), nil, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if calls != 2 || r.subscriberCount("events") != 2 || mqtt.subscribeCalls != 1 {
+		t.Fatalf("describes=%d waiters=%d broker subscribes=%d; want two waiters and one broker subscription", calls, r.subscriberCount("events"), mqtt.subscribeCalls)
+	}
+	sc.signals = sc.signals[1:]
+	if err := r.rebuildFromStore(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.reconcileBrokerSession(t.Context(), nil, true); err != nil {
+		t.Fatal(err)
+	}
+	if r.subscriberCount("events") != 1 || len(mqtt.unsubscribedTopics()) != 0 {
+		t.Fatal("removing one signalstore row unsubscribed the remaining waiter")
+	}
+	sc.signals = nil
+	if err := r.rebuildFromStore(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.reconcileBrokerSession(t.Context(), nil, true); err != nil {
+		t.Fatal(err)
+	}
+	if r.subscriberCount("events") != 0 || !slices.Equal(mqtt.unsubscribedTopics(), []string{"events"}) {
+		t.Fatal("removing the last signalstore row did not unsubscribe the broker topic")
+	}
+}
+
 func TestRegistryRebuildFromStoreNilSignalstore(t *testing.T) {
-	r := newTestRegistry(t, newMockMQTTClient(), &mockTemporalClient{}, nil)
+	r, registryErr := newTopicRegistry(nil, &mockTemporalClient{}, nil, slogt.New(t))
+	if registryErr != nil {
+		t.Fatal(registryErr)
+	}
 
 	err := r.rebuildFromStore(context.Background())
 	if err == nil {
@@ -453,7 +770,7 @@ func TestRegistryRebuildFromStoreNilSignalstore(t *testing.T) {
 	}
 }
 
-func TestRegistryRebuildFromStoreReturnsRegisterErrors(t *testing.T) {
+func TestRegistryReconcileSubscribeFailureAfterDiscovery(t *testing.T) {
 	mqttClient := newMockMQTTClient()
 	mqttClient.subscribeErr = fmt.Errorf("ACL denied")
 	sigID := uuid.New()
@@ -480,18 +797,15 @@ func TestRegistryRebuildFromStoreReturnsRegisterErrors(t *testing.T) {
 	}
 	r := newTestRegistry(t, mqttClient, tc, sc)
 
-	err := r.rebuildFromStore(context.Background())
-	if err == nil {
-		t.Fatal("rebuildFromStore error = nil, want register error")
+	if err := r.rebuildFromStore(context.Background()); err != nil {
+		t.Fatal(err)
 	}
-	if !strings.Contains(err.Error(), "restore MQTT subscription") {
-		t.Fatalf("rebuildFromStore error = %q, want restore context", err.Error())
+	err := r.reconcileBrokerSession(t.Context(), nil, true)
+	if err == nil || !strings.Contains(err.Error(), "ACL denied") {
+		t.Fatalf("reconcileBrokerSession error = %v, want subscribe failure", err)
 	}
-	if !strings.Contains(err.Error(), "ACL denied") {
-		t.Fatalf("rebuildFromStore error = %q, want subscribe failure", err.Error())
-	}
-	if got := r.subscriberCount(topic); got != 0 {
-		t.Errorf("expected failed restore to leave 0 subscribers, got %d", got)
+	if got := r.subscriberCount(topic); got != 1 {
+		t.Errorf("failed broker subscribe lost stored waiter: got %d", got)
 	}
 }
 
@@ -506,9 +820,7 @@ func TestRegistryStableSignalNoChurn(t *testing.T) {
 	}
 	r := newTestRegistry(t, mqtt, tc, nil)
 
-	if err := r.register("/burst/topic", "wf-1", "run-1", "sig-1"); err != nil {
-		t.Fatalf("register failed: %v", err)
-	}
+	registerTestSubscription(t, r, "/burst/topic", "wf-1", "run-1", "sig-1")
 
 	const n = 50
 	for i := 0; i < n; i++ {
@@ -526,53 +838,19 @@ func TestRegistryStableSignalNoChurn(t *testing.T) {
 	}
 }
 
-func TestRegistryDeregisterWorkflow(t *testing.T) {
-	mqtt := newMockMQTTClient()
-	tc := &mockTemporalClient{}
-	r := newTestRegistry(t, mqtt, tc, nil)
-
-	if err := r.register("/topic/a", "wf-1", "run-1", "sig-1"); err != nil {
-		t.Fatalf("register /topic/a wf-1 failed: %v", err)
-	}
-	if err := r.register("/topic/b", "wf-1", "run-1", "sig-2"); err != nil {
-		t.Fatalf("register /topic/b wf-1 failed: %v", err)
-	}
-	if err := r.register("/topic/a", "wf-2", "run-2", "sig-3"); err != nil {
-		t.Fatalf("register /topic/a wf-2 failed: %v", err)
-	}
-
-	r.deregisterWorkflow("wf-1", "run-1")
-
-	if got := r.subscriberCount("/topic/b"); got != 0 {
-		t.Errorf("expected /topic/b to have 0 subscribers, got %d", got)
-	}
-	if !slices.Contains(mqtt.unsubscribedTopics(), "/topic/b") {
-		t.Errorf("expected unsubscribe from /topic/b, got %v", mqtt.unsubscribedTopics())
-	}
-
-	if got := r.subscriberCount("/topic/a"); got != 1 {
-		t.Errorf("expected /topic/a to have 1 subscriber, got %d", got)
-	}
-	if slices.Contains(mqtt.unsubscribedTopics(), "/topic/a") {
-		t.Errorf("did not expect unsubscribe from /topic/a, got %v", mqtt.unsubscribedTopics())
-	}
-}
-
-func TestRegistryResubscribeAll(t *testing.T) {
+func TestRegistryFreshBrokerSessionSubscribesAll(t *testing.T) {
 	mqttClient := newMockMQTTClient()
 	tc := &mockTemporalClient{}
 	r := newTestRegistry(t, mqttClient, tc, nil)
 
-	if err := r.register("/sensors/temp", "wf-1", "run-1", "sig-1"); err != nil {
-		t.Fatalf("register /sensors/temp failed: %v", err)
-	}
-	if err := r.register("/devices/status", "wf-2", "run-2", "sig-2"); err != nil {
-		t.Fatalf("register /devices/status failed: %v", err)
-	}
+	registerTestSubscription(t, r, "/sensors/temp", "wf-1", "run-1", "sig-1")
+	registerTestSubscription(t, r, "/devices/status", "wf-2", "run-2", "sig-2")
 
 	mqttClient.subscriptions = make(map[string]pahomqtt.MessageHandler)
 
-	r.resubscribeAll()
+	if err := r.reconcileBrokerSession(t.Context(), []string{"/sensors/temp", "/devices/status"}, false); err != nil {
+		t.Fatal(err)
+	}
 
 	topics := mqttClient.subscribedTopics()
 	if len(topics) != 2 {
@@ -589,6 +867,139 @@ func TestRegistryResubscribeAll(t *testing.T) {
 	}
 	if mqttClient.subscriptions["/devices/status"] != nil {
 		t.Fatal("expected /devices/status resubscribe callback to use default handler")
+	}
+}
+
+func TestRegistryResumedBrokerSessionOnlyChangesInterests(t *testing.T) {
+	r, err := newTopicRegistry(nil, &mockTemporalClient{}, nil, slogt.New(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	registerTestSubscription(t, r, "/existing", "wf-1", "run", "sig-1")
+	mqttClient := newMockMQTTClient()
+	r.setClient(mqttClient)
+	previous := []string{"/existing", "/stale"}
+	if err := r.reconcileBrokerSession(t.Context(), previous, true); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(mqttClient.subscribedTopics(), []string{"/existing"}) || !slices.Equal(mqttClient.unsubscribedTopics(), []string{"/stale"}) {
+		t.Fatalf("resumed session reconciliation: subscribes=%v unsubscribes=%v", mqttClient.subscribedTopics(), mqttClient.unsubscribedTopics())
+	}
+	registerTestSubscription(t, r, "/new", "wf-2", "run", "sig-2")
+	if mqttClient.subscribeCalls != 2 || !slices.Contains(mqttClient.subscribedTopics(), "/new") {
+		t.Fatalf("new interest was not subscribed: %v", mqttClient.subscribedTopics())
+	}
+	if err := r.reconcileBrokerSession(t.Context(), nil, true); err != nil || mqttClient.subscribeCalls != 2 {
+		t.Fatalf("healthy filters replayed within one connection: calls=%d error=%v", mqttClient.subscribeCalls, err)
+	}
+}
+
+func TestRegistryUncertainUnsubscribeResubscribesRenewedInterest(t *testing.T) {
+	r, err := newTopicRegistry(nil, &mockTemporalClient{}, nil, slogt.New(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	mqttClient := newMockMQTTClient()
+	mqttClient.unsubscribeErr = errors.New("UNSUBACK lost")
+	r.setClient(mqttClient)
+	if err := r.reconcileBrokerSession(t.Context(), []string{"events"}, true); err == nil {
+		t.Fatal("unsubscribe failure returned nil")
+	}
+	r.register("events", "workflow", "run", "signal")
+	mqttClient.unsubscribeErr = nil
+	if err := r.reconcileBrokerSession(t.Context(), nil, true); err != nil {
+		t.Fatal(err)
+	}
+	if mqttClient.subscribeCalls != 1 {
+		t.Fatalf("renewed interest triggered %d SUBSCRIBE calls, want one after uncertain UNSUBSCRIBE", mqttClient.subscribeCalls)
+	}
+}
+
+type deadlineEntrypoints struct {
+	check func(context.Context)
+}
+
+func (d *deadlineEntrypoints) GetLatestEntrypoints(ctx context.Context, _ scriptrt.EntrypointType) ([]*scriptrt.Entrypoint, error) {
+	d.check(ctx)
+	return nil, nil
+}
+
+func TestCollectorDiscoveryCallsHaveIndividualDeadlines(t *testing.T) {
+	checked := make(map[string]bool)
+	check := func(name string) func(context.Context) {
+		return func(ctx context.Context) {
+			t.Helper()
+			deadline, ok := ctx.Deadline()
+			if !ok || time.Until(deadline) < 8*time.Second || time.Until(deadline) > signalStoreTimeout {
+				t.Errorf("%s deadline = %v, want a fresh %s budget", name, deadline, signalStoreTimeout)
+			}
+			checked[name] = true
+		}
+	}
+	sc := &mockSignalstoreClient{
+		signals: []signalstore.Signal{{ID: uuid.New(), Kind: signalKind, WorkflowID: "gone", RunID: "run", Metadata: map[string]any{"topic": "events"}}},
+		onGet:   check("signalstore.Get"), onRemove: check("signalstore.Remove"),
+	}
+	r := newTestRegistry(t, nil, &mockTemporalClient{}, sc)
+	if err := r.rebuildFromStore(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	runtime := &Runtime{machineStateEntrypoints: &deadlineEntrypoints{check: check("GetLatestEntrypoints")}}
+	if err := runtime.refreshMachineStateEntrypoints(t.Context(), r); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"signalstore.Get", "signalstore.Remove", "GetLatestEntrypoints"} {
+		if !checked[name] {
+			t.Errorf("%s was not called", name)
+		}
+	}
+}
+
+func TestRegistryTimedOutUnsubscribeSurvivesRestart(t *testing.T) {
+	for _, renewed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("renewed_%t", renewed), func(t *testing.T) {
+			mqttClient := newMockMQTTClient()
+			mqttClient.unsubscribeToken = &mockToken{done: make(chan struct{})}
+			first := newTestRegistry(t, mqttClient, &mockTemporalClient{}, nil)
+			first.register("healthy", "wf", "run", "signal")
+			ctx, cancel := context.WithTimeout(t.Context(), 25*time.Millisecond)
+			defer cancel()
+			if err := first.reconcileBrokerSession(ctx, []string{"healthy", "stale"}, true); !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("timed-out UNSUBSCRIBE error = %v, want deadline exceeded", err)
+			}
+			checkpoint := first.brokerTopicsSnapshot()
+			if !slices.Equal(checkpoint, []string{"healthy", "stale"}) {
+				t.Fatalf("failed removal lost a known filter: %v", checkpoint)
+			}
+
+			mqttClient.unsubscribeToken = nil
+			priorSubscribes := mqttClient.subscribeCalls
+			second := newTestRegistry(t, mqttClient, &mockTemporalClient{}, nil)
+			second.setClient(mqttClient)
+			second.register("healthy", "wf", "run", "signal")
+			if renewed {
+				second.register("stale", "wf", "run", "signal")
+			}
+			if err := second.reconcileBrokerSession(t.Context(), checkpoint, true); err != nil {
+				t.Fatal(err)
+			}
+			wantSubscribes := 1
+			if renewed {
+				wantSubscribes++
+			}
+			if got := mqttClient.subscribeCalls - priorSubscribes; got != wantSubscribes {
+				t.Fatalf("successor made %d SUBSCRIBE calls, want %d", got, wantSubscribes)
+			}
+			if renewed && len(mqttClient.unsubscribedTopics()) != 0 {
+				t.Fatal("renewed filter was unsubscribed")
+			}
+			if !renewed && !slices.Equal(mqttClient.unsubscribedTopics(), []string{"stale"}) {
+				t.Fatalf("uncertain removal was not retried: %v", mqttClient.unsubscribedTopics())
+			}
+			if !renewed && !slices.Equal(second.brokerTopicsSnapshot(), []string{"healthy"}) {
+				t.Fatal("acknowledged cleanup kept the obsolete filter")
+			}
+		})
 	}
 }
 
@@ -610,27 +1021,31 @@ func TestMachineStateWorkflowIDDistinguishesScriptAndCallback(t *testing.T) {
 func TestRegistryMachineStateStartsOneWorkflowPerIncident(t *testing.T) {
 	mqttClient := newMockMQTTClient()
 	r := newTestRegistry(t, mqttClient, &mockTemporalClient{}, nil)
+	var logs bytes.Buffer
+	r.logger = slog.New(slog.NewJSONHandler(&logs, nil))
 
 	var requests []core.WorkflowExecutionRequest
-	r.configureMachineStateStarter("task-queue", func(_ context.Context, req core.WorkflowExecutionRequest) (client.WorkflowRun, error) {
+	r.taskQueue = "task-queue"
+	r.executeWorkflow = func(_ context.Context, req core.WorkflowExecutionRequest) (client.WorkflowRun, error) {
 		requests = append(requests, req)
 		return nil, nil
-	})
+	}
 	entrypoint := scriptrt.NewTestEntrypoint("breakfix_machine_state", EntrypointTypeOnMachineState, uuid.New(), "repair.star")
-	if err := r.refreshMachineStateEntrypoints(t.Context(), []*scriptrt.Entrypoint{entrypoint}); err != nil {
+	if err := refreshTestMachineStateEntrypoints(t, r, []*scriptrt.Entrypoint{entrypoint}); err != nil {
 		t.Fatalf("refreshMachineStateEntrypoints() error = %v", err)
 	}
 
-	mqttClient.simulateMessage("NICO/v1/machine/host-1/state", `{
+	firstPayload := `{
 		"machine_id":"host-1",
 		"timestamp":"2026-09-18T10:00:00Z",
 		"managed_host_state":{
 			"state":"failed",
 			"machine_id":"component-1",
-			"details":{"failed_at":"2026-09-18T09:59:00Z","source":"state-machine"},
+			"details":{"failed_at":"2026-09-18T09:59:00Z","source":"state-machiné"},
 			"retry_count":0
 		}
-	}`)
+	}`
+	mqttClient.simulateMessage("NICO/v1/machine/host-1/state", firstPayload)
 	mqttClient.simulateMessage("NICO/v1/machine/host-1/state", `{
 		"machine_id":"host-1",
 		"timestamp":"2026-09-18T10:01:00Z",
@@ -644,6 +1059,13 @@ func TestRegistryMachineStateStartsOneWorkflowPerIncident(t *testing.T) {
 
 	if len(requests) != 2 {
 		t.Fatalf("executeWorkflow calls = %d, want 2", len(requests))
+	}
+	record := mqttLogRecord(t, &logs, "machine-state workflow dispatched")
+	if record["level"] != "INFO" || record["topic"] != "NICO/v1/machine/host-1/state" || record["script"] != "repair.star" || record["entrypoint"] != entrypoint.Name() || record["payload_bytes"] != float64(len(firstPayload)) || record["workflow_id"] != requests[0].WorkflowID {
+		t.Fatalf("machine-state success log missing message size or recipient: %v", record)
+	}
+	if _, present := record["payload"]; present {
+		t.Fatalf("machine-state success log contains raw payload: %v", record)
 	}
 	if requests[0].WorkflowID != requests[1].WorkflowID {
 		t.Fatalf("duplicate incident workflow IDs differ: %q != %q", requests[0].WorkflowID, requests[1].WorkflowID)
@@ -675,10 +1097,13 @@ func TestRegistryMachineStateStartsOneWorkflowPerIncident(t *testing.T) {
 func TestRegistryMachineStateRedeliveryAfterCompletedRunIsDeduplicated(t *testing.T) {
 	mqttClient := newMockMQTTClient()
 	r := newTestRegistry(t, mqttClient, &mockTemporalClient{}, nil)
+	var logs bytes.Buffer
+	r.logger = slog.New(slog.NewJSONHandler(&logs, nil))
 
 	completed := make(map[string]struct{})
 	var starts int
-	r.configureMachineStateStarter("task-queue", func(_ context.Context, req core.WorkflowExecutionRequest) (client.WorkflowRun, error) {
+	r.taskQueue = "task-queue"
+	r.executeWorkflow = func(_ context.Context, req core.WorkflowExecutionRequest) (client.WorkflowRun, error) {
 		var opts core.ExecuteWorkflowOptions
 		for _, option := range req.Options {
 			option(&opts)
@@ -692,9 +1117,9 @@ func TestRegistryMachineStateRedeliveryAfterCompletedRunIsDeduplicated(t *testin
 		completed[req.WorkflowID] = struct{}{}
 		starts++
 		return nil, nil
-	})
+	}
 	entrypoint := scriptrt.NewTestEntrypoint("breakfix_machine_state", EntrypointTypeOnMachineState, uuid.New(), "repair.star")
-	if err := r.refreshMachineStateEntrypoints(t.Context(), []*scriptrt.Entrypoint{entrypoint}); err != nil {
+	if err := refreshTestMachineStateEntrypoints(t, r, []*scriptrt.Entrypoint{entrypoint}); err != nil {
 		t.Fatalf("refreshMachineStateEntrypoints() error = %v", err)
 	}
 
@@ -716,6 +1141,13 @@ func TestRegistryMachineStateRedeliveryAfterCompletedRunIsDeduplicated(t *testin
 	if !first.isAcknowledged() || !redelivery.isAcknowledged() {
 		t.Fatal("successful and duplicate deliveries must both be acknowledged")
 	}
+	record := mqttLogRecord(t, &logs, "duplicate machine-state incident ignored")
+	if record["topic"] != "NICO/v1/machine/host-1/state" || record["payload_bytes"] != float64(len(payload)) || record["workflow_id"] == nil {
+		t.Fatalf("duplicate incident log missing message size or workflow identity: %v", record)
+	}
+	if _, present := record["payload"]; present {
+		t.Fatalf("duplicate incident log contains raw payload: %v", record)
+	}
 }
 
 func TestRegistryMachineStateDispatchRetriesWithoutReconnect(t *testing.T) {
@@ -723,15 +1155,16 @@ func TestRegistryMachineStateDispatchRetriesWithoutReconnect(t *testing.T) {
 	r := newTestRegistry(t, mqttClient, &mockTemporalClient{}, nil)
 
 	var calls int
-	r.configureMachineStateStarter("task-queue", func(_ context.Context, _ core.WorkflowExecutionRequest) (client.WorkflowRun, error) {
+	r.taskQueue = "task-queue"
+	r.executeWorkflow = func(_ context.Context, _ core.WorkflowExecutionRequest) (client.WorkflowRun, error) {
 		calls++
 		if calls == 1 {
 			return nil, fmt.Errorf("temporal unavailable")
 		}
 		return nil, nil
-	})
+	}
 	entrypoint := scriptrt.NewTestEntrypoint("breakfix_machine_state", EntrypointTypeOnMachineState, uuid.New(), "repair.star")
-	if err := r.refreshMachineStateEntrypoints(t.Context(), []*scriptrt.Entrypoint{entrypoint}); err != nil {
+	if err := refreshTestMachineStateEntrypoints(t, r, []*scriptrt.Entrypoint{entrypoint}); err != nil {
 		t.Fatalf("refreshMachineStateEntrypoints() error = %v", err)
 	}
 
@@ -754,21 +1187,27 @@ func TestRegistryMachineStateDispatchRetriesWithoutReconnect(t *testing.T) {
 	}
 }
 
-func TestRegistryMachineStateDispatchExhaustsRetriesWithoutAck(t *testing.T) {
+func TestRegistryMachineStateDispatchAcknowledgesAfterFailedAttempts(t *testing.T) {
 	mqttClient := newMockMQTTClient()
 	r := newTestRegistry(t, mqttClient, &mockTemporalClient{}, nil)
+	var logs bytes.Buffer
+	r.logger = slog.New(slog.NewJSONHandler(&logs, nil))
 
 	var calls int
-	r.configureMachineStateStarter("task-queue", func(_ context.Context, _ core.WorkflowExecutionRequest) (client.WorkflowRun, error) {
+	r.taskQueue = "task-queue"
+	r.executeWorkflow = func(_ context.Context, _ core.WorkflowExecutionRequest) (client.WorkflowRun, error) {
 		calls++
 		return nil, fmt.Errorf("temporal unavailable")
-	})
+	}
 	entrypoint := scriptrt.NewTestEntrypoint("breakfix_machine_state", EntrypointTypeOnMachineState, uuid.New(), "repair.star")
-	if err := r.refreshMachineStateEntrypoints(t.Context(), []*scriptrt.Entrypoint{entrypoint}); err != nil {
+	if err := refreshTestMachineStateEntrypoints(t, r, []*scriptrt.Entrypoint{entrypoint}); err != nil {
 		t.Fatalf("refreshMachineStateEntrypoints() error = %v", err)
 	}
 
-	message := mqttClient.simulateMessage("NICO/v1/machine/host-1/state", `{
+	handler, reconnect, drain := newCollectorCallbacks(t.Context(), r)
+	defer drain()
+	mqttClient.defaultHandler = handler
+	payload := `{
 		"machine_id":"host-1",
 		"timestamp":"2026-09-18T10:00:00Z",
 		"managed_host_state":{
@@ -776,9 +1215,22 @@ func TestRegistryMachineStateDispatchExhaustsRetriesWithoutAck(t *testing.T) {
 			"machine_id":"component-1",
 			"details":{"failed_at":"2026-09-18T09:59:00Z","source":"state-machine"}
 		}
-	}`)
-	if message.isAcknowledged() {
-		t.Fatal("message was acknowledged after all dispatch attempts failed")
+	}`
+	message := mqttClient.simulateMessage("NICO/v1/machine/host-1/state", payload)
+	if !message.isAcknowledged() {
+		t.Fatal("completed machine-state dispatch attempts did not acknowledge")
+	}
+	record := mqttLogRecord(t, &logs, "failed to start machine-state workflow")
+	if record["level"] != "WARN" || record["topic"] != "NICO/v1/machine/host-1/state" || record["payload_bytes"] != float64(len(payload)) || record["script"] != "repair.star" || record["entrypoint"] != entrypoint.Name() || record["error"] == nil {
+		t.Fatalf("machine-state failure log missing message size, recipient, or error: %v", record)
+	}
+	if _, present := record["payload"]; present {
+		t.Fatalf("machine-state failure log contains raw payload: %v", record)
+	}
+	select {
+	case <-reconnect:
+		t.Fatal("failed machine-state start requested broker replay")
+	default:
 	}
 	if calls != 1+len(machineStateDispatchRetryDelays) {
 		t.Fatalf("executeWorkflow calls = %d, want %d", calls, 1+len(machineStateDispatchRetryDelays))
@@ -790,15 +1242,16 @@ func TestRegistryMachineStateRetryTreatsAlreadyExistingWorkflowAsSuccess(t *test
 	r := newTestRegistry(t, mqttClient, &mockTemporalClient{}, nil)
 
 	var calls int
-	r.configureMachineStateStarter("task-queue", func(_ context.Context, _ core.WorkflowExecutionRequest) (client.WorkflowRun, error) {
+	r.taskQueue = "task-queue"
+	r.executeWorkflow = func(_ context.Context, _ core.WorkflowExecutionRequest) (client.WorkflowRun, error) {
 		calls++
 		if calls == 1 {
 			return nil, fmt.Errorf("temporal response unavailable")
 		}
 		return nil, fmt.Errorf("workflow started on first attempt: %w", core.ErrWorkflowAlreadyExists)
-	})
+	}
 	entrypoint := scriptrt.NewTestEntrypoint("breakfix_machine_state", EntrypointTypeOnMachineState, uuid.New(), "repair.star")
-	if err := r.refreshMachineStateEntrypoints(t.Context(), []*scriptrt.Entrypoint{entrypoint}); err != nil {
+	if err := refreshTestMachineStateEntrypoints(t, r, []*scriptrt.Entrypoint{entrypoint}); err != nil {
 		t.Fatalf("refreshMachineStateEntrypoints() error = %v", err)
 	}
 
@@ -823,17 +1276,19 @@ func TestRegistryMachineStatePreservesSubscriptionTenantContext(t *testing.T) {
 	const tenantUUID = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
 	var gotTenantUUID string
 	var gotContextErr error
-	r.configureMachineStateStarter("task-queue", func(ctx context.Context, _ core.WorkflowExecutionRequest) (client.WorkflowRun, error) {
+	r.taskQueue = "task-queue"
+	r.executeWorkflow = func(ctx context.Context, _ core.WorkflowExecutionRequest) (client.WorkflowRun, error) {
 		gotTenantUUID = tenantcontext.ExecutionTenantIdentityFromContext(ctx).TenantUUID
 		gotContextErr = ctx.Err()
 		return nil, nil
-	})
+	}
 	entrypoint := scriptrt.NewTestEntrypoint("breakfix_machine_state", EntrypointTypeOnMachineState, uuid.New(), "repair.star")
-	subscriptionContext, cancel := context.WithCancel(tenantcontext.WithTenantUUIDInContext(t.Context(), tenantUUID))
-	if err := r.refreshMachineStateEntrypoints(subscriptionContext, []*scriptrt.Entrypoint{entrypoint}); err != nil {
+	if err := refreshTestMachineStateEntrypoints(t, r, []*scriptrt.Entrypoint{entrypoint}); err != nil {
 		t.Fatalf("refreshMachineStateEntrypoints() error = %v", err)
 	}
-	cancel()
+	handler, _, drain := newCollectorCallbacks(tenantcontext.WithTenantUUIDInContext(t.Context(), tenantUUID), r)
+	defer drain()
+	mqttClient.defaultHandler = handler
 
 	mqttClient.simulateMessage("NICO/v1/machine/host-1/state", `{
 		"machine_id":"host-1",
@@ -849,7 +1304,7 @@ func TestRegistryMachineStatePreservesSubscriptionTenantContext(t *testing.T) {
 		t.Fatalf("dispatch tenant UUID = %q, want %q", gotTenantUUID, tenantUUID)
 	}
 	if gotContextErr != nil {
-		t.Fatalf("dispatch context inherited cancellation: %v", gotContextErr)
+		t.Fatalf("dispatch used stale subscription context: %v", gotContextErr)
 	}
 }
 
@@ -858,12 +1313,13 @@ func TestRegistryMachineStateIgnoresNonFailureState(t *testing.T) {
 	r := newTestRegistry(t, mqttClient, &mockTemporalClient{}, nil)
 
 	var calls int
-	r.configureMachineStateStarter("task-queue", func(_ context.Context, _ core.WorkflowExecutionRequest) (client.WorkflowRun, error) {
+	r.taskQueue = "task-queue"
+	r.executeWorkflow = func(_ context.Context, _ core.WorkflowExecutionRequest) (client.WorkflowRun, error) {
 		calls++
 		return nil, nil
-	})
+	}
 	entrypoint := scriptrt.NewTestEntrypoint("breakfix_machine_state", EntrypointTypeOnMachineState, uuid.New(), "repair.star")
-	if err := r.refreshMachineStateEntrypoints(t.Context(), []*scriptrt.Entrypoint{entrypoint}); err != nil {
+	if err := refreshTestMachineStateEntrypoints(t, r, []*scriptrt.Entrypoint{entrypoint}); err != nil {
 		t.Fatalf("refreshMachineStateEntrypoints() error = %v", err)
 	}
 
@@ -880,9 +1336,10 @@ func TestRegistryMachineStateIgnoresNonFailureState(t *testing.T) {
 
 func TestRegistryMachineStateRejectsTopicPayloadMismatch(t *testing.T) {
 	r := newTestRegistry(t, nil, &mockTemporalClient{}, nil)
-	r.configureMachineStateStarter("task-queue", func(_ context.Context, _ core.WorkflowExecutionRequest) (client.WorkflowRun, error) {
+	r.taskQueue = "task-queue"
+	r.executeWorkflow = func(_ context.Context, _ core.WorkflowExecutionRequest) (client.WorkflowRun, error) {
 		return nil, nil
-	})
+	}
 	entrypoint := scriptrt.NewTestEntrypoint("breakfix_machine_state", EntrypointTypeOnMachineState, uuid.New(), "repair.star")
 
 	err := r.startMachineStateWorkflow(
@@ -906,9 +1363,10 @@ func TestRegistryMachineStateRejectsTopicPayloadMismatch(t *testing.T) {
 
 func TestRegistryMachineStateDuplicateIsIgnored(t *testing.T) {
 	r := newTestRegistry(t, nil, &mockTemporalClient{}, nil)
-	r.configureMachineStateStarter("task-queue", func(_ context.Context, _ core.WorkflowExecutionRequest) (client.WorkflowRun, error) {
+	r.taskQueue = "task-queue"
+	r.executeWorkflow = func(_ context.Context, _ core.WorkflowExecutionRequest) (client.WorkflowRun, error) {
 		return nil, fmt.Errorf("duplicate: %w", core.ErrWorkflowAlreadyExists)
-	})
+	}
 	entrypoint := scriptrt.NewTestEntrypoint("breakfix_machine_state", EntrypointTypeOnMachineState, uuid.New(), "repair.star")
 
 	err := r.startMachineStateWorkflow(
@@ -942,9 +1400,10 @@ func TestRegistryMachineStateDispatchAttemptMetrics(t *testing.T) {
 	r.machineStateDispatchAttempts = counter
 
 	var dispatchErr error
-	r.configureMachineStateStarter("task-queue", func(_ context.Context, _ core.WorkflowExecutionRequest) (client.WorkflowRun, error) {
+	r.taskQueue = "task-queue"
+	r.executeWorkflow = func(_ context.Context, _ core.WorkflowExecutionRequest) (client.WorkflowRun, error) {
 		return nil, dispatchErr
-	})
+	}
 	sub := machineStateSubscription{entrypoint: scriptrt.NewTestEntrypoint("breakfix_machine_state", EntrypointTypeOnMachineState, uuid.New(), "repair.star")}
 	const topic = "NICO/v1/machine/host-1/state"
 	const failed = `{"machine_id":"host-1","timestamp":"2026-09-18T10:00:00Z","managed_host_state":{"state":"failed","machine_id":"dpu-1","details":{"failed_at":"2026-09-18T09:59:00Z"}}}`
@@ -976,7 +1435,7 @@ func TestRegistryMachineStateDispatchAttemptMetrics(t *testing.T) {
 	}
 	dispatchErr = nil
 	secondEntrypoint := scriptrt.NewTestEntrypoint("another_machine_state", EntrypointTypeOnMachineState, uuid.New(), "repair.star")
-	if err := r.refreshMachineStateEntrypoints(t.Context(), []*scriptrt.Entrypoint{sub.entrypoint, secondEntrypoint}); err != nil {
+	if err := refreshTestMachineStateEntrypoints(t, r, []*scriptrt.Entrypoint{sub.entrypoint, secondEntrypoint}); err != nil {
 		t.Fatalf("refreshMachineStateEntrypoints() error = %v", err)
 	}
 	mqttClient.simulateMessage(topic, failed)
@@ -1027,14 +1486,14 @@ func TestRegistryMachineStateRefreshSubscriptionLifecycle(t *testing.T) {
 	r := newTestRegistry(t, mqttClient, &mockTemporalClient{}, nil)
 	entrypoint := scriptrt.NewTestEntrypoint("breakfix_machine_state", EntrypointTypeOnMachineState, uuid.New(), "repair.star")
 
-	if err := r.refreshMachineStateEntrypoints(t.Context(), []*scriptrt.Entrypoint{entrypoint}); err != nil {
+	if err := refreshTestMachineStateEntrypoints(t, r, []*scriptrt.Entrypoint{entrypoint}); err != nil {
 		t.Fatalf("refreshMachineStateEntrypoints() error = %v", err)
 	}
 	if !slices.Contains(mqttClient.subscribedTopics(), NICOMachineStateTopic) {
 		t.Fatalf("subscribed topics = %v, want %q", mqttClient.subscribedTopics(), NICOMachineStateTopic)
 	}
 
-	if err := r.refreshMachineStateEntrypoints(t.Context(), nil); err != nil {
+	if err := refreshTestMachineStateEntrypoints(t, r, nil); err != nil {
 		t.Fatalf("refreshMachineStateEntrypoints(nil) error = %v", err)
 	}
 	if !slices.Contains(mqttClient.unsubscribedTopics(), NICOMachineStateTopic) {
@@ -1046,7 +1505,8 @@ func TestMachineStateSustainedTrafficKeepsBoundedIncidentDispatch(t *testing.T) 
 	mqttClient := newMockMQTTClient()
 	registry := newTestRegistry(t, mqttClient, &mockTemporalClient{}, nil)
 	started := make(map[string]bool)
-	registry.configureMachineStateStarter("task-queue", func(_ context.Context, req core.WorkflowExecutionRequest) (client.WorkflowRun, error) {
+	registry.taskQueue = "task-queue"
+	registry.executeWorkflow = func(_ context.Context, req core.WorkflowExecutionRequest) (client.WorkflowRun, error) {
 		if !req.BoundHistory {
 			t.Fatal("incident missing its history guard")
 		}
@@ -1055,9 +1515,9 @@ func TestMachineStateSustainedTrafficKeepsBoundedIncidentDispatch(t *testing.T) 
 		}
 		started[req.WorkflowID] = true
 		return nil, nil
-	})
+	}
 	entrypoint := scriptrt.NewTestEntrypoint("repair", EntrypointTypeOnMachineState, uuid.New(), "repair.star")
-	if err := registry.refreshMachineStateEntrypoints(t.Context(), []*scriptrt.Entrypoint{entrypoint}); err != nil {
+	if err := refreshTestMachineStateEntrypoints(t, registry, []*scriptrt.Entrypoint{entrypoint}); err != nil {
 		t.Fatal(err)
 	}
 	first := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
@@ -1071,73 +1531,5 @@ func TestMachineStateSustainedTrafficKeepsBoundedIncidentDispatch(t *testing.T) 
 	}
 	if len(started) != 1000 {
 		t.Fatalf("incident executions=%d; want 1000 deduplicated, individually guarded workflows", len(started))
-	}
-}
-
-func TestEnsureRegistryPrunesMissingWorkflowAndDelivers(t *testing.T) {
-	topic := "sensors/+/state"
-	orphanID, runningID := uuid.New(), uuid.New()
-	sc := &mockSignalstoreClient{signals: []signalstore.Signal{
-		{ID: orphanID, Kind: signalKind, WorkflowID: "missing", RunID: "expired-run", Metadata: map[string]any{"topic": topic}},
-		{ID: runningID, Kind: signalKind, WorkflowID: "running", RunID: "active-run", Metadata: map[string]any{"topic": topic}},
-	}}
-	var delivered []string
-	tc := &mockTemporalClient{
-		DescribeWorkflowExecutionFunc: func(_ context.Context, workflowID, runID string) (*workflowservice.DescribeWorkflowExecutionResponse, error) {
-			if workflowID == "missing" && runID == "expired-run" {
-				return nil, serviceerror.NewNotFound("workflow history expired")
-			}
-			if workflowID != "running" || runID != "active-run" {
-				t.Fatalf("unexpected describe: %q %q", workflowID, runID)
-			}
-			return &workflowservice.DescribeWorkflowExecutionResponse{
-				WorkflowExecutionInfo: &workflow.WorkflowExecutionInfo{Status: enums.WORKFLOW_EXECUTION_STATUS_RUNNING},
-			}, nil
-		},
-		SignalWorkflowFunc: func(_ context.Context, workflowID, runID, signalName string, arg interface{}) error {
-			if runID != "active-run" || arg != "ready" {
-				t.Errorf("unexpected signal: run=%q payload=%v", runID, arg)
-			}
-			delivered = append(delivered, workflowID+"/"+signalName)
-			return nil
-		},
-	}
-	mqttClient := newMockMQTTClient()
-	connectCalls := 0
-	m := &Module{
-		runtime: &Runtime{
-			cfg:    &ModuleConfig{BrokerURL: "tcp://test:1883"},
-			sc:     sc,
-			logger: slogt.New(t),
-			connectFunc: func(_ *ModuleConfig, _ pahomqtt.OnConnectHandler, handler pahomqtt.MessageHandler, _ *slog.Logger) (pahomqtt.Client, error) {
-				connectCalls++
-				mqttClient.defaultHandler = handler
-				return mqttClient, nil
-			},
-		},
-	}
-	ctx := temporalutil.WithClient(context.Background(), tc)
-	if err := m.runtime.ensureConnected(ctx); err != nil {
-		t.Fatalf("ensureConnected failed: %v", err)
-	}
-	if len(sc.removed) != 1 || sc.removed[0] != orphanID.String() {
-		t.Fatalf("removed signals = %v, want only %s", sc.removed, orphanID)
-	}
-	if _, err := m.registerActivity(ctx, registerArgs{Topic: topic, WorkflowID: "new", RunID: "active-run", SignalName: "new-signal"}); err != nil {
-		t.Fatalf("registerActivity failed: %v", err)
-	}
-	if err := m.runtime.ensureConnected(ctx); err != nil {
-		t.Fatalf("subsequent ensureConnected failed: %v", err)
-	}
-	if connectCalls != 1 {
-		t.Errorf("connect calls = %d, want 1", connectCalls)
-	}
-	if msg := mqttClient.simulateMessage("sensors/device1/state", "ready"); !msg.isAcknowledged() {
-		t.Error("message was not acknowledged")
-	}
-	slices.Sort(delivered)
-	want := []string{"new/new-signal", "running/" + runningID.String()}
-	if !slices.Equal(delivered, want) {
-		t.Errorf("deliveries = %v, want %v", delivered, want)
 	}
 }

@@ -4,12 +4,31 @@
 package modules
 
 import (
+	"context"
 	"errors"
 	"strings"
 	"testing"
 
 	"github.com/dsx-ai-factory/remediation-orchestrator/sdk/core"
 )
+
+type testCurrentConfig struct{ value string }
+
+func (*testCurrentConfig) Validate() error { return nil }
+
+func TestReadCurrentConfig(t *testing.T) {
+	var cfg testCurrentConfig
+	if present, err := ReadCurrentConfig(t.Context(), &cfg); present || err != nil {
+		t.Fatalf("static module reader: present=%t error=%v", present, err)
+	}
+	ctx := WithCurrentConfigReader(t.Context(), func(_ context.Context, dest ModuleConfig) error {
+		dest.(*testCurrentConfig).value = "active"
+		return nil
+	})
+	if present, err := ReadCurrentConfig(ctx, &cfg); !present || err != nil || cfg.value != "active" {
+		t.Fatalf("dynamic module reader: present=%t error=%v config=%+v", present, err, cfg)
+	}
+}
 
 // LoadAll skips a module on ErrDependencyNotConfigured, and the tenant skip
 // report counts ErrSingleTenantOnly as a skip by design, so RequireCore's

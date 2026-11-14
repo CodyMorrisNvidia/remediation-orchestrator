@@ -5,6 +5,7 @@ package mqtt
 
 import (
 	"context"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -17,24 +18,39 @@ import (
 )
 
 type mockToken struct {
-	err error
+	err    error
+	result map[string]byte
+	done   <-chan struct{}
 }
 
 func (t *mockToken) Wait() bool                     { return true }
 func (t *mockToken) WaitTimeout(time.Duration) bool { return true }
-func (t *mockToken) Done() <-chan struct{}          { ch := make(chan struct{}); close(ch); return ch }
-func (t *mockToken) Error() error                   { return t.err }
+func (t *mockToken) Done() <-chan struct{} {
+	if t.done != nil {
+		return t.done
+	}
+	ch := make(chan struct{})
+	close(ch)
+	return ch
+}
+func (t *mockToken) Error() error            { return t.err }
+func (t *mockToken) Result() map[string]byte { return t.result }
 
 type mockMQTTClient struct {
 	pahomqtt.Client
 
-	mu             sync.Mutex
-	subscriptions  map[string]pahomqtt.MessageHandler
-	defaultHandler pahomqtt.MessageHandler
-	unsubscribed   []string
-	subscribeCalls int
-	subscribeErr   error
-	unsubscribeErr error
+	mu                 sync.Mutex
+	subscriptions      map[string]pahomqtt.MessageHandler
+	defaultHandler     pahomqtt.MessageHandler
+	unsubscribed       []string
+	subscribeCalls     int
+	subscribeErr       error
+	subscribeGrant     *byte
+	subscribeToken     pahomqtt.Token
+	subscribeStarted   chan struct{}
+	unsubscribeErr     error
+	unsubscribeToken   pahomqtt.Token
+	unsubscribeStarted chan struct{}
 }
 
 func newMockMQTTClient() *mockMQTTClient {
@@ -47,16 +63,34 @@ func (m *mockMQTTClient) Subscribe(topic string, qos byte, callback pahomqtt.Mes
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.subscribeCalls++
+	if m.subscribeToken != nil {
+		if m.subscribeStarted != nil {
+			close(m.subscribeStarted)
+		}
+		return m.subscribeToken
+	}
 	if m.subscribeErr != nil {
 		return &mockToken{err: m.subscribeErr}
 	}
-	m.subscriptions[topic] = callback
-	return &mockToken{}
+	grant := qos
+	if m.subscribeGrant != nil {
+		grant = *m.subscribeGrant
+	}
+	if grant <= 2 {
+		m.subscriptions[topic] = callback
+	}
+	return &mockToken{result: map[string]byte{topic: grant}}
 }
 
 func (m *mockMQTTClient) Unsubscribe(topics ...string) pahomqtt.Token {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.unsubscribeToken != nil {
+		if m.unsubscribeStarted != nil {
+			close(m.unsubscribeStarted)
+		}
+		return m.unsubscribeToken
+	}
 	if m.unsubscribeErr != nil {
 		return &mockToken{err: m.unsubscribeErr}
 	}
@@ -160,6 +194,8 @@ type mockSignalstoreClient struct {
 	removed   []string
 	getErr    error
 	removeErr error
+	onGet     func(context.Context)
+	onRemove  func(context.Context)
 }
 
 func (m *mockSignalstoreClient) Count(context.Context, ...signalstore.GetOption) (int, error) {
@@ -170,7 +206,10 @@ func (m *mockSignalstoreClient) Create(context.Context, string, string, string, 
 	return "", nil
 }
 
-func (m *mockSignalstoreClient) Get(_ context.Context, _ ...signalstore.GetOption) ([]signalstore.Signal, error) {
+func (m *mockSignalstoreClient) Get(ctx context.Context, _ ...signalstore.GetOption) ([]signalstore.Signal, error) {
+	if m.onGet != nil {
+		m.onGet(ctx)
+	}
 	return m.signals, m.getErr
 }
 
@@ -178,8 +217,16 @@ func (m *mockSignalstoreClient) Kinds(context.Context, ...signalstore.GetOption)
 	return nil, nil
 }
 
-func (m *mockSignalstoreClient) Remove(_ context.Context, name string) error {
+func (m *mockSignalstoreClient) Remove(ctx context.Context, name string) error {
+	if m.onRemove != nil {
+		m.onRemove(ctx)
+	}
 	m.removed = append(m.removed, name)
+	if m.removeErr == nil {
+		m.signals = slices.DeleteFunc(m.signals, func(sig signalstore.Signal) bool {
+			return sig.ID.String() == name
+		})
+	}
 	return m.removeErr
 }
 

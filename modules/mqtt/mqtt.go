@@ -10,6 +10,7 @@ import (
 
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/metric"
+	enums "go.temporal.io/api/enums/v1"
 	"go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/workflow"
 
@@ -21,74 +22,63 @@ import (
 )
 
 const (
-	ensureConnectedScheduleID   = "schedule_mqtt_ensure_connected"
-	ensureConnectedWorkflowName = "ensure_connected"
+	collectScheduleID   = "schedule_mqtt_ensure_connected"
+	collectWorkflowName = "mqtt/collect"
+	discoveryInterval   = 2 * time.Second
 )
 
 var _ core.ScheduleProvider = (*Module)(nil)
 
-// Module exposes MQTT event sources to Starlark workflows.
+// Module exposes MQTT event sources to Starlark workflows. Only collect activities
+// own broker sockets; rebuilding a module cannot take over a live session.
 type Module struct {
 	runtime              *Runtime
 	consumerHealthChecks metric.Int64Counter
-
-	registerFn           temporalutil.ExecuteActivityFunc[registerArgs, registerResult]
-	deregisterWorkflowFn temporalutil.ExecuteActivityFunc[deregisterWorkflowArgs, deregisterWorkflowResult]
-	ensureConnectedFn    temporalutil.ExecuteActivityFunc[ensureConnectedArgs, ensureConnectedResult]
+	collectFn            temporalutil.ExecuteActivityFunc[collectorState, collectorState]
 }
 
-// NewModule creates the MQTT module without opening a broker connection.
 func NewModule(cfg *ModuleConfig, w worker.Worker, ss *signalstoremod.Module, logger *slog.Logger, opts ...Option) (*Module, error) {
 	if ss == nil {
 		return nil, fmt.Errorf("mqtt module requires the signalstore module")
 	}
 	healthChecks, err := otel.GetMeterProvider().Meter("maestro-mqtt").Int64Counter(
-		"maestro_mqtt_consumer_health_checks_total", metric.WithDescription("MQTT maintenance activity attempts by observed connection or refresh outcome"),
+		"maestro_mqtt_consumer_health_checks_total",
+		metric.WithDescription("MQTT collector activity completions grouped by outcome"),
 	)
 	if err != nil {
 		return nil, fmt.Errorf("create MQTT consumer health counter: %w", err)
 	}
-	m := &Module{
-		consumerHealthChecks: healthChecks,
-		runtime:              newRuntime(cfg, ss.Client, logger),
-	}
+	m := &Module{runtime: newRuntime(cfg, ss.Client, logger), consumerHealthChecks: healthChecks}
 	for _, opt := range opts {
 		opt(m)
 	}
 	m.registerActivities(w)
-	w.RegisterWorkflow(ensureConnectedWorkflowName, m.ensureConnectedWorkflow)
+	w.RegisterWorkflow(collectWorkflowName, m.collectWorkflow)
 	return m, nil
 }
 
-func (m *Module) ensureConnectedWorkflow(ctx workflow.Context) error {
-	_, err := m.ensureConnectedFn(ctx, ensureConnectedArgs{}).Get(ctx)
-	return err
-}
-
-// CleanupWorkflow removes in-memory subscriptions for a completed workflow.
-func (m *Module) CleanupWorkflow(ctx workflow.Context) error {
-	if ctx == nil {
-		return nil
+func (m *Module) collectWorkflow(ctx workflow.Context, previous collectorState) (*collectorState, error) {
+	current, err := m.collectFn(ctx, previous).Get(ctx)
+	if err != nil {
+		return nil, err
 	}
-	info := workflow.GetInfo(ctx)
-	_, err := m.deregisterWorkflowFn(ctx, deregisterWorkflowArgs{
-		WorkflowID: info.WorkflowExecution.ID,
-		RunID:      info.WorkflowExecution.RunID,
-	}).Get(ctx)
-	return err
+	// The next activity loads the changed tenant configuration. Carry known
+	// filters so it can remove obsolete ones from a resumed broker session.
+	return nil, workflow.NewContinueAsNewError(ctx, collectWorkflowName, *current)
 }
 
-// ScheduleSpecs keeps the lazy MQTT connection warm after module load.
 func (m *Module) ScheduleSpecs(taskQueue string) []client.ScheduleOptions {
 	return []client.ScheduleOptions{{
-		ID: ensureConnectedScheduleID,
+		ID:      collectScheduleID,
+		Overlap: enums.SCHEDULE_OVERLAP_POLICY_SKIP,
 		Spec: client.ScheduleSpec{
 			Intervals: []client.ScheduleIntervalSpec{{Every: 10 * time.Second}},
 		},
 		Action: &client.ScheduleWorkflowAction{
-			ID:        ensureConnectedScheduleID,
-			Workflow:  ensureConnectedWorkflowName,
+			ID:        collectScheduleID,
+			Workflow:  collectWorkflowName,
 			TaskQueue: taskQueue,
+			Args:      []any{collectorState{}},
 		},
 	}}
 }
@@ -112,10 +102,7 @@ func (m *Module) ToStarDict(s *scriptrt.Session, _ *slog.Logger) scriptrt.StarDi
 				{Name: "event_source", Doc: "An event source for use with patterns.select()."},
 			},
 			func(_ workflow.Context, topic string) (*OnTopicEventSource, error) {
-				return &OnTopicEventSource{
-					topic:      topic,
-					registerFn: m.registerFn,
-				}, nil
+				return &OnTopicEventSource{topic: topic}, nil
 			},
 		),
 	}

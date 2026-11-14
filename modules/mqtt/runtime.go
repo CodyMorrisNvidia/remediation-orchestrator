@@ -8,10 +8,13 @@ import (
 	"fmt"
 	"log/slog"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	pahomqtt "github.com/eclipse/paho.mqtt.golang"
+	"go.temporal.io/sdk/activity"
 
+	"github.com/dsx-ai-factory/remediation-orchestrator/modules"
 	"github.com/dsx-ai-factory/remediation-orchestrator/sdk/signalstore"
 	"github.com/dsx-ai-factory/remediation-orchestrator/sdk/ssaauth"
 	"github.com/dsx-ai-factory/remediation-orchestrator/sdk/temporalutil"
@@ -19,127 +22,182 @@ import (
 
 const connectTimeout = 8 * time.Second
 
-// Runtime holds the MQTT connection and subscriptions used by a module.
-// Creating it does not connect to the broker; the first activity that needs MQTT
-// opens the connection.
+// Runtime carries per-build configuration and dependencies, not a broker client.
 type Runtime struct {
 	cfg    *ModuleConfig
 	sc     signalstore.Client
 	logger *slog.Logger
 
 	machineStateEntrypoints machineStateEntrypointProvider
-	taskQueue               string
 	executeWorkflow         executeWorkflowFunc
-
-	mu          sync.Mutex
-	registry    *topicRegistry
-	connectFunc func(cfg *ModuleConfig, onConnect pahomqtt.OnConnectHandler, defaultHandler pahomqtt.MessageHandler, logger *slog.Logger) (pahomqtt.Client, error)
 }
 
 func newRuntime(cfg *ModuleConfig, sc signalstore.Client, logger *slog.Logger) *Runtime {
 	return &Runtime{cfg: cfg, sc: sc, logger: logger}
 }
 
-func (r *Runtime) register(ctx context.Context, topic, workflowID, runID, signalName string) error {
-	if err := r.ensureConnected(ctx); err != nil {
-		return err
-	}
-	return r.registry.register(topic, workflowID, runID, signalName)
-}
-
-func (r *Runtime) deregisterWorkflow(workflowID, runID string) {
-	registry := r.initializedRegistry()
-	if registry != nil {
-		registry.deregisterWorkflow(workflowID, runID)
-	}
-}
-
-func (r *Runtime) initializedRegistry() *topicRegistry {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.registry
-}
-
-func (r *Runtime) ensureConnected(ctx context.Context) error {
-	registry, err := r.ensureRegistry(ctx)
-	if err != nil {
-		return err
-	}
-	if err := r.refreshMachineStateEntrypoints(ctx, registry); err != nil {
-		return fmt.Errorf("mqtt: refresh machine-state entrypoints: %w", err)
-	}
-	return nil
-}
-
-func (r *Runtime) ensureRegistry(ctx context.Context) (*topicRegistry, error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-
-	if r.registry != nil {
-		return r.registry, nil
-	}
-
+func (r *Runtime) collect(ctx context.Context, previous collectorState) (collectorState, error) {
+	var connected atomic.Pointer[topicRegistry]
 	cfg, err := r.cfg.connectionConfig(ctx)
 	if err != nil {
-		return nil, err
+		return collectorState{}, err
 	}
-
 	tc := temporalutil.ClientFromContext(ctx)
 	if tc == nil {
-		return nil, fmt.Errorf("mqtt: no temporal client available in context")
+		return collectorState{}, fmt.Errorf("mqtt: no temporal client available in activity context")
 	}
-
+	if activity.HasHeartbeatDetails(ctx) {
+		if restoreErr := activity.GetHeartbeatDetails(ctx, &previous); restoreErr != nil {
+			return collectorState{}, fmt.Errorf("restore MQTT broker subscriptions: %w", restoreErr)
+		}
+	}
+	checkpointState := func() collectorState {
+		if registry := connected.Load(); registry != nil {
+			return collectorState{BrokerURL: cfg.BrokerURL, ClientID: cfg.MQTTClientID, Topics: registry.brokerTopicsSnapshot()}
+		}
+		return previous
+	}
+	stopHeartbeat := make(chan struct{})
+	go func() {
+		ticker := time.NewTicker(time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ticker.C:
+				activity.RecordHeartbeat(ctx, checkpointState())
+			case <-ctx.Done():
+				return
+			case <-stopHeartbeat:
+				return
+			}
+		}
+	}()
+	defer close(stopHeartbeat)
 	registry, err := newTopicRegistry(nil, tc, r.sc, r.logger)
 	if err != nil {
-		return nil, fmt.Errorf("mqtt: create topic registry: %w", err)
+		return collectorState{}, err
 	}
-	r.registry = registry
-	r.registry.configureMachineStateStarter(r.taskQueue, r.executeWorkflow)
-	if rebuildErr := r.registry.rebuildFromStore(ctx); rebuildErr != nil {
-		r.registry = nil
-		return nil, fmt.Errorf("mqtt: rebuild subscriptions from signalstore: %w", rebuildErr)
+	registry.taskQueue = activity.GetInfo(ctx).TaskQueue
+	registry.executeWorkflow = r.executeWorkflow
+	refresh := func() error {
+		if refreshErr := registry.rebuildFromStore(ctx); refreshErr != nil {
+			return refreshErr
+		}
+		return r.refreshMachineStateEntrypoints(ctx, registry)
 	}
-
-	onConnect := func(_ pahomqtt.Client) {
-		r.registry.resubscribeAll()
+	// Load interests before connecting so a broker's queued QoS 1 messages can
+	// be routed to their existing workflow channels on session resumption.
+	if refreshErr := refresh(); refreshErr != nil {
+		return collectorState{}, refreshErr
 	}
-	defaultHandler := func(c pahomqtt.Client, msg pahomqtt.Message) {
-		r.registry.messageHandler(c, msg)
-	}
-
-	connect := r.connectFunc
-	if connect == nil {
-		connect = defaultConnect
-	}
-	mqttClient, err := connect(&cfg, onConnect, defaultHandler, r.logger)
+	handler, reconnect, drainCallbacks := newCollectorCallbacks(ctx, registry)
+	lost := make(chan error, 1)
+	mqttClient, sessionPresent, err := defaultConnect(&cfg, handler, lost, r.logger)
 	if err != nil {
-		r.registry = nil
-		return nil, err
+		return collectorState{}, err
 	}
-
-	r.logger.Info("connected to MQTT broker", "broker_url", r.cfg.BrokerURL)
-
-	r.registry.setClient(mqttClient)
-	r.registry.resubscribeAll()
-	return r.registry, nil
+	defer func() {
+		drainCallbacks()
+		mqttClient.Disconnect(250)
+	}()
+	registry.setClient(mqttClient)
+	var previousTopics []string
+	if previous.BrokerURL == cfg.BrokerURL && previous.ClientID == cfg.MQTTClientID {
+		previousTopics = previous.Topics
+	}
+	if err := registry.reconcileBrokerSession(ctx, previousTopics, sessionPresent); err != nil {
+		return collectorState{}, err
+	}
+	connected.Store(registry)
+	ticker := time.NewTicker(discoveryInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return collectorState{}, ctx.Err()
+		case err := <-lost:
+			return collectorState{}, fmt.Errorf("mqtt connection lost: %w", err)
+		case <-reconnect:
+			if err := ctx.Err(); err != nil {
+				return collectorState{}, err
+			}
+			return collectorState{}, fmt.Errorf("mqtt recipient lookup failed; reconnecting for redelivery")
+		case <-ticker.C:
+			var current ModuleConfig
+			readCtx, cancel := context.WithTimeout(ctx, signalStoreTimeout)
+			exists, readErr := modules.ReadCurrentConfig(readCtx, &current)
+			cancel()
+			if readErr != nil {
+				return collectorState{}, readErr
+			}
+			if exists && current != *r.cfg {
+				return checkpointState(), nil
+			}
+			if err := refresh(); err != nil {
+				return collectorState{}, err
+			}
+			if err := registry.reconcileBrokerSession(ctx, nil, true); err != nil {
+				return collectorState{}, err
+			}
+		}
+	}
 }
 
-func defaultConnect(cfg *ModuleConfig, onConnect pahomqtt.OnConnectHandler, defaultHandler pahomqtt.MessageHandler, logger *slog.Logger) (pahomqtt.Client, error) {
+// newCollectorCallbacks keeps callback admission and reconnect decisions with
+// the activity that owns the broker connection. Recipient operations have
+// individual timeouts; the activity context ends the whole delivery on shutdown.
+func newCollectorCallbacks(ctx context.Context, registry *topicRegistry) (pahomqtt.MessageHandler, <-chan struct{}, func()) {
+	var callbackMu sync.Mutex
+	stopping := false
+	failed := false
+	reconnect := make(chan struct{}, 1)
+	handler := func(_ pahomqtt.Client, msg pahomqtt.Message) {
+		callbackMu.Lock()
+		defer callbackMu.Unlock()
+		if stopping || failed || ctx.Err() != nil {
+			return
+		}
+		if registry.acceptMessage(ctx, msg.Topic(), msg.Payload()) {
+			msg.Ack()
+			return
+		}
+		failed = true
+		if ctx.Err() == nil {
+			select {
+			case reconnect <- struct{}{}:
+			default:
+			}
+		}
+	}
+	drain := func() {
+		callbackMu.Lock()
+		stopping = true
+		callbackMu.Unlock()
+	}
+	return handler, reconnect, drain
+}
+
+func defaultConnect(cfg *ModuleConfig, defaultHandler pahomqtt.MessageHandler, lost chan<- error, logger *slog.Logger) (pahomqtt.Client, bool, error) {
 	opts := pahomqtt.NewClientOptions().
 		SetProtocolVersion(4).
 		AddBroker(cfg.BrokerURL).
 		SetClientID(cfg.MQTTClientID).
-		SetAutoReconnect(true).
+		SetAutoReconnect(false).
 		SetAutoAckDisabled(true).
 		SetCleanSession(false).
-		SetOnConnectHandler(onConnect).
 		SetConnectTimeout(connectTimeout).
-		SetDefaultPublishHandler(defaultHandler)
+		SetDefaultPublishHandler(defaultHandler).
+		SetConnectionLostHandler(func(_ pahomqtt.Client, err error) {
+			select {
+			case lost <- err:
+			default:
+			}
+		})
 
 	if cfg.usesTLS() {
 		tlsCfg, err := tlsConfigFromCAPath(cfg.RootCAPath)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		opts.SetTLSConfig(tlsCfg)
 	}
@@ -152,12 +210,12 @@ func defaultConnect(cfg *ModuleConfig, onConnect pahomqtt.OnConnectHandler, defa
 			Scope:            cfg.scope(),
 		})
 		if err != nil {
-			return nil, fmt.Errorf("mqtt: %w", err)
+			return nil, false, fmt.Errorf("mqtt: %w", err)
 		}
 		warmCtx, cancel := context.WithTimeout(context.Background(), connectTimeout)
 		if _, err := tokenSource.Token(warmCtx); err != nil {
 			cancel()
-			return nil, fmt.Errorf("mqtt: initial SSA token mint: %w", err)
+			return nil, false, fmt.Errorf("mqtt: initial SSA token mint: %w", err)
 		}
 		cancel()
 		opts.SetCredentialsProvider(func() (string, string) {
@@ -165,8 +223,7 @@ func defaultConnect(cfg *ModuleConfig, onConnect pahomqtt.OnConnectHandler, defa
 			defer cancel()
 			token, err := tokenSource.Token(ctx)
 			if err != nil {
-				logger.Error("mqtt: failed to mint SSA OAuth2 token",
-					"token_url", cfg.SSATokenURL, "error", err)
+				logger.Error("mqtt: failed to mint SSA OAuth2 token", "token_url", cfg.SSATokenURL, "error", err)
 				return "oauthtoken", ""
 			}
 			return "oauthtoken", token
@@ -174,8 +231,15 @@ func defaultConnect(cfg *ModuleConfig, onConnect pahomqtt.OnConnectHandler, defa
 	}
 
 	mqttClient := pahomqtt.NewClient(opts)
-	if token := mqttClient.Connect(); token.Wait() && token.Error() != nil {
-		return nil, fmt.Errorf("mqtt connect to %s: %w", cfg.BrokerURL, token.Error())
+	token := mqttClient.Connect()
+	token.Wait()
+	if err := token.Error(); err != nil {
+		return nil, false, fmt.Errorf("mqtt connect to %s: %w", cfg.BrokerURL, err)
 	}
-	return mqttClient, nil
+	connectToken, ok := token.(*pahomqtt.ConnectToken)
+	if !ok {
+		mqttClient.Disconnect(250)
+		return nil, false, fmt.Errorf("mqtt connect to %s: missing broker session status", cfg.BrokerURL)
+	}
+	return mqttClient, connectToken.SessionPresent(), nil
 }

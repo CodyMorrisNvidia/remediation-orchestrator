@@ -107,9 +107,6 @@ func TestRegisteredConstructorWiresTheMachineStateStarterOnlyWithFullInfra(t *te
 			if m.runtime.machineStateEntrypoints != infra.Store {
 				t.Errorf("machine-state entrypoints = %v, want the infra store", m.runtime.machineStateEntrypoints)
 			}
-			if m.runtime.taskQueue != w.TaskQueue() {
-				t.Errorf("task queue = %q, want %q", m.runtime.taskQueue, w.TaskQueue())
-			}
 		})
 	}
 }

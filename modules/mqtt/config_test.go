@@ -6,7 +6,40 @@ package mqtt
 import (
 	"strings"
 	"testing"
+
+	"github.com/dsx-ai-factory/remediation-orchestrator/sdk/tenantcontext"
 )
+
+func TestConnectionConfigScopesOperatorComponentToTenant(t *testing.T) {
+	cfg := ModuleConfig{BrokerURL: "tcp://broker-a:1883", MQTTClientID: "operator-client"}
+	ids := []string{"aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"}
+	for _, id := range ids {
+		ctx := tenantcontext.WithTenantUUIDInContext(t.Context(), id)
+		connected, err := cfg.connectionConfig(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if connected.MQTTClientID != "operator-client-"+id {
+			t.Fatalf("client ID = %q; want tenant-scoped operator component", connected.MQTTClientID)
+		}
+		cfg.BrokerURL = "tcp://broker-b:1883"
+		continued, err := cfg.connectionConfig(ctx)
+		if err != nil || continued.MQTTClientID != connected.MQTTClientID {
+			t.Fatalf("URL switch changed client ID: %+v, %v", continued, err)
+		}
+	}
+	if cfg.MQTTClientID != "operator-client" {
+		t.Fatalf("connection mutated operator configuration: %q", cfg.MQTTClientID)
+	}
+}
+
+func TestConnectionConfigRejectsNonDefaultTenantWithoutUUID(t *testing.T) {
+	cfg := ModuleConfig{BrokerURL: "tcp://broker:1883"}
+	ctx := tenantcontext.WithTenantIDInContext(t.Context(), "another-tenant")
+	if _, err := cfg.connectionConfig(ctx); err == nil || !strings.Contains(err.Error(), "tenant UUID is required") {
+		t.Fatalf("non-default tenant without UUID: %v", err)
+	}
+}
 
 func TestModuleConfigValidate(t *testing.T) {
 	tests := []struct {

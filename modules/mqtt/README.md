@@ -1,11 +1,42 @@
 # MQTT Module
 
-Provides MQTT event sources for `patterns.select()` via `mqtt.on_topic(topic)`.
-Each module instance owns a `Runtime` that holds one MQTT broker connection and
-keeps topic subscriptions in memory. Signal metadata is persisted in signalstore
-so subscriptions can be rebuilt after a Remediation Orchestrator restart.
-Creating a module does not connect to the broker; the first MQTT activity that
-needs a connection opens it.
+Use `mqtt.on_topic(topic)` to wait for MQTT messages in `patterns.select()`, or
+`mqtt.on_machine_state` to start workflows for validated machine-state failure
+incidents. One background collector per tenant owns the broker connection.
+Creating a module or an `on_topic` event source does not connect. The collector
+picks up changed tenant MQTT settings during discovery.
+
+The connection and waiters stay separate for each tenant:
+
+```mermaid
+flowchart LR
+  accTitle: One collector and broker connection per tenant
+  B["MQTT broker"]
+  subgraph T1["Tenant A"]
+    C1["Collector activity A"] -->|reads| S1[("Tenant A waiters")]
+  end
+  subgraph T2["Tenant B"]
+    C2["Collector activity B"] -->|reads| S2[("Tenant B waiters")]
+  end
+  B <-->|"tenant A client ID"| C1
+  B <-->|"tenant B client ID"| C2
+```
+
+The broker is illustrative; tenants can configure different brokers. Both
+waiter sets are tenant-scoped rows in signalstore, not separate stores.
+
+## Using `on_topic`
+
+Inside a registered workflow, wait for a message with:
+
+```python
+payload = patterns.select("mqtt single", {
+    mqtt.on_topic("sensors/temp"): lambda p: p.value,
+})
+```
+
+`p.value` is the received payload string. The topic can be an MQTT filter,
+including `+` and `#` wildcards.
 
 ## Requirements
 
@@ -39,8 +70,8 @@ When MQTT connects, an omitted or empty `mqtt_client_id` becomes
 `maestro-mqtt-<tenant UUID>`. This ID stays the same after restart because the
 tenant's UUID stays the same. It is computed when connecting and is not written
 into the saved configuration. The default tenant retains `maestro-mqtt`.
-Explicit IDs are preserved; choose a distinct explicit ID for each tenant using
-the same broker.
+An explicit ID also receives the tenant UUID suffix, so tenants with the same
+configured ID do not take over one another's broker sessions.
 
 ## Local Development
 
@@ -79,22 +110,76 @@ scope = "mqtt"
 If the broker is exposed with `ssl://` or `tls://`, also configure
 `root_ca_path`.
 
-## Known Gaps
+## Delivery and sessions
 
-MQTT is push-based and depends on a long-lived broker connection. Static module
-loading gives the process one module instance, which is the path this module is
-intended to use first.
+Consuming `on_topic` registers a waiter in signalstore; constructing the event
+source does not. Two workflows waiting on the same filter share one broker
+subscription. The collector discovers filters and reads current waiters again
+for each message:
 
-Before enabling MQTT beyond the default tenant, rebuild and stale-row cleanup
-should carry tenant context so signalstore rows are restored and removed for all
-tenants, not only the default tenant.
+```mermaid
+sequenceDiagram
+  accTitle: MQTT delivery to workflows waiting on on_topic
+  participant A1 as Workflow A1
+  participant A2 as Workflow A2
+  participant S as Signalstore
+  participant C as Collector activity
+  participant B as MQTT broker
 
-`RuntimeManager` provides a cache for sharing one runtime per tenant within a
-process. Each tenant needs separate connection and subscription state, even
-when its MQTT settings match another tenant's. Tenants can also configure their
-own broker and credentials.
+  A1->>S: register sensors/temp waiter
+  A2->>S: register sensors/temp waiter
+  Note over S: holds waiters, not messages
 
-The manager keeps a copy of the first configuration and rejects later loads
-with different settings, leaving the existing runtime alone. Cache lookups do
-not open a broker connection or read signalstore. Module loading is not wired
-to this manager yet; each module instance still creates its own runtime.
+  loop discovery, nominally every 2 s
+    C->>S: read waiters
+    S-->>C: wanted filters
+    C->>B: SUBSCRIBE ungranted filters
+  end
+
+  B->>C: sensors/temp message
+  C->>S: read waiters for this message
+  S-->>C: A1 and A2
+  C->>A1: signal with payload
+  C->>A2: signal with payload
+  C->>B: ACK after recipient attempts
+```
+
+This shows a successful `on_topic` delivery. The broker ACK follows the
+recipient attempts, not the receiving workflow's processing. Matching
+`on_machine_state` starts also finish or exhaust their retries before ACK.
+
+### Receiving messages
+
+A new filter joins on the next discovery pass, nominally every two seconds;
+messages published before that subscription exists may be missed. On an already
+subscribed filter, a waiter added since discovery can receive the next message.
+Every received message reads signalstore, including messages for machine-state
+subscribers. Without a matching waiter or machine-state subscription, the collector
+acknowledges and drops the message.
+
+For each current waiter, the collector makes one Temporal signal call with a
+ten-second budget. The SDK may retry transport within that call. After a final signal failure, the collector logs the failure and moves on.
+The broker ACK follows all recipient attempts, even if a signal fails. A failed
+waiter lookup triggers a reconnect without ACK; interruption also withholds ACK.
+`on_machine_state` starts are separate, briefly retried and deduplicated by
+incident key. An exhausted ordinary start failure is logged and ACKed;
+interruption withholds ACK.
+
+### Broker sessions and diagnostics
+
+The collector uses MQTT 3.1.1 with a persistent session and requests QoS 1.
+If that session survives a disconnect, leaving a QoS 1 delivery unacknowledged
+lets the broker resend it on reconnect to the same session. Actual delivery QoS
+is the lower of publication QoS and broker-granted subscription QoS; a QoS 0
+delivery has no ACK to withhold or this recovery, even when QoS 1 was requested.
+It subscribes wanted filters on every connection, even when resuming a session;
+rejected filters are retried without stopping healthy ones. Retained messages
+may replay on each reconnect. Publisher retries or interruption after some
+handoffs can also produce duplicates; the collector does not deduplicate them.
+Changing the broker URL or client ID uses a different session. Messages queued
+in the old session do not transfer to the new one.
+
+MQTT delivery logs use payload byte counts rather than payload bodies and retain
+topics, recipient identities, outcomes and errors. Topics, identifiers and
+errors may still contain sensitive data;
+restrict log access and retention accordingly.

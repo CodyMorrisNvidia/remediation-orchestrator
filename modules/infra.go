@@ -54,6 +54,26 @@ type Infra struct {
 	MetadataOnly bool
 }
 
+type currentConfigReaderKey struct{}
+
+type currentConfigReader func(context.Context, ModuleConfig) error
+
+// WithCurrentConfigReader lets a dynamic activity read the tenant's current
+// configuration for the module being dispatched. Static modules have no reader.
+func WithCurrentConfigReader(ctx context.Context, read func(context.Context, ModuleConfig) error) context.Context {
+	return context.WithValue(ctx, currentConfigReaderKey{}, currentConfigReader(read))
+}
+
+// ReadCurrentConfig returns false for static modules, whose configuration is
+// fixed for the lifetime of the worker.
+func ReadCurrentConfig(ctx context.Context, dest ModuleConfig) (bool, error) {
+	read, ok := ctx.Value(currentConfigReaderKey{}).(currentConfigReader)
+	if !ok {
+		return false, nil
+	}
+	return true, read(ctx, dest)
+}
+
 // Maestro is the workflow-flavoured Maestro a constructor hands its module:
 // the process one under the static loader, a minimal one otherwise.
 func (infra Infra) Maestro(w worker.Worker) *core.Maestro {

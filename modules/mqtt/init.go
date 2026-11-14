@@ -34,7 +34,7 @@ func init() {
 			executeWorkflow := func(ctx context.Context, req core.WorkflowExecutionRequest) (client.WorkflowRun, error) {
 				return infra.MaestroCtx(ctx, w).ExecuteWorkflow(ctx, req)
 			}
-			opts = append(opts, WithMachineStateWorkflowStarter(infra.Store, w.TaskQueue(), executeWorkflow))
+			opts = append(opts, WithMachineStateWorkflowStarter(infra.Store, executeWorkflow))
 		}
 		return NewModule(cfg, w, ss, infra.Logger, opts...)
 	})

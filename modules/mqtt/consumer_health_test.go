@@ -13,58 +13,43 @@ import (
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 )
 
-type disconnectedMQTTClient struct{ *mockMQTTClient }
-
-func (*disconnectedMQTTClient) IsConnectionOpen() bool { return false }
-
-func TestConsumerHealthMeasuresTransportWithoutIncidents(t *testing.T) {
-	for _, outcome := range []string{"connected", "disconnected", "error"} {
-		t.Run(outcome, func(t *testing.T) {
-			reader := sdkmetric.NewManualReader()
-			provider := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
-			t.Cleanup(func() {
-				if err := provider.Shutdown(context.Background()); err != nil {
-					t.Error(err)
-				}
-			})
-			counter, err := provider.Meter("test-mqtt").Int64Counter("maestro_mqtt_consumer_health_checks_total")
-			if err != nil {
-				t.Fatal(err)
-			}
-			m := &Module{runtime: newRuntime(&ModuleConfig{}, nil, slogt.New(t)), consumerHealthChecks: counter}
-			if outcome != "error" {
-				registry := newTestRegistry(t, newMockMQTTClient(), &mockTemporalClient{}, nil)
-				if outcome == "disconnected" {
-					registry.setClient(&disconnectedMQTTClient{newMockMQTTClient()})
-				}
-				m.runtime.registry = registry
-			}
-			_, checkErr := m.ensureConnectedActivity(context.Background(), ensureConnectedArgs{})
-			if (checkErr != nil) != (outcome == "error") {
-				t.Fatalf("health activity error=%v, outcome=%s", checkErr, outcome)
-			}
-			var metrics metricdata.ResourceMetrics
-			if err := reader.Collect(context.Background(), &metrics); err != nil {
-				t.Fatal(err)
-			}
-			for _, scope := range metrics.ScopeMetrics {
-				for _, m := range scope.Metrics {
-					if m.Name != "maestro_mqtt_consumer_health_checks_total" {
-						continue
-					}
-					sum, ok := m.Data.(metricdata.Sum[int64])
-					if !ok || len(sum.DataPoints) != 1 {
-						t.Fatalf("health metric=%#v", m.Data)
-					}
-					point := sum.DataPoints[0]
-					label, found := point.Attributes.Value(attribute.Key("outcome"))
-					if !found || label.AsString() != outcome || point.Attributes.Len() != 1 || point.Value != 1 {
-						t.Fatalf("health sample=%#v, want only outcome=%s counted once", point, outcome)
-					}
-					return
-				}
-			}
-			t.Fatal("missing MQTT consumer health metric")
-		})
+func TestConsumerHealthReportsFailedCollection(t *testing.T) {
+	reader := sdkmetric.NewManualReader()
+	provider := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
+	t.Cleanup(func() {
+		if err := provider.Shutdown(context.Background()); err != nil {
+			t.Error(err)
+		}
+	})
+	counter, err := provider.Meter("test-mqtt").Int64Counter("maestro_mqtt_consumer_health_checks_total")
+	if err != nil {
+		t.Fatal(err)
 	}
+	m := &Module{runtime: newRuntime(&ModuleConfig{BrokerURL: "tcp://test:1883"}, nil, slogt.New(t)), consumerHealthChecks: counter}
+	if _, err := m.collectActivity(t.Context(), collectorState{}); err == nil {
+		t.Fatal("collector should fail without a Temporal client")
+	}
+
+	var metrics metricdata.ResourceMetrics
+	if err := reader.Collect(t.Context(), &metrics); err != nil {
+		t.Fatal(err)
+	}
+	for _, scope := range metrics.ScopeMetrics {
+		for _, sample := range scope.Metrics {
+			if sample.Name != "maestro_mqtt_consumer_health_checks_total" {
+				continue
+			}
+			sum, ok := sample.Data.(metricdata.Sum[int64])
+			if !ok || len(sum.DataPoints) != 1 {
+				t.Fatalf("health metric=%#v", sample.Data)
+			}
+			point := sum.DataPoints[0]
+			label, found := point.Attributes.Value(attribute.Key("outcome"))
+			if !found || label.AsString() != "error" || point.Attributes.Len() != 1 || point.Value != 1 {
+				t.Fatalf("health sample=%#v, want one error", point)
+			}
+			return
+		}
+	}
+	t.Fatal("missing MQTT consumer health metric")
 }
