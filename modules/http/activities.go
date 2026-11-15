@@ -27,11 +27,11 @@ import (
 	"github.com/dsx-ai-factory/remediation-orchestrator/sdk/secrets"
 )
 
-// Keep the heartbeat interval below the activity's heartbeat timeout. Temporal
-// delivers workflow cancellation on heartbeats, which the SDK may throttle.
+// POST, PUT and PATCH heartbeat for cancellation and worker-failure detection.
+// Keep the interval below the timeout; the SDK may throttle heartbeat delivery.
 const (
-	multipartHeartbeatTimeout = 10 * time.Second
-	requestHeartbeatInterval  = time.Second
+	requestHeartbeatTimeout  = 30 * time.Second
+	requestHeartbeatInterval = 10 * time.Second
 )
 
 type requestActivityArgs struct {
@@ -120,7 +120,6 @@ func (a *activities) do(ctx context.Context, args requestActivityArgs) (*Respons
 	if activity.IsActivity(ctx) && activity.GetInfo(ctx).HeartbeatTimeout > 0 {
 		// Deliver cancellation during upload or response I/O. Record no details
 		// so heartbeats do not copy request data into workflow history.
-		activity.RecordHeartbeat(reqCtx)
 		go func() {
 			ticker := time.NewTicker(requestHeartbeatInterval)
 			defer ticker.Stop()

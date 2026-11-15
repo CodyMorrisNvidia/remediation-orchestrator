@@ -13,7 +13,6 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"go.temporal.io/sdk/activity"
 	"go.temporal.io/sdk/converter"
@@ -24,9 +23,11 @@ func TestHTTPStarlarkBodyEncoding(t *testing.T) {
 	for _, tc := range []struct {
 		name, verb, argument, text, parts string
 	}{
+		{name: "get", verb: "get"},
 		{name: "literal", verb: "post", argument: `, body = "raw"`, text: `"raw"`},
 		{name: "omitted", verb: "post_result"},
 		{name: "empty", verb: "put", argument: `, body = ""`},
+		{name: "patch literal", verb: "patch", argument: `, body = "raw"`, text: `"raw"`},
 		{name: "single part", verb: "patch", argument: `, body = [http.part("part", text="{}")]`, parts: `[{"field":"part","content_type":"text/plain","body":"{}"}]`},
 		{name: "tuple repeated names", verb: "post", argument: `, body = (http.part("part", text="{secret:PART_LITERAL}"), http.part("part", text=""))`, parts: `[{"field":"part","content_type":"text/plain","body":"{secret:PART_LITERAL}"},{"field":"part","content_type":"text/plain","body":""}]`},
 	} {
@@ -68,7 +69,11 @@ func TestHTTPStarlarkBodyEncoding(t *testing.T) {
 					if tc.text != "" {
 						want = "raw"
 					}
-					if err != nil || string(data) != want || r.Header.Get("Content-Type") != "application/json" {
+					wantContentType := "application/json"
+					if tc.verb == "get" {
+						wantContentType = ""
+					}
+					if err != nil || string(data) != want || r.Header.Get("Content-Type") != wantContentType {
 						t.Errorf("raw body/type = %q/%q, error=%v", data, r.Header.Get("Content-Type"), err)
 					}
 				}
@@ -87,9 +92,9 @@ func TestHTTPStarlarkBodyEncoding(t *testing.T) {
 					if err := values.Get(&args); err != nil {
 						t.Error(err)
 					}
-					wantHeartbeat := time.Duration(0)
-					if tc.parts != "" {
-						wantHeartbeat = multipartHeartbeatTimeout
+					wantHeartbeat := requestHeartbeatTimeout
+					if tc.verb == "get" {
+						wantHeartbeat = 0
 					}
 					if info.HeartbeatTimeout != wantHeartbeat {
 						t.Errorf("heartbeat timeout = %v, want %v", info.HeartbeatTimeout, wantHeartbeat)
@@ -106,36 +111,27 @@ func TestHTTPStarlarkBodyEncoding(t *testing.T) {
 	}
 }
 
-func TestEmptyMultipartCannotBecomeText(t *testing.T) {
-	for _, descriptor := range []any{nil, []any{}, []any{(*multipartPart)(nil)}} {
-		if _, err := parseRequestBody(descriptor); err == nil {
-			t.Fatal("empty multipart accepted by body parser")
+func TestHTTPRawRequestHeartbeats(t *testing.T) {
+	heartbeat := make(chan struct{}, 1)
+	server := httptest.NewServer(stdhttp.HandlerFunc(func(w stdhttp.ResponseWriter, r *stdhttp.Request) {
+		io.Copy(io.Discard, r.Body)
+		select {
+		case <-heartbeat:
+			w.WriteHeader(201)
+		case <-r.Context().Done():
 		}
-	}
-	if err := (requestBody{Multipart: []multipartPart{}}).Validate(); err == nil {
-		t.Fatal("empty native multipart accepted")
-	}
-	text, err := parseRequestBody("")
-	if err != nil || text.Multipart != nil {
-		t.Fatalf("empty string must remain a valid text body: %+v, %v", text, err)
-	}
-
-	var requests atomic.Int32
-	server := httptest.NewServer(stdhttp.HandlerFunc(func(w stdhttp.ResponseWriter, _ *stdhttp.Request) {
-		requests.Add(1)
-		w.WriteHeader(201)
 	}))
 	defer server.Close()
-	a := &activities{client: server.Client(), timeout: time.Second}
-	env := (&testsuite.WorkflowTestSuite{}).NewTestActivityEnvironment()
-	env.RegisterActivityWithOptions(a.Post, activity.RegisterOptions{Name: "http/post"})
-	// Raw JSON preserves the invalid empty list through the actual activity
-	// decoder, rather than omitting it while marshaling a current Go value.
-	invalid := json.RawMessage(fmt.Sprintf(`{"url":%q,"multipart":[]}`, server.URL))
-	if _, err := env.ExecuteActivity("http/post", invalid); err == nil || requests.Load() != 0 {
-		t.Fatalf("empty serialized multipart: error=%v requests=%d", err, requests.Load())
-	}
-	if _, err := env.ExecuteActivity("http/post", requestActivityArgs{URL: server.URL}); err != nil || requests.Load() != 1 {
-		t.Fatalf("empty text control: error=%v requests=%d", err, requests.Load())
+	script := fmt.Sprintf("def run():\n    return http.post(%q, body=\"raw\", retry=False)", server.URL)
+	response, err := executeMultipartScript(t, script, nil, 0, &ModuleConfig{Timeout: "15s"}, func(env *testsuite.TestWorkflowEnvironment) {
+		env.SetOnActivityHeartbeatListener(func(_ *activity.Info, _ converter.EncodedValues) {
+			select {
+			case heartbeat <- struct{}{}:
+			default:
+			}
+		})
+	})
+	if err != nil || response == nil || response.StatusCode != 201 {
+		t.Fatalf("heartbeat-gated response=%+v error=%v", response, err)
 	}
 }

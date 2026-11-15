@@ -13,8 +13,7 @@ import (
 	"github.com/dsx-ai-factory/remediation-orchestrator/third_party/starlark-go/starlark"
 )
 
-// multipartPart contains exactly one literal text value or File reference.
-// Name and Text retain the recorded activity protocol's field spellings.
+// multipartPart is a literal text value or File reference in a multipart body.
 type multipartPart struct {
 	Name        string         `json:"field"`
 	ContentType string         `json:"content_type,omitempty"`
@@ -49,8 +48,8 @@ func newPart(_ *starlark.Thread, name string, text starlark.Value, file *scriptr
 // requestBody is the normalized text-or-parts request body.
 // A non-nil Multipart identifies multipart even when its sequence is invalid/empty.
 type requestBody struct {
-	Text      string          `json:"text,omitempty"`
-	Multipart []multipartPart `json:"multipart,omitempty"`
+	Text      string
+	Multipart []multipartPart
 }
 
 // parseRequestBody accepts the native value of a Starlark body argument.
@@ -74,11 +73,6 @@ func parseRequestBody(value any) (requestBody, error) {
 		return body, fmt.Errorf("http: body must be a string or sequence of http.part values")
 	}
 	return body, nil
-}
-
-// Validate checks the streaming body before a consumer performs activity I/O.
-func (b requestBody) Validate() error {
-	return validateMultipartRequest(requestActivityArgs{Body: b.Text, Multipart: b.Multipart})
 }
 
 func validateMultipartRequest(args requestActivityArgs) error {

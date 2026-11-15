@@ -39,7 +39,8 @@ type Response struct {
 }
 
 // RaiseForStatus returns an error unless the status code is 2xx. The error
-// includes only the status code because response bodies can carry secrets.
+// includes only the status code: response bodies and headers can carry
+// credentials or other secrets, so they must never end up in error text.
 func (r *Response) RaiseForStatus() error {
 	if r.StatusCode >= 200 && r.StatusCode < 300 {
 		return nil
@@ -62,7 +63,7 @@ func (r *Response) Attrs() scriptrt.StarDict {
 		"status_code": scriptrt.MakeStarValue("HTTP status code.", r.StatusCode),
 		"retry_after": scriptrt.MakeStarValue("Positive Retry-After duration, or zero when the response did not provide one.", startime.Duration(r.RetryAfter)),
 		"raise_for_status": scriptrt.MakeStarFn(
-			"Fail unless the status code is 2xx. The error carries only the status code, never the response body. Combine with maestro={\"use_result\": True} to branch instead of failing.",
+			"Fail unless the status code is 2xx. The error carries only the status code, never the response body or headers. Combine with maestro={\"use_result\": True} to branch instead of failing.",
 			nil,
 			nil,
 			func(_ *starlark.Thread) error { return r.RaiseForStatus() },
@@ -117,12 +118,15 @@ func NewModule(cfg *ModuleConfig, w worker.Worker) (*Module, error) {
 		ScheduleToClose: timeout + 2*time.Minute,
 	}
 
+	requestTimeouts := t
+	requestTimeouts.HeartbeatTimeout = requestHeartbeatTimeout
+
 	m := &Module{
 		sa:         sa,
 		getFn:      temporalutil.RegisterActivity(w, "http", "get", sa.Get, t),
-		postFn:     withMultipartHeartbeat(temporalutil.RegisterActivity(w, "http", "post", sa.Post, t)),
-		putFn:      withMultipartHeartbeat(temporalutil.RegisterActivity(w, "http", "put", sa.Put, t)),
-		patchFn:    withMultipartHeartbeat(temporalutil.RegisterActivity(w, "http", "patch", sa.Patch, t)),
+		postFn:     temporalutil.RegisterActivity(w, "http", "post", sa.Post, requestTimeouts),
+		putFn:      temporalutil.RegisterActivity(w, "http", "put", sa.Put, requestTimeouts),
+		patchFn:    temporalutil.RegisterActivity(w, "http", "patch", sa.Patch, requestTimeouts),
 		uploadFn:   temporalutil.RegisterActivity(w, "http", "upload", sa.Upload, t),
 		pollJSONFn: temporalutil.RegisterActivity(w, "http", "poll_json", sa.PollJSON, t),
 	}
@@ -132,7 +136,7 @@ func NewModule(cfg *ModuleConfig, w worker.Worker) (*Module, error) {
 // StarTypes implements scriptrt.Module.
 func (m *Module) StarTypes() []scriptrt.StarType {
 	return []scriptrt.StarType{
-		scriptrt.MakeStarType("HTTP response body, status code and Retry-After.", &Response{}),
+		scriptrt.MakeStarType("HTTP response body and status code.", &Response{}),
 		scriptrt.MakeStarType("Temporal retry policy for one HTTP activity.", &RetryPolicy{}),
 		scriptrt.MakeStarType("One multipart part containing literal text or a File reference.", &multipartPart{}),
 	}
@@ -550,17 +554,6 @@ func (m *Module) requestWithBody(ctx workflow.Context, fn temporalutil.ExecuteAc
 	return m.request(ctx, fn, args)
 }
 
-// Only POST/PUT/PATCH part requests schedule heartbeats. Raw requests and
-// buffered Upload retain their existing activity options.
-func withMultipartHeartbeat(fn temporalutil.ExecuteActivityFunc[requestActivityArgs, Response]) temporalutil.ExecuteActivityFunc[requestActivityArgs, Response] {
-	return func(ctx workflow.Context, args requestActivityArgs, options ...temporalutil.ActivityOption) temporalutil.Future[Response] {
-		if args.Multipart != nil {
-			options = append(options, func(o *workflow.ActivityOptions) { o.HeartbeatTimeout = multipartHeartbeatTimeout })
-		}
-		return fn(ctx, args, options...)
-	}
-}
-
 // request authorizes placeholders for expansion inside the activity. The HTTP
 // method is set inside the activity, so it is absent from recorded args.
 func (m *Module) request(ctx workflow.Context, activityFn temporalutil.ExecuteActivityFunc[requestActivityArgs, Response], args requestActivityArgs) (*Response, error) {
@@ -571,11 +564,10 @@ func (m *Module) request(ctx workflow.Context, activityFn temporalutil.ExecuteAc
 	if len(names) > 0 {
 		ctx = secrets.Provide(ctx, names)
 	}
-	var options []temporalutil.ActivityOption
 	if args.retryPolicy != nil {
-		options = append(options, temporalutil.WithActivityRetryPolicy(args.retryPolicy.temporalPolicy()))
+		return activityFn(ctx, args, temporalutil.WithActivityRetryPolicy(args.retryPolicy.temporalPolicy())).Get(ctx)
 	}
-	return activityFn(ctx, args, options...).Get(ctx)
+	return activityFn(ctx, args).Get(ctx)
 }
 
 // newHTTPFile builds a File whose FileSourceInternalID encodes the URL and auth

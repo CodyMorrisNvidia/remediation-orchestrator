@@ -20,6 +20,7 @@ import (
 
 	"github.com/dsx-ai-factory/remediation-orchestrator/sdk/scriptrt"
 	"github.com/dsx-ai-factory/remediation-orchestrator/sdk/temporalutil"
+	"github.com/dsx-ai-factory/remediation-orchestrator/sdk/worker/workertest"
 )
 
 func TestHTTPDefaultRetryPolicyReplaysLegacyHistory(t *testing.T) {
@@ -54,9 +55,10 @@ func TestHTTPDefaultRetryPolicyReplaysLegacyHistory(t *testing.T) {
 
 func TestHTTPStarlarkPostReplaysLegacyHistory(t *testing.T) {
 	const workflowName = "http-legacy-starlark-post"
-	m := &Module{postFn: temporalutil.NewExecuteActivityFunc[requestActivityArgs, Response]("http", "post", nil, temporalutil.Timeout{
-		StartToClose: 150 * time.Second, ScheduleToClose: 4 * time.Minute,
-	})}
+	m, err := NewModule(nil, workertest.NewRecordingWorker())
+	if err != nil {
+		t.Fatal(err)
+	}
 	rt := scriptrt.NewRuntimeWithModules(slogt.New(t), scriptrt.NewModules(scriptrt.WithModule("http", m)))
 	replayer := worker.NewWorkflowReplayer()
 	replayer.RegisterWorkflowWithOptions(func(ctx workflow.Context) error {

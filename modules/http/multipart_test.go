@@ -109,29 +109,29 @@ func TestHTTPMultipartActivityValidatesSerializedParts(t *testing.T) {
 	server := httptest.NewServer(stdhttp.HandlerFunc(func(stdhttp.ResponseWriter, *stdhttp.Request) { requests.Add(1) }))
 	defer server.Close()
 
-	// Recorded input uses body for literal part text. Decode that protocol
-	// independently of current Go fields, rejecting both values before File I/O.
-	args := json.RawMessage(fmt.Sprintf(`{"url":%q,"multipart":[{"field":"artifact","content_type":"text/plain","body":"data","file":{"name":"artifact.bin","file_source":"fixture","file_source_internal_id":"reference","size":4}}]}`, server.URL))
 	env := (&testsuite.WorkflowTestSuite{}).NewTestActivityEnvironment()
 	env.SetWorkerOptions(temporalworker.Options{BackgroundActivityContext: scriptrt.WithFileSourceRegistry(t.Context(), registry)})
 	a := &activities{client: server.Client(), timeout: time.Second}
 	env.RegisterActivityWithOptions(a.Post, activity.RegisterOptions{Name: "http/post"})
-	_, err := env.ExecuteActivity("http/post", args)
-	var applicationError *temporal.ApplicationError
-	if !errors.As(err, &applicationError) {
-		t.Fatalf("activity error = %v, want an application error", err)
+	for _, tc := range []struct{ name, parts string }{
+		{name: "both text and file", parts: `[{"field":"artifact","content_type":"text/plain","body":"data","file":{"name":"artifact.bin","file_source":"fixture","file_source_internal_id":"reference","size":4}}]`},
+		{name: "empty parts", parts: `[]`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Decode recorded field spellings independently of current Go fields.
+			args := json.RawMessage(fmt.Sprintf(`{"url":%q,"multipart":%s}`, server.URL, tc.parts))
+			_, err := env.ExecuteActivity("http/post", args)
+			var applicationError *temporal.ApplicationError
+			if !errors.As(err, &applicationError) || applicationError.Type() != "http_multipart_arguments" || !applicationError.NonRetryable() {
+				t.Fatalf("activity error = %v, want non-retryable multipart argument error", err)
+			}
+			if opened.Load() != 0 || requests.Load() != 0 {
+				t.Fatalf("invalid input performed I/O: opens=%d requests=%d", opened.Load(), requests.Load())
+			}
+		})
 	}
-	if applicationError.Type() != "http_multipart_arguments" {
-		t.Errorf("error type = %q, want http_multipart_arguments", applicationError.Type())
-	}
-	if !applicationError.NonRetryable() {
-		t.Error("invalid serialized arguments were retryable")
-	}
-	if got := opened.Load(); got != 0 {
-		t.Errorf("opened Files = %d, want 0", got)
-	}
-	if got := requests.Load(); got != 0 {
-		t.Errorf("HTTP requests = %d, want 0", got)
+	if _, err := env.ExecuteActivity("http/post", requestActivityArgs{URL: server.URL}); err != nil || requests.Load() != 1 {
+		t.Fatalf("empty text control: error=%v requests=%d", err, requests.Load())
 	}
 }
 
@@ -171,8 +171,8 @@ func executeMultipartScript(t *testing.T, script string, source scriptrt.FileSou
 		if args.Multipart != nil && args.Multipart[1].File.Size != size {
 			t.Error("File metadata changed in activity serialization")
 		}
-		if args.Multipart != nil && info.HeartbeatTimeout != multipartHeartbeatTimeout {
-			t.Errorf("multipart heartbeat timeout = %v, want %v", info.HeartbeatTimeout, multipartHeartbeatTimeout)
+		if args.Multipart != nil && info.HeartbeatTimeout != requestHeartbeatTimeout {
+			t.Errorf("multipart heartbeat timeout = %v, want %v", info.HeartbeatTimeout, requestHeartbeatTimeout)
 		}
 	})
 	rt := scriptrt.NewRuntimeWithModules(slogt.New(t), scriptrt.NewModules(
@@ -528,7 +528,7 @@ func TestHTTPMultipartCancellationAndTimeoutCloseBlockedSource(t *testing.T) {
 			}
 			select {
 			case <-reader.closed:
-			case <-time.After(10 * time.Second):
+			case <-time.After(20 * time.Second):
 				t.Fatal("workflow returned but the source was not closed before its 30s request deadline")
 			}
 		})
@@ -718,9 +718,6 @@ func TestHTTPStarlarkStringAndMultipartPreserveSecretsAndOAuth(t *testing.T) {
 						}
 					}
 					if !tc.multipart {
-						if info.HeartbeatTimeout != 0 {
-							t.Errorf("string-body heartbeat timeout = %v, want 0", info.HeartbeatTimeout)
-						}
 						if args.Multipart != nil {
 							t.Error("string body serialized as multipart")
 						}

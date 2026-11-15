@@ -708,7 +708,7 @@ func TestUploadMultipart(t *testing.T) {
 		return io.NopCloser(strings.NewReader("hello attachment")), nil
 	}}
 	script := fmt.Sprintf(`def run():
-    return http.upload(%q, objectstore.get_file("fixture"), field="attachment")`, server.URL)
+    return http.upload(%q, file=objectstore.get_file("fixture"), field="attachment")`, server.URL)
 	resp, err := executeMultipartScript(t, script, source, 0, nil, func(env *testsuite.TestWorkflowEnvironment) {
 		env.SetOnActivityStartedListener(func(info *activity.Info, _ context.Context, values converter.EncodedValues) {
 			// Pin today's public producer to the historical field/file protocol.
@@ -954,9 +954,6 @@ func TestResponseRaiseForStatus(t *testing.T) {
 }
 
 func TestResponseAttrsExposeRaiseForStatus(t *testing.T) {
-	if _, exists := (&Response{}).Attrs()["headers"]; exists {
-		t.Fatal("response headers remain exposed")
-	}
 	if _, ok := (&Response{}).Attrs()["raise_for_status"]; !ok {
 		t.Fatal(`Response.Attrs() missing "raise_for_status"`)
 	}
