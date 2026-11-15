@@ -63,25 +63,38 @@ func mqttHistory(t *testing.T, name string) (*historypb.History, func() int64, f
 	return h, task, activity, signal
 }
 
+type recordingMQTTWorker struct {
+	worker.Worker
+	activities map[string]any
+}
+
+func (w *recordingMQTTWorker) RegisterActivity(name string, fn any) { w.activities[name] = fn }
+
 func TestLegacyMQTTActivityFailsWithoutExternalIO(t *testing.T) {
-	for _, call := range []func() error{
-		func() error {
-			_, err := legacyMQTTActivity[registerArgs, registerResult](context.Background(), registerArgs{})
-			return err
-		},
-		func() error {
-			_, err := legacyMQTTActivity[deregisterWorkflowArgs, deregisterWorkflowResult](context.Background(), deregisterWorkflowArgs{})
-			return err
-		},
-		func() error {
-			_, err := legacyMQTTActivity[ensureConnectedArgs, ensureConnectedResult](context.Background(), ensureConnectedArgs{})
-			return err
-		},
+	w := &recordingMQTTWorker{Worker: worker.NewMockWorker(), activities: make(map[string]any)}
+	(&Module{}).registerActivities(w)
+	for _, tc := range []struct {
+		name string
+		args any
+	}{
+		{"mqtt/register", registerArgs{Topic: "sensors/temp"}},
+		{"mqtt/deregister-workflow", deregisterWorkflowArgs{WorkflowID: "workflow"}},
+		{"mqtt/ensure-connected", ensureConnectedArgs{}},
 	} {
-		var app *temporal.ApplicationError
-		if err := call(); !errors.As(err, &app) || !app.NonRetryable() {
-			t.Fatalf("legacy activity error = %v, want non-retryable", err)
-		}
+		t.Run(tc.name, func(t *testing.T) {
+			fn, ok := w.activities[tc.name]
+			if !ok {
+				t.Fatalf("activity %s was not registered", tc.name)
+			}
+			var suite testsuite.WorkflowTestSuite
+			env := suite.NewTestActivityEnvironment()
+			env.RegisterActivityWithOptions(fn, activity.RegisterOptions{Name: tc.name})
+			_, err := env.ExecuteActivity(tc.name, tc.args)
+			var app *temporal.ApplicationError
+			if !errors.As(err, &app) || !app.NonRetryable() || app.Type() != "LegacyMQTTActivity" {
+				t.Fatalf("registered activity error = %v, want non-retryable LegacyMQTTActivity", err)
+			}
+		})
 	}
 }
 
@@ -120,6 +133,59 @@ func TestOldWorkflowCanRegisterNewTopicAfterUpgrade(t *testing.T) {
 	}
 	if creates != 2 || legacyCalls != 1 {
 		t.Fatalf("create calls=%d legacy registrations=%d, want 2 and 1", creates, legacyCalls)
+	}
+}
+
+func TestOldMQTTRegistrationThenNewTopicReplays(t *testing.T) {
+	const name = "mqtt-old-then-new"
+	h, task, recordedActivity, signal := mqttHistory(t, name)
+	m := &Module{}
+	m.registerActivities(worker.NewMockWorker())
+	replayer := temporalworker.NewWorkflowReplayer()
+	replayer.RegisterWorkflowWithOptions(func(ctx workflow.Context) error {
+		for range 2 {
+			src := &OnTopicEventSource{topic: "sensors/temp", registerFn: m.registerFn}
+			if _, err := patterns.Select(ctx, []*patterns.Conditional{{When: patterns.NewConstant(src), Then: patterns.NewConstant("received")}}, &patterns.Options{Scenario: "mqtt"}).Value(ctx, nil); err != nil {
+				return err
+			}
+		}
+		return nil
+	}, workflow.RegisterOptions{Name: name})
+	// The first call belongs to a pre-upgrade workflow and records registration.
+	task()
+	recordedActivity("signalstore/create_signal", &signalstoremod.CreateSignalResult{SignalName: "mqtt-1"})
+	task()
+	recordedActivity("mqtt/register", registerResult{})
+	task()
+	signal("mqtt-1")
+	task()
+	recordedActivity("signalstore/create_signal", &signalstoremod.CreateSignalResult{SignalName: "mqtt-2"})
+	completed := task()
+	payload := func(value any) *commonpb.Payloads {
+		result, err := converter.GetDefaultDataConverter().ToPayloads(value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return result
+	}
+	add := func(event *historypb.HistoryEvent) {
+		event.EventId = int64(len(h.Events) + 1)
+		h.Events = append(h.Events, event)
+	}
+	changeID := registrationVersion + "/mqtt-2"
+	add(&historypb.HistoryEvent{EventType: enumspb.EVENT_TYPE_MARKER_RECORDED, Attributes: &historypb.HistoryEvent_MarkerRecordedEventAttributes{MarkerRecordedEventAttributes: &historypb.MarkerRecordedEventAttributes{
+		MarkerName: "Version", WorkflowTaskCompletedEventId: completed,
+		Details: map[string]*commonpb.Payloads{"change-id": payload(changeID), "version": payload(workflow.Version(1))},
+	}}})
+	add(&historypb.HistoryEvent{EventType: enumspb.EVENT_TYPE_UPSERT_WORKFLOW_SEARCH_ATTRIBUTES, Attributes: &historypb.HistoryEvent_UpsertWorkflowSearchAttributesEventAttributes{UpsertWorkflowSearchAttributesEventAttributes: &historypb.UpsertWorkflowSearchAttributesEventAttributes{
+		WorkflowTaskCompletedEventId: completed,
+		SearchAttributes:             &commonpb.SearchAttributes{IndexedFields: map[string]*commonpb.Payload{"TemporalChangeVersion": payload([]string{changeID + "-1"}).Payloads[0]}},
+	}}})
+	signal("mqtt-2")
+	last := task()
+	add(&historypb.HistoryEvent{EventType: enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_COMPLETED, Attributes: &historypb.HistoryEvent_WorkflowExecutionCompletedEventAttributes{WorkflowExecutionCompletedEventAttributes: &historypb.WorkflowExecutionCompletedEventAttributes{WorkflowTaskCompletedEventId: last}}})
+	if err := replayer.ReplayWorkflowHistory(temporallog.NewStructuredLogger(slogt.New(t)), h); err != nil {
+		t.Fatal(err)
 	}
 }
 

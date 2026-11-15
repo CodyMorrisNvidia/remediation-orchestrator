@@ -76,8 +76,7 @@ When MQTT connects, an omitted or empty `mqtt_client_id` becomes
 tenant's UUID stays the same. It is computed when connecting and is not written
 into the saved configuration. The default tenant retains `maestro-mqtt`.
 An explicit `mqtt_client_id` is used exactly as configured. Choose distinct
-explicit IDs for tenants sharing a broker. If a tenant previously ran this draft
-with a suffixed explicit ID, its old broker session may remain until expiry.
+explicit IDs for tenants sharing a broker.
 
 ## Local Development
 
@@ -165,12 +164,12 @@ collector acknowledges and drops the message.
 
 For each current waiter, the collector makes one Temporal signal call with a
 ten-second budget. The SDK may retry transport within that call. After a final
-signal failure, the collector logs the failure and moves on. The broker ACK follows all recipient attempts, even if a signal fails. A failed
-waiter lookup triggers a reconnect without ACK; interruption also withholds ACK.
+signal failure, the collector logs the failure and moves on. The broker ACK
+follows all recipient attempts, even if a signal fails. A failed waiter lookup
+triggers a reconnect without ACK; interruption also withholds ACK.
 `on_machine_state` starts are separate, briefly retried and deduplicated by
 incident key. The collector logs and ACKs an ordinary exhausted start failure;
-before this change, that failure remained unacknowledged. Interruption withholds
-ACK.
+interruption withholds ACK.
 
 ### Broker sessions and diagnostics
 

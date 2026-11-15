@@ -5,12 +5,14 @@ package moduleloader
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"testing"
 	"time"
 
 	"github.com/neilotoole/slogt"
 	"go.temporal.io/sdk/activity"
+	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/testsuite"
 	"go.temporal.io/sdk/workflow"
 
@@ -22,6 +24,42 @@ import (
 	"github.com/dsx-ai-factory/remediation-orchestrator/sdk/worker"
 	"github.com/dsx-ai-factory/remediation-orchestrator/sdk/workflowexec"
 )
+
+type mqttRouteGetter struct{}
+
+func (*mqttRouteGetter) GetDynamicConfigSnapshot(context.Context, string) (*tenant.ConfigSnapshot, error) {
+	return &tenant.ConfigSnapshot{
+		ConfigRef:  tenant.ConfigRef{ConfigID: 1, ConfigSHA: "mqtt"},
+		ConfigTOML: "[modules.signalstore]\n[modules.mqtt]\nbroker_url = \"tcp://127.0.0.1:1\"\nauth_method = \"none\"\n",
+	}, nil
+}
+
+func (*mqttRouteGetter) GetDynamicConfigSnapshotByRef(context.Context, string, tenant.ConfigRef) (*tenant.ConfigSnapshot, error) {
+	panic("unexpected config pin")
+}
+
+func TestLegacyMQTTActivitiesRouteThroughDynamicLoader(t *testing.T) {
+	infra := ModuleInfra{Infra: modules.Infra{Logger: slogt.New(t), TenantWorkflowExecutor: workflowexec.NewTenantExecutor(workflowexec.ModeSingle)}}
+	var suite testsuite.WorkflowTestSuite
+	env := suite.NewTestActivityEnvironment()
+	env.RegisterDynamicActivity(DynamicActivityDefinition(&mqttRouteGetter{}, infra), activity.DynamicRegisterOptions{})
+	for _, tc := range []struct {
+		name string
+		args any
+	}{
+		{"mqtt/register", map[string]string{"topic": "sensors/temp"}},
+		{"mqtt/deregister-workflow", map[string]string{"workflow_id": "workflow"}},
+		{"mqtt/ensure-connected", struct{}{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := env.ExecuteActivity(tc.name, tc.args)
+			var app *temporal.ApplicationError
+			if !errors.As(err, &app) || !app.NonRetryable() || app.Type() != "LegacyMQTTActivity" {
+				t.Fatalf("dynamic legacy activity error = %v, want non-retryable LegacyMQTTActivity", err)
+			}
+		})
+	}
+}
 
 func TestLegacyMQTTScheduleNameRoutesThroughDynamicLoader(t *testing.T) {
 	if got := legacyWorkflowNames(modules.RegisteredConstructs())["ensure_connected"]; got != "mqtt/ensure_connected" {

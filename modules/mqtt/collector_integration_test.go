@@ -87,7 +87,8 @@ func TestCollectorActivityBrokerDeliveryAndRedelivery(t *testing.T) {
 	}
 	defer publisher.Disconnect(0)
 
-	var failLookup, changeConfig atomic.Bool
+	var failLookup, changeConfig, blockHandoff atomic.Bool
+	handoffPending := make(chan struct{}, 1)
 	delivered := make(chan string, 4)
 	sc := &mockSignalstoreClient{signals: []signalstore.Signal{{ID: uuid.New(), WorkflowID: "recipient", RunID: "run", Metadata: map[string]any{"topic": "sensors/temp"}}}, getErrFor: func() error {
 		if failLookup.Load() {
@@ -99,7 +100,12 @@ func TestCollectorActivityBrokerDeliveryAndRedelivery(t *testing.T) {
 		DescribeWorkflowExecutionFunc: func(context.Context, string, string) (*workflowservice.DescribeWorkflowExecutionResponse, error) {
 			return &workflowservice.DescribeWorkflowExecutionResponse{WorkflowExecutionInfo: &workflow.WorkflowExecutionInfo{Status: enums.WORKFLOW_EXECUTION_STATUS_RUNNING}}, nil
 		},
-		SignalWorkflowFunc: func(_ context.Context, _, _, _ string, arg interface{}) error {
+		SignalWorkflowFunc: func(ctx context.Context, _, _, _ string, arg interface{}) error {
+			if blockHandoff.Load() {
+				handoffPending <- struct{}{}
+				<-ctx.Done()
+				return ctx.Err()
+			}
 			delivered <- arg.(string)
 			return nil
 		},
@@ -206,4 +212,32 @@ func TestCollectorActivityBrokerDeliveryAndRedelivery(t *testing.T) {
 	await(hook.acked, "broker PUBACK after redelivery")
 	stopThird()
 	_ = waitOutcome(third)
+
+	fourth, stopFourth := start(firstResult.state)
+	defer stopFourth()
+	await(hook.subscribed, "handoff subscription")
+	blockHandoff.Store(true)
+	publish("interrupted")
+	await(handoffPending, "pending recipient handoff")
+	stopFourth()
+	_ = waitOutcome(fourth)
+	select {
+	case <-hook.acked:
+		t.Fatal("interrupted handoff ACKed the delivery")
+	default:
+	}
+	blockHandoff.Store(false)
+	fifth, stopFifth := start(firstResult.state)
+	defer stopFifth()
+	select {
+	case got := <-delivered:
+		if got != "interrupted" {
+			t.Fatalf("interrupted redelivery = %q", got)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("broker did not redeliver the interrupted QoS 1 message")
+	}
+	await(hook.acked, "broker PUBACK after interrupted redelivery")
+	stopFifth()
+	_ = waitOutcome(fifth)
 }
