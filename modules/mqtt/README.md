@@ -3,8 +3,9 @@
 Use `mqtt.on_topic(topic)` to wait for MQTT messages in `patterns.select()`, or
 `mqtt.on_machine_state` to start workflows for validated machine-state failure
 incidents. One background collector per tenant owns the broker connection.
-Creating a module or an `on_topic` event source does not connect. The collector
-picks up changed tenant MQTT settings during discovery.
+Creating a module or an `on_topic` event source does not connect. A change to
+the tenant's active config version ends the collector on its next discovery
+pass; the next activity loads the new version.
 
 The connection and waiters stay separate for each tenant:
 
@@ -36,7 +37,11 @@ payload = patterns.select("mqtt single", {
 ```
 
 `p.value` is the received payload string. The topic can be an MQTT filter,
-including `+` and `#` wildcards.
+including `+` and `#` wildcards. Consuming this source registers a waiter;
+the collector subscribes on a later discovery pass, nominally every two
+seconds. Messages before that subscription may be missed. This wait no longer
+fails immediately when the broker is unavailable or rejects a filter; use a
+workflow timeout when a bounded wait is required.
 
 ## Requirements
 
@@ -70,8 +75,9 @@ When MQTT connects, an omitted or empty `mqtt_client_id` becomes
 `maestro-mqtt-<tenant UUID>`. This ID stays the same after restart because the
 tenant's UUID stays the same. It is computed when connecting and is not written
 into the saved configuration. The default tenant retains `maestro-mqtt`.
-An explicit ID also receives the tenant UUID suffix, so tenants with the same
-configured ID do not take over one another's broker sessions.
+An explicit `mqtt_client_id` is used exactly as configured. Choose distinct
+explicit IDs for tenants sharing a broker. If a tenant previously ran this draft
+with a suffixed explicit ID, its old broker session may remain until expiry.
 
 ## Local Development
 
@@ -154,16 +160,17 @@ A new filter joins on the next discovery pass, nominally every two seconds;
 messages published before that subscription exists may be missed. On an already
 subscribed filter, a waiter added since discovery can receive the next message.
 Every received message reads signalstore, including messages for machine-state
-subscribers. Without a matching waiter or machine-state subscription, the collector
-acknowledges and drops the message.
+subscribers. Without a matching waiter or machine-state subscription, the
+collector acknowledges and drops the message.
 
 For each current waiter, the collector makes one Temporal signal call with a
-ten-second budget. The SDK may retry transport within that call. After a final signal failure, the collector logs the failure and moves on.
-The broker ACK follows all recipient attempts, even if a signal fails. A failed
+ten-second budget. The SDK may retry transport within that call. After a final
+signal failure, the collector logs the failure and moves on. The broker ACK follows all recipient attempts, even if a signal fails. A failed
 waiter lookup triggers a reconnect without ACK; interruption also withholds ACK.
 `on_machine_state` starts are separate, briefly retried and deduplicated by
-incident key. An exhausted ordinary start failure is logged and ACKed;
-interruption withholds ACK.
+incident key. The collector logs and ACKs an ordinary exhausted start failure;
+before this change, that failure remained unacknowledged. Interruption withholds
+ACK.
 
 ### Broker sessions and diagnostics
 
@@ -172,14 +179,20 @@ If that session survives a disconnect, leaving a QoS 1 delivery unacknowledged
 lets the broker resend it on reconnect to the same session. Actual delivery QoS
 is the lower of publication QoS and broker-granted subscription QoS; a QoS 0
 delivery has no ACK to withhold or this recovery, even when QoS 1 was requested.
-It subscribes wanted filters on every connection, even when resuming a session;
-rejected filters are retried without stopping healthy ones. Retained messages
-may replay on each reconnect. Publisher retries or interruption after some
+The collector subscribes wanted filters on every connection, even when resuming
+a session; rejected filters are retried without stopping healthy ones. Retained
+messages may replay on each reconnect. A change to any tenant config version
+restarts the collector, even when MQTT settings are unchanged. QoS 0 messages
+published during that gap may be lost. Publisher retries or interruption after some
 handoffs can also produce duplicates; the collector does not deduplicate them.
 Changing the broker URL or client ID uses a different session. Messages queued
 in the old session do not transfer to the new one.
 
 MQTT delivery logs use payload byte counts rather than payload bodies and retain
 topics, recipient identities, outcomes and errors. Topics, identifiers and
-errors may still contain sensitive data;
-restrict log access and retention accordingly.
+errors may still contain sensitive data; restrict log access and retention
+accordingly. Look for the `schedule_mqtt_ensure_connected` schedule, the
+`mqtt/collect` workflow and the `MQTT subscription rejected by broker` warning
+when diagnosing missing messages. The `maestro_mqtt_consumer_health_checks_total`
+counter records `outcome=connected` when an activity returns successfully for
+a config change, not a periodic connection-health sample.

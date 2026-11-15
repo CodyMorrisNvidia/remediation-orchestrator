@@ -10,26 +10,31 @@ import (
 	"github.com/dsx-ai-factory/remediation-orchestrator/sdk/tenantcontext"
 )
 
-func TestConnectionConfigScopesOperatorComponentToTenant(t *testing.T) {
-	cfg := ModuleConfig{BrokerURL: "tcp://broker-a:1883", MQTTClientID: "operator-client"}
-	ids := []string{"aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"}
-	for _, id := range ids {
-		ctx := tenantcontext.WithTenantUUIDInContext(t.Context(), id)
-		connected, err := cfg.connectionConfig(ctx)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if connected.MQTTClientID != "operator-client-"+id {
-			t.Fatalf("client ID = %q; want tenant-scoped operator component", connected.MQTTClientID)
-		}
-		cfg.BrokerURL = "tcp://broker-b:1883"
-		continued, err := cfg.connectionConfig(ctx)
-		if err != nil || continued.MQTTClientID != connected.MQTTClientID {
-			t.Fatalf("URL switch changed client ID: %+v, %v", continued, err)
-		}
-	}
-	if cfg.MQTTClientID != "operator-client" {
-		t.Fatalf("connection mutated operator configuration: %q", cfg.MQTTClientID)
+func TestConnectionConfigSessionIDs(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		id   string
+		cfg  ModuleConfig
+		want string
+	}{
+		{name: "default tenant generated", want: "maestro-mqtt"},
+		{name: "named tenant generated", id: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", want: "maestro-mqtt-aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"},
+		{name: "named tenant explicit", id: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", cfg: ModuleConfig{MQTTClientID: "operator-client"}, want: "operator-client"},
+		{name: "default tenant explicit", cfg: ModuleConfig{MQTTClientID: "operator-client"}, want: "operator-client"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			if tc.id != "" {
+				ctx = tenantcontext.WithTenantUUIDInContext(ctx, tc.id)
+			}
+			connected, err := tc.cfg.connectionConfig(ctx)
+			if err != nil || connected.MQTTClientID != tc.want {
+				t.Fatalf("client ID = %q, error = %v; want %q", connected.MQTTClientID, err, tc.want)
+			}
+			if tc.cfg.MQTTClientID != "" && tc.cfg.MQTTClientID != "operator-client" {
+				t.Fatalf("connection mutated operator configuration: %q", tc.cfg.MQTTClientID)
+			}
+		})
 	}
 }
 

@@ -193,6 +193,7 @@ type mockSignalstoreClient struct {
 	signals   []signalstore.Signal
 	removed   []string
 	getErr    error
+	getErrFor func() error
 	removeErr error
 	onGet     func(context.Context)
 	onRemove  func(context.Context)
@@ -209,6 +210,9 @@ func (m *mockSignalstoreClient) Create(context.Context, string, string, string, 
 func (m *mockSignalstoreClient) Get(ctx context.Context, _ ...signalstore.GetOption) ([]signalstore.Signal, error) {
 	if m.onGet != nil {
 		m.onGet(ctx)
+	}
+	if m.getErrFor != nil {
+		return m.signals, m.getErrFor()
 	}
 	return m.signals, m.getErr
 }

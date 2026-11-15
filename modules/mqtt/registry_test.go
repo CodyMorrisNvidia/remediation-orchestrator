@@ -428,18 +428,6 @@ func TestRegistryDeliveryIncludesWaiterCommittedAfterSubscription(t *testing.T) 
 	if msg := mqtt.simulateMessage("events", "payload"); !msg.isAcknowledged() || !slices.Equal(delivered, []string{"first", "second"}) {
 		t.Fatalf("received delivery did not reach both current waiters: ack=%t delivered=%v", msg.isAcknowledged(), delivered)
 	}
-	sc.getErr = serviceerror.NewUnavailable("signalstore unavailable")
-	handler, reconnect, drain := newCollectorCallbacks(t.Context(), r)
-	defer drain()
-	mqtt.defaultHandler = handler
-	if msg := mqtt.simulateMessage("events", "retry"); msg.isAcknowledged() || len(delivered) != 2 {
-		t.Fatalf("lookup failure must not ACK or hand off: ack=%t delivered=%v", msg.isAcknowledged(), delivered)
-	}
-	select {
-	case <-reconnect:
-	default:
-		t.Fatal("lookup failure must request reconnect")
-	}
 }
 
 func mqttLogRecord(t *testing.T, logs *bytes.Buffer, message string) map[string]any {
@@ -460,15 +448,20 @@ func mqttLogRecord(t *testing.T, logs *bytes.Buffer, message string) map[string]
 func TestCollectorCallbackDeliveryAndShutdown(t *testing.T) {
 	t.Run("lookup failure", func(t *testing.T) {
 		mqtt := newMockMQTTClient()
-		r := newTestRegistry(t, mqtt, &mockTemporalClient{}, &mockSignalstoreClient{getErr: serviceerror.NewUnavailable("lookup failed")})
+		var handoffs int
+		tc := &mockTemporalClient{SignalWorkflowFunc: func(context.Context, string, string, string, interface{}) error {
+			handoffs++
+			return nil
+		}}
+		r := newTestRegistry(t, mqtt, tc, &mockSignalstoreClient{getErr: serviceerror.NewUnavailable("lookup failed")})
 		var logs bytes.Buffer
 		r.logger = slog.New(slog.NewJSONHandler(&logs, nil))
 		registerTestSubscription(t, r, "events", "workflow", "run", "signal")
 		handler, reconnect, drain := newCollectorCallbacks(t.Context(), r)
 		defer drain()
 		mqtt.defaultHandler = handler
-		if msg := mqtt.simulateMessage("events", "café"); msg.isAcknowledged() {
-			t.Fatal("failed lookup acknowledged the delivery")
+		if msg := mqtt.simulateMessage("events", "café"); msg.isAcknowledged() || handoffs != 0 {
+			t.Fatalf("failed lookup acknowledged or signaled a cached waiter: ack=%t handoffs=%d", msg.isAcknowledged(), handoffs)
 		}
 		record := mqttLogRecord(t, &logs, "cannot resolve MQTT recipients; leaving message unacknowledged")
 		if record["topic"] != "events" || record["payload_bytes"] != float64(len("café")) || record["error"] == nil {

@@ -54,24 +54,24 @@ type Infra struct {
 	MetadataOnly bool
 }
 
-type currentConfigReaderKey struct{}
+type configRefChangeProbeKey struct{}
 
-type currentConfigReader func(context.Context, ModuleConfig) error
+type configRefChangeProbe func(context.Context) (bool, error)
 
-// WithCurrentConfigReader lets a dynamic activity read the tenant's current
-// configuration for the module being dispatched. Static modules have no reader.
-func WithCurrentConfigReader(ctx context.Context, read func(context.Context, ModuleConfig) error) context.Context {
-	return context.WithValue(ctx, currentConfigReaderKey{}, currentConfigReader(read))
+// WithConfigRefChangeProbe lets a dynamic activity check whether its selected
+// tenant config version has changed. Static modules have no probe.
+func WithConfigRefChangeProbe(ctx context.Context, probe func(context.Context) (bool, error)) context.Context {
+	return context.WithValue(ctx, configRefChangeProbeKey{}, configRefChangeProbe(probe))
 }
 
-// ReadCurrentConfig returns false for static modules, whose configuration is
+// ConfigRefChanged returns false for static modules, whose configuration is
 // fixed for the lifetime of the worker.
-func ReadCurrentConfig(ctx context.Context, dest ModuleConfig) (bool, error) {
-	read, ok := ctx.Value(currentConfigReaderKey{}).(currentConfigReader)
+func ConfigRefChanged(ctx context.Context) (bool, error) {
+	probe, ok := ctx.Value(configRefChangeProbeKey{}).(configRefChangeProbe)
 	if !ok {
 		return false, nil
 	}
-	return true, read(ctx, dest)
+	return probe(ctx)
 }
 
 // Maestro is the workflow-flavoured Maestro a constructor hands its module:

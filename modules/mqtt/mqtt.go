@@ -22,9 +22,13 @@ import (
 )
 
 const (
+	// Keep the schedule ID so an existing tenant schedule is updated in place.
 	collectScheduleID   = "schedule_mqtt_ensure_connected"
-	collectWorkflowName = "mqtt/collect"
+	collectActivityName = "mqtt/collect"
+	collectWorkflowName = collectActivityName
+	legacyWorkflowName  = "ensure_connected"
 	discoveryInterval   = 2 * time.Second
+	cleanupVersion      = "mqtt-collector-cleanup"
 )
 
 var _ core.ScheduleProvider = (*Module)(nil)
@@ -35,8 +39,12 @@ type Module struct {
 	runtime              *Runtime
 	consumerHealthChecks metric.Int64Counter
 	collectFn            temporalutil.ExecuteActivityFunc[collectorState, collectorState]
+	registerFn           temporalutil.ExecuteActivityFunc[registerArgs, registerResult]
+	deregisterWorkflowFn temporalutil.ExecuteActivityFunc[deregisterWorkflowArgs, deregisterWorkflowResult]
+	ensureConnectedFn    temporalutil.ExecuteActivityFunc[ensureConnectedArgs, ensureConnectedResult]
 }
 
+// NewModule constructs workflow bindings and activities without connecting to the broker.
 func NewModule(cfg *ModuleConfig, w worker.Worker, ss *signalstoremod.Module, logger *slog.Logger, opts ...Option) (*Module, error) {
 	if ss == nil {
 		return nil, fmt.Errorf("mqtt module requires the signalstore module")
@@ -54,7 +62,28 @@ func NewModule(cfg *ModuleConfig, w worker.Worker, ss *signalstoremod.Module, lo
 	}
 	m.registerActivities(w)
 	w.RegisterWorkflow(collectWorkflowName, m.collectWorkflow)
+	w.RegisterWorkflow(legacyWorkflowName, m.ensureConnectedWorkflow)
 	return m, nil
+}
+
+// Retain the former schedule workflow so an in-flight run can replay and
+// terminate; the schedule itself starts mqtt/collect after that run finishes.
+func (m *Module) ensureConnectedWorkflow(ctx workflow.Context) error {
+	_, err := m.ensureConnectedFn(ctx, ensureConnectedArgs{}).Get(ctx)
+	return err
+}
+
+// CleanupWorkflow preserves recorded deregistration commands during replay.
+func (m *Module) CleanupWorkflow(ctx workflow.Context) error {
+	if ctx == nil || workflow.GetVersion(ctx, cleanupVersion, workflow.DefaultVersion, 1) != workflow.DefaultVersion {
+		return nil
+	}
+	info := workflow.GetInfo(ctx)
+	_, err := m.deregisterWorkflowFn(ctx, deregisterWorkflowArgs{
+		WorkflowID: info.WorkflowExecution.ID,
+		RunID:      info.WorkflowExecution.RunID,
+	}).Get(ctx)
+	return err
 }
 
 func (m *Module) collectWorkflow(ctx workflow.Context, previous collectorState) (*collectorState, error) {
@@ -67,6 +96,7 @@ func (m *Module) collectWorkflow(ctx workflow.Context, previous collectorState) 
 	return nil, workflow.NewContinueAsNewError(ctx, collectWorkflowName, *current)
 }
 
+// ScheduleSpecs starts one collector workflow for each tenant on its task queue.
 func (m *Module) ScheduleSpecs(taskQueue string) []client.ScheduleOptions {
 	return []client.ScheduleOptions{{
 		ID:      collectScheduleID,
@@ -102,7 +132,7 @@ func (m *Module) ToStarDict(s *scriptrt.Session, _ *slog.Logger) scriptrt.StarDi
 				{Name: "event_source", Doc: "An event source for use with patterns.select()."},
 			},
 			func(_ workflow.Context, topic string) (*OnTopicEventSource, error) {
-				return &OnTopicEventSource{topic: topic}, nil
+				return &OnTopicEventSource{topic: topic, registerFn: m.registerFn}, nil
 			},
 		),
 	}

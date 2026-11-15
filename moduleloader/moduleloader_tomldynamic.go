@@ -675,19 +675,12 @@ func DynamicActivityDefinition(
 
 		ctx = secrets.WithActivityValues(ctx, build.secrets)
 		ctx = scriptrt.WithFileSourceRegistry(ctx, build.fileSources)
-		ctx = modules.WithCurrentConfigReader(ctx, func(readCtx context.Context, dest modules.ModuleConfig) error {
+		ctx = modules.WithConfigRefChangeProbe(ctx, func(readCtx context.Context) (bool, error) {
 			latest, readErr := resolveSnapshot(readCtx)
 			if readErr != nil {
-				return readErr
+				return false, readErr
 			}
-			current, parseErr := NewConfigFromTOML(latest.ConfigTOML)
-			if parseErr != nil {
-				return parseErr
-			}
-			if decodeErr := current.GetModuleConfig(name.moduleName, dest); decodeErr != nil {
-				return decodeErr
-			}
-			return dest.Validate()
+			return latest.ConfigRef != snapshot.ConfigRef, nil
 		})
 
 		return invokeNamedRegisteredFunction("activity", fullName, activityFn, encodedValues, reflect.ValueOf(ctx), validateActivityFuncType)
