@@ -120,8 +120,10 @@ func (a *activities) do(ctx context.Context, args requestActivityArgs) (*Respons
 	if activity.IsActivity(ctx) && activity.GetInfo(ctx).HeartbeatTimeout > 0 {
 		// Deliver cancellation during upload or response I/O. Record no details
 		// so heartbeats do not copy request data into workflow history.
+		// A recorded activity can have a shorter deadline than new registrations.
+		interval := min(requestHeartbeatInterval, max(time.Nanosecond, activity.GetInfo(ctx).HeartbeatTimeout/3))
 		go func() {
-			ticker := time.NewTicker(requestHeartbeatInterval)
+			ticker := time.NewTicker(interval)
 			defer ticker.Stop()
 			for {
 				select {

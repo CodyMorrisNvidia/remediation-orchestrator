@@ -13,10 +13,15 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"go.temporal.io/sdk/activity"
 	"go.temporal.io/sdk/converter"
+	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/testsuite"
+	"go.temporal.io/sdk/workflow"
+
+	"github.com/dsx-ai-factory/remediation-orchestrator/sdk/worker/workertest"
 )
 
 func TestHTTPStarlarkBodyEncoding(t *testing.T) {
@@ -108,6 +113,48 @@ func TestHTTPStarlarkBodyEncoding(t *testing.T) {
 				t.Fatalf("response=%+v error=%v requests=%d activities=%d", response, err, requests.Load(), activities.Load())
 			}
 		})
+	}
+}
+
+func TestHTTPRecordedHeartbeatDeadline(t *testing.T) {
+	heartbeat := make(chan struct{}, 1)
+	server := httptest.NewServer(stdhttp.HandlerFunc(func(w stdhttp.ResponseWriter, r *stdhttp.Request) {
+		io.Copy(io.Discard, r.Body)
+		select {
+		case <-heartbeat:
+			w.WriteHeader(201)
+		case <-r.Context().Done():
+		}
+	}))
+	defer server.Close()
+	m, err := NewModule(&ModuleConfig{Timeout: "5s"}, workertest.NewRecordingWorker())
+	if err != nil {
+		t.Fatal(err)
+	}
+	env := (&testsuite.WorkflowTestSuite{}).NewTestWorkflowEnvironment()
+	env.SetTestTimeout(10 * time.Second)
+	env.RegisterActivityWithOptions(m.sa.Post, activity.RegisterOptions{Name: "http/post"})
+	env.SetOnActivityHeartbeatListener(func(_ *activity.Info, _ converter.EncodedValues) {
+		heartbeat <- struct{}{}
+	})
+	env.ExecuteWorkflow(func(ctx workflow.Context) error {
+		// A scheduled activity keeps its recorded timeout when workers change.
+		ctx = workflow.WithActivityOptions(ctx, workflow.ActivityOptions{
+			StartToCloseTimeout: 30 * time.Second,
+			HeartbeatTimeout:    10 * time.Second,
+			RetryPolicy:         &temporal.RetryPolicy{MaximumAttempts: 1},
+		})
+		var response Response
+		if err := workflow.ExecuteActivity(ctx, "http/post", requestActivityArgs{URL: server.URL, Body: "raw"}).Get(ctx, &response); err != nil {
+			return err
+		}
+		if response.StatusCode != 201 {
+			return fmt.Errorf("heartbeat-gated response status = %d", response.StatusCode)
+		}
+		return nil
+	})
+	if err := env.GetWorkflowError(); err != nil {
+		t.Fatal(err)
 	}
 }
 
