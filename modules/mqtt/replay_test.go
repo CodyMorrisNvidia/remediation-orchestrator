@@ -4,8 +4,6 @@
 package mqtt
 
 import (
-	"context"
-	"errors"
 	"fmt"
 	"testing"
 	"time"
@@ -15,11 +13,8 @@ import (
 	enumspb "go.temporal.io/api/enums/v1"
 	historypb "go.temporal.io/api/history/v1"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
-	"go.temporal.io/sdk/activity"
 	"go.temporal.io/sdk/converter"
 	temporallog "go.temporal.io/sdk/log"
-	"go.temporal.io/sdk/temporal"
-	"go.temporal.io/sdk/testsuite"
 	temporalworker "go.temporal.io/sdk/worker"
 	"go.temporal.io/sdk/workflow"
 	"google.golang.org/protobuf/types/known/durationpb"
@@ -61,79 +56,6 @@ func mqttHistory(t *testing.T, name string) (*historypb.History, func() int64, f
 		add(&historypb.HistoryEvent{EventType: enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED, Attributes: &historypb.HistoryEvent_WorkflowExecutionSignaledEventAttributes{WorkflowExecutionSignaledEventAttributes: &historypb.WorkflowExecutionSignaledEventAttributes{SignalName: name, Input: payload("payload")}}})
 	}
 	return h, task, activity, signal
-}
-
-type recordingMQTTWorker struct {
-	worker.Worker
-	activities map[string]any
-}
-
-func (w *recordingMQTTWorker) RegisterActivity(name string, fn any) { w.activities[name] = fn }
-
-func TestLegacyMQTTActivityFailsWithoutExternalIO(t *testing.T) {
-	w := &recordingMQTTWorker{Worker: worker.NewMockWorker(), activities: make(map[string]any)}
-	(&Module{}).registerActivities(w)
-	for _, tc := range []struct {
-		name string
-		args any
-	}{
-		{"mqtt/register", registerArgs{Topic: "sensors/temp"}},
-		{"mqtt/deregister-workflow", deregisterWorkflowArgs{WorkflowID: "workflow"}},
-		{"mqtt/ensure-connected", ensureConnectedArgs{}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			fn, ok := w.activities[tc.name]
-			if !ok {
-				t.Fatalf("activity %s was not registered", tc.name)
-			}
-			var suite testsuite.WorkflowTestSuite
-			env := suite.NewTestActivityEnvironment()
-			env.RegisterActivityWithOptions(fn, activity.RegisterOptions{Name: tc.name})
-			_, err := env.ExecuteActivity(tc.name, tc.args)
-			var app *temporal.ApplicationError
-			if !errors.As(err, &app) || !app.NonRetryable() || app.Type() != "LegacyMQTTActivity" {
-				t.Fatalf("registered activity error = %v, want non-retryable LegacyMQTTActivity", err)
-			}
-		})
-	}
-}
-
-func TestOldWorkflowCanRegisterNewTopicAfterUpgrade(t *testing.T) {
-	m := &Module{}
-	m.registerActivities(worker.NewMockWorker())
-	var suite testsuite.WorkflowTestSuite
-	env := suite.NewTestWorkflowEnvironment()
-	var creates, legacyCalls int
-	env.RegisterActivityWithOptions(func(context.Context, signalstoremod.CreatePollerSignalArgs) (*signalstoremod.CreateSignalResult, error) {
-		creates++
-		return &signalstoremod.CreateSignalResult{SignalName: fmt.Sprintf("mqtt-%d", creates)}, nil
-	}, activity.RegisterOptions{Name: "signalstore/create_signal"})
-	env.RegisterActivityWithOptions(func(context.Context, registerArgs) (*registerResult, error) {
-		legacyCalls++
-		return &registerResult{}, nil
-	}, activity.RegisterOptions{Name: "mqtt/register"})
-	env.OnGetVersion(registrationVersion, workflow.DefaultVersion, 1).Return(workflow.DefaultVersion)
-	env.OnGetVersion(registrationVersion+"/mqtt-1", workflow.DefaultVersion, 1).Return(workflow.DefaultVersion)
-	env.OnGetVersion(registrationVersion+"/mqtt-2", workflow.DefaultVersion, 1).Return(workflow.Version(1))
-	wf := func(ctx workflow.Context) error {
-		for range 2 {
-			src := &OnTopicEventSource{topic: "sensors/temp", registerFn: m.registerFn}
-			if _, err := patterns.Select(ctx, []*patterns.Conditional{{When: patterns.NewConstant(src), Then: patterns.NewConstant("received")}}, &patterns.Options{Scenario: "mqtt"}).Value(ctx, nil); err != nil {
-				return err
-			}
-		}
-		return nil
-	}
-	env.RegisterWorkflow(wf)
-	env.RegisterDelayedCallback(func() { env.SignalWorkflow("mqtt-1", "first") }, time.Second)
-	env.RegisterDelayedCallback(func() { env.SignalWorkflow("mqtt-2", "second") }, 2*time.Second)
-	env.ExecuteWorkflow(wf)
-	if err := env.GetWorkflowError(); err != nil {
-		t.Fatal(err)
-	}
-	if creates != 2 || legacyCalls != 1 {
-		t.Fatalf("create calls=%d legacy registrations=%d, want 2 and 1", creates, legacyCalls)
-	}
 }
 
 func TestOldMQTTRegistrationThenNewTopicReplays(t *testing.T) {

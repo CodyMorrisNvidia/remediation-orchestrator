@@ -3,9 +3,10 @@
 Use `mqtt.on_topic(topic)` to wait for MQTT messages in `patterns.select()`, or
 `mqtt.on_machine_state` to start workflows for validated machine-state failure
 incidents. One background collector per tenant owns the broker connection.
-Creating a module or an `on_topic` event source does not connect. A change to
-the tenant's active config version ends the collector on its next discovery
-pass; the next activity loads the new version.
+Creating a module or an `on_topic` event source does not connect. Activating a
+different tenant config version ends an unpinned collector on its next
+discovery pass; the next activity loads that version. A pinned collector keeps
+its selected config version.
 
 The connection and waiters stay separate for each tenant:
 
@@ -39,8 +40,8 @@ payload = patterns.select("mqtt single", {
 `p.value` is the received payload string. The topic can be an MQTT filter,
 including `+` and `#` wildcards. Consuming this source registers a waiter;
 the collector subscribes on a later discovery pass, nominally every two
-seconds. Messages before that subscription may be missed. This wait no longer
-fails immediately when the broker is unavailable or rejects a filter; use a
+seconds. Messages before that subscription may be missed. This wait does not
+fail immediately when the broker is unavailable or rejects a filter; use a
 workflow timeout when a bounded wait is required.
 
 ## Requirements
@@ -180,10 +181,11 @@ is the lower of publication QoS and broker-granted subscription QoS; a QoS 0
 delivery has no ACK to withhold or this recovery, even when QoS 1 was requested.
 The collector subscribes wanted filters on every connection, even when resuming
 a session; rejected filters are retried without stopping healthy ones. Retained
-messages may replay on each reconnect. A change to any tenant config version
-restarts the collector, even when MQTT settings are unchanged. QoS 0 messages
-published during that gap may be lost. Publisher retries or interruption after some
-handoffs can also produce duplicates; the collector does not deduplicate them.
+messages may replay on each reconnect. Activating a different tenant config
+version restarts an unpinned collector, even when MQTT settings are unchanged.
+QoS 0 messages published during that gap may be lost. Publisher retries or
+interruption after some handoffs can also produce duplicates; the collector
+does not deduplicate them.
 Changing the broker URL or client ID uses a different session. Messages queued
 in the old session do not transfer to the new one.
 

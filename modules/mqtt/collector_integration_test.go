@@ -146,6 +146,38 @@ func TestCollectorActivityBrokerDeliveryAndRedelivery(t *testing.T) {
 			t.Fatalf("timed out waiting for %s", label)
 		}
 	}
+	drainSubscriptions := func() {
+		for {
+			select {
+			case <-hook.subscribed:
+			default:
+				return
+			}
+		}
+	}
+	awaitSubscription := func(done <-chan outcome, label string) {
+		t.Helper()
+		select {
+		case <-hook.subscribed:
+		case result := <-done:
+			t.Fatalf("collector ended before %s: %v", label, result.err)
+		case <-time.After(10 * time.Second):
+			t.Fatalf("timed out waiting for %s", label)
+		}
+	}
+	awaitDelivery := func(done <-chan outcome, want string) {
+		t.Helper()
+		select {
+		case got := <-delivered:
+			if got != want {
+				t.Fatalf("signal = %q, want %q", got, want)
+			}
+		case result := <-done:
+			t.Fatalf("collector ended before delivery of %q: %v", want, result.err)
+		case <-time.After(10 * time.Second):
+			t.Fatalf("broker did not deliver %q", want)
+		}
+	}
 	publish := func(body string) {
 		t.Helper()
 		token := publisher.Publish("sensors/temp", 1, false, body)
@@ -164,18 +196,12 @@ func TestCollectorActivityBrokerDeliveryAndRedelivery(t *testing.T) {
 		}
 	}
 
+	drainSubscriptions()
 	first, stopFirst := start(collectorState{})
 	defer stopFirst()
-	await(hook.subscribed, "first subscription")
+	awaitSubscription(first, "first subscription")
 	publish("delivered")
-	select {
-	case got := <-delivered:
-		if got != "delivered" {
-			t.Fatalf("signal = %q", got)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("no recipient signal")
-	}
+	awaitDelivery(first, "delivered")
 	await(hook.acked, "broker PUBACK after signal")
 	changeConfig.Store(true)
 	firstResult := waitOutcome(first)
@@ -184,9 +210,13 @@ func TestCollectorActivityBrokerDeliveryAndRedelivery(t *testing.T) {
 	}
 	changeConfig.Store(false)
 
+	drainSubscriptions()
 	second, stopSecond := start(firstResult.state)
 	defer stopSecond()
-	await(hook.subscribed, "resumed subscription")
+	awaitSubscription(second, "resumed subscription")
+	publish("second-session primer")
+	awaitDelivery(second, "second-session primer")
+	await(hook.acked, "broker PUBACK after second-session primer")
 	failLookup.Store(true)
 	publish("retry")
 	if result := waitOutcome(second); result.err == nil {
@@ -199,23 +229,22 @@ func TestCollectorActivityBrokerDeliveryAndRedelivery(t *testing.T) {
 	}
 	failLookup.Store(false)
 
+	drainSubscriptions()
 	third, stopThird := start(firstResult.state)
 	defer stopThird()
-	select {
-	case got := <-delivered:
-		if got != "retry" {
-			t.Fatalf("redelivery = %q", got)
-		}
-	case <-time.After(10 * time.Second):
-		t.Fatal("broker did not redeliver the unacknowledged QoS 1 message")
-	}
+	awaitSubscription(third, "third subscription")
+	awaitDelivery(third, "retry")
 	await(hook.acked, "broker PUBACK after redelivery")
 	stopThird()
 	_ = waitOutcome(third)
 
+	drainSubscriptions()
 	fourth, stopFourth := start(firstResult.state)
 	defer stopFourth()
-	await(hook.subscribed, "handoff subscription")
+	awaitSubscription(fourth, "handoff subscription")
+	publish("fourth-session primer")
+	awaitDelivery(fourth, "fourth-session primer")
+	await(hook.acked, "broker PUBACK after fourth-session primer")
 	blockHandoff.Store(true)
 	publish("interrupted")
 	await(handoffPending, "pending recipient handoff")
@@ -227,16 +256,11 @@ func TestCollectorActivityBrokerDeliveryAndRedelivery(t *testing.T) {
 	default:
 	}
 	blockHandoff.Store(false)
+	drainSubscriptions()
 	fifth, stopFifth := start(firstResult.state)
 	defer stopFifth()
-	select {
-	case got := <-delivered:
-		if got != "interrupted" {
-			t.Fatalf("interrupted redelivery = %q", got)
-		}
-	case <-time.After(10 * time.Second):
-		t.Fatal("broker did not redeliver the interrupted QoS 1 message")
-	}
+	awaitSubscription(fifth, "fifth subscription")
+	awaitDelivery(fifth, "interrupted")
 	await(hook.acked, "broker PUBACK after interrupted redelivery")
 	stopFifth()
 	_ = waitOutcome(fifth)

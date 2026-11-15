@@ -54,10 +54,6 @@ func (ModuleConfig) Dependencies() []string {
 	return []string{"signalstore"}
 }
 
-// LegacyWorkflowNames routes in-flight runs of the former schedule workflow
-// through the dynamic loader until their histories complete.
-func (ModuleConfig) LegacyWorkflowNames() []string { return []string{"ensure_connected"} }
-
 // connectionConfig derives a stable broker session name from the activity's
 // tenant identity. It returns a copy so the saved configuration stays unchanged.
 func (c ModuleConfig) connectionConfig(ctx context.Context) (ModuleConfig, error) {

@@ -61,12 +61,6 @@ func TestLegacyMQTTActivitiesRouteThroughDynamicLoader(t *testing.T) {
 	}
 }
 
-func TestLegacyMQTTScheduleNameRoutesThroughDynamicLoader(t *testing.T) {
-	if got := legacyWorkflowNames(modules.RegisteredConstructs())["ensure_connected"]; got != "mqtt/ensure_connected" {
-		t.Fatalf("legacy schedule workflow routes to %q, want mqtt/ensure_connected", got)
-	}
-}
-
 type (
 	changingProbeGetter struct{ calls, pins int }
 	configProbeResult   struct{ Changed bool }

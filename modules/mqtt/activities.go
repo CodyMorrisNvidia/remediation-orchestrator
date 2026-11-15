@@ -23,21 +23,18 @@ type collectorState struct {
 
 // These argument and result shapes are retained for recorded workflow commands.
 // New executions of the former process-owned activities fail without broker I/O.
-type registerArgs struct {
-	Topic      string `json:"topic"`
-	WorkflowID string `json:"workflow_id"`
-	RunID      string `json:"run_id"`
-	SignalName string `json:"signal_name"`
-}
 type (
+	registerArgs struct {
+		Topic      string `json:"topic"`
+		WorkflowID string `json:"workflow_id"`
+		RunID      string `json:"run_id"`
+		SignalName string `json:"signal_name"`
+	}
 	registerResult         struct{}
 	deregisterWorkflowArgs struct {
 		WorkflowID string `json:"workflow_id"`
 		RunID      string `json:"run_id"`
 	}
-)
-
-type (
 	deregisterWorkflowResult struct{}
 	ensureConnectedArgs      struct{}
 	ensureConnectedResult    struct{}

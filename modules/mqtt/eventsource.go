@@ -54,7 +54,7 @@ func (s *OnTopicEventSource) SourceEvents(ctx workflow.Context, _ *patterns.Prec
 				RunID:      info.WorkflowExecution.RunID,
 				SignalName: s.signalName,
 			}).Get(ctx); err != nil {
-				panic(fmt.Sprintf("failed to replay MQTT registration for %q: %v", s.topic, err))
+				panic(fmt.Sprintf("legacy MQTT registration failed for %q: %v", s.topic, err))
 			}
 		}
 	}
