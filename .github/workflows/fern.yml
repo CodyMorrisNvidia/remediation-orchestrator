@@ -23,7 +23,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: fern-documentation
+  group: fern-documentation-${{ inputs.target || 'preview' }}
   cancel-in-progress: false
 
 jobs:

@@ -437,3 +437,34 @@ func publicFile(t *testing.T, rel string) []byte {
 	}
 	return data
 }
+
+func TestLicenseHeadersRunsForApprovedMirrorsAndMergeQueue(t *testing.T) {
+	var workflow struct {
+		On struct {
+			Push struct {
+				Branches []string `yaml:"branches"`
+			} `yaml:"push"`
+			MergeGroup  *struct{} `yaml:"merge_group"`
+			PullRequest *struct{} `yaml:"pull_request"`
+		} `yaml:"on"`
+	}
+	if err := yaml.Unmarshal(publicFile(t, ".github/workflows/license-headers.yml"), &workflow); err != nil {
+		t.Fatal(err)
+	}
+	if workflow.On.PullRequest != nil || workflow.On.MergeGroup == nil {
+		t.Fatal("license headers must use approved mirror pushes and merge groups")
+	}
+	for _, ref := range []string{"main", "pull-request/44"} {
+		matched := false
+		for _, pattern := range workflow.On.Push.Branches {
+			ok, err := filepath.Match(pattern, ref)
+			if err != nil {
+				t.Fatal(err)
+			}
+			matched = matched || ok
+		}
+		if !matched {
+			t.Errorf("license headers do not run for %s", ref)
+		}
+	}
+}
