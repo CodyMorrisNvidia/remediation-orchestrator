@@ -37,7 +37,7 @@ var voidTags = map[string]bool{"br": true, "img": true}
 // <summary>. Fern renders these as accordions.
 var (
 	detailsOpen  = regexp.MustCompile(`(?s)\A<details>\s*<summary>(.*?)</summary>`)
-	detailsClose = regexp.MustCompile(`\A</details>\s*\z`)
+	detailsClose = regexp.MustCompile(`</details>\s*\z`)
 	anyTag       = regexp.MustCompile(`</?[A-Za-z][^>]*>`)
 )
 
@@ -52,17 +52,51 @@ type edit struct {
 	text        string
 }
 
+func markdownTree(data []byte) ast.Node {
+	return parser.NewParser(
+		parser.WithBlockParsers(parser.DefaultBlockParsers()...),
+		parser.WithInlineParsers(parser.DefaultInlineParsers()...),
+		parser.WithParagraphTransformers(parser.DefaultParagraphTransformers()...),
+	).Parse(text.NewReader(data))
+}
+
+// Code spans come from CommonMark so nested fences and indentation stay literal.
+func codeBlockLines(data []byte) []bool {
+	var segments []text.Segment
+	_ = ast.Walk(markdownTree(data), func(n ast.Node, entering bool) (ast.WalkStatus, error) {
+		if !entering {
+			return ast.WalkContinue, nil
+		}
+		switch n.(type) {
+		case *ast.CodeBlock, *ast.FencedCodeBlock:
+			for i := 0; i < n.Lines().Len(); i++ {
+				segments = append(segments, n.Lines().At(i))
+			}
+			return ast.WalkSkipChildren, nil
+		}
+		return ast.WalkContinue, nil
+	})
+	lines := bytes.Split(data, []byte("\n"))
+	protected := make([]bool, len(lines))
+	offset, segment := 0, 0
+	for i, line := range lines {
+		end := offset + len(line) + 1
+		for segment < len(segments) && segments[segment].Stop <= offset {
+			segment++
+		}
+		protected[i] = segment < len(segments) && segments[segment].Start < end
+		offset = end
+	}
+	return protected
+}
+
 // MDXSafe makes CommonMark prose valid MDX, which treats braces and angle brackets as
 // code. In prose, outside code spans and blocks, it escapes braces and "<", escapes
 // inline tags that are not common HTML, and self-closes void elements. It turns
 // <details> blocks into Fern accordions. Other block HTML and code are kept exactly.
 func MDXSafe(data []byte) []byte {
 	comments := jsxComment.FindAllIndex(data, -1)
-	tree := parser.NewParser(
-		parser.WithBlockParsers(parser.DefaultBlockParsers()...),
-		parser.WithInlineParsers(parser.DefaultInlineParsers()...),
-		parser.WithParagraphTransformers(parser.DefaultParagraphTransformers()...),
-	).Parse(text.NewReader(data))
+	tree := markdownTree(data)
 
 	var edits []edit
 	escape := func(start, stop int, replacer *strings.Replacer) {
@@ -109,12 +143,15 @@ func MDXSafe(data []byte) []byte {
 			}
 			start, stop := n.Lines().At(0).Start, n.Lines().At(n.Lines().Len()-1).Stop
 			block := data[start:stop]
-			if match := detailsOpen.FindSubmatchIndex(block); match != nil {
+			opening := detailsOpen.FindSubmatchIndex(block)
+			if match := opening; match != nil {
 				title := strings.TrimSpace(anyTag.ReplaceAllString(string(block[match[2]:match[3]]), ""))
 				title = strings.NewReplacer("&", "&amp;", "\"", "&quot;", "{", "&#123;", "}", "&#125;").Replace(title)
 				edits = append(edits, edit{start, start + match[1], fmt.Sprintf("<Accordion title=%q>", title)})
-			} else if detailsClose.Match(block) {
-				edits = append(edits, edit{start, start + len(bytes.TrimRight(block, " \t\r\n")), "</Accordion>"})
+			}
+			if closing := detailsClose.FindIndex(block); closing != nil && (opening != nil || closing[0] == 0) {
+				closeStart := start + closing[0]
+				edits = append(edits, edit{closeStart, closeStart + len("</details>"), "</Accordion>"})
 			}
 		case *ast.RawHTML:
 			for i := 0; i < n.Segments.Len(); i++ {

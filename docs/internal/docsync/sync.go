@@ -240,26 +240,16 @@ func Convert(data []byte, name string, routes map[string]string) ([]byte, error)
 	body = strings.ReplaceAll(body, `<Link to="pathname:///docker-compose.yml" target="_self" download>docker-compose.yml</Link>`, "[docker-compose.yml]("+githubSource+"docker-compose.yml)")
 	body = string(MDXSafe([]byte(body)))
 	lines := strings.Split(body, "\n")
-	var fence string
+	code := codeBlockLines([]byte(body))
 	var admonitions []string
 	droppedTitle := false
 	for i, line := range lines {
+		if code[i] {
+			continue
+		}
 		trimmed := strings.TrimSpace(line)
 		if trimmed == "" {
 			lines[i] = ""
-		}
-		if strings.HasPrefix(trimmed, "```") || strings.HasPrefix(trimmed, "~~~") {
-			marker := trimmed[:3]
-			switch fence {
-			case "":
-				fence = marker
-			case marker:
-				fence = ""
-			}
-			continue
-		}
-		if fence != "" {
-			continue
 		}
 		if !strings.HasSuffix(line, "  ") {
 			lines[i] = strings.TrimRight(lines[i], " \t")
@@ -378,7 +368,9 @@ func operatorHelmDocuments(docs []helmdocs.Document) ([]helmdocs.Document, map[s
 	external := map[string]string{}
 	for _, doc := range docs {
 		if doc.Audience == "developer" {
-			external["deployment/helm/"+doc.Page] = githubSource + "helm/" + doc.Source
+			for _, extension := range []string{"", ".md", ".mdx"} {
+				external["deployment/helm/"+doc.Page+extension] = githubSource + "helm/" + doc.Source
+			}
 			continue
 		}
 		operator = append(operator, doc)

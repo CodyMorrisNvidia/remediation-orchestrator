@@ -47,6 +47,48 @@ func TestConvertRejectsUnresolvedRoutes(t *testing.T) {
 	}
 }
 
+func TestConvertPreservesLiteralCodeBlocks(t *testing.T) {
+	for _, tt := range []struct {
+		name, code string
+	}{
+		{name: "long backtick fence", code: "````md\n```\n# literal title\n:::warning\nliteral\n:::\n````\n"},
+		{name: "long tilde fence", code: "~~~~md\n~~~\n# literal title\n:::warning\nliteral\n:::\n~~~~\n"},
+		{name: "fence with suffix is not a closer", code: "```md\n```sh\n# literal title\n:::warning\nliteral\n:::\n```\n"},
+		{name: "indented code", code: "    :::warning\n    # literal title\n    literal\n    :::\n"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			source := "---\ntitle: Guide\n---\n\n" + tt.code + "\n# Guide\n\n:::warning Live\nBody\n:::\n"
+			got, err := Convert([]byte(source), "guide.md", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(string(got), tt.code) {
+				t.Fatalf("literal code changed:\n%s", got)
+			}
+			if strings.Contains(string(got), "# Guide") || !strings.Contains(string(got), "<Warning title=\"Live\">\nBody\n</Warning>") {
+				t.Fatalf("prose was not converted:\n%s", got)
+			}
+		})
+	}
+}
+
+func TestMDXSafeConvertsCompleteDetailsBlocks(t *testing.T) {
+	for _, tt := range []struct {
+		name, source, want string
+	}{
+		{name: "one HTML block", source: "<details>\n<summary>More</summary>\nText\n</details>\n", want: "<Accordion title=\"More\">\nText\n</Accordion>\n"},
+		{name: "inline block", source: "<details><summary><code>More</code></summary>Text</details>\n", want: "<Accordion title=\"More\">Text</Accordion>\n"},
+		{name: "separate blocks", source: "<details>\n<summary>More</summary>\n\nText\n\n</details>\n", want: "<Accordion title=\"More\">\n\nText\n\n</Accordion>\n"},
+		{name: "literal closing tag", source: "<details>\n<summary>More</summary>\n```html\n</details>\n```\n</details>\n", want: "<Accordion title=\"More\">\n```html\n</details>\n```\n</Accordion>\n"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := string(MDXSafe([]byte(tt.source))); got != tt.want {
+				t.Fatalf("MDXSafe() = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
 func TestConvertUsesMarkdownTitleWithoutFrontMatter(t *testing.T) {
 	source := "```python\n# Code comment\n```\n\n# OCI termination evidence\n\n[Guide](../guides/agent.md)\n"
 	got, err := Convert([]byte(source), "reference/oci-termination.md", map[string]string{"guides/agent": "guides/agent.md"})
@@ -140,10 +182,17 @@ func TestOperatorExportKeepsSharedDeveloperManuals(t *testing.T) {
 	if strings.Contains(helmNavigation(operator), "Bazel") {
 		t.Fatal("developer manual appears in operator navigation")
 	}
-	source := "---\ntitle: Helm\n---\n[Build](/docs/deployment/helm/reference/bazel#setup)\n"
-	got, err := Convert([]byte(source), "deployment/helm/index.md", routes)
-	if err != nil || !strings.Contains(string(got), githubSource+"helm/BAZEL.md#setup") {
-		t.Fatalf("developer source link: %s, %v", got, err)
+	for _, link := range []string{
+		"/docs/deployment/helm/reference/bazel#setup",
+		"/docs/deployment/helm/reference/bazel.md#setup",
+		"reference/bazel.md#setup",
+		"reference/bazel.mdx#setup",
+	} {
+		source := "---\ntitle: Helm\n---\n[Build](" + link + ")\n"
+		got, err := Convert([]byte(source), "deployment/helm/index.md", routes)
+		if err != nil || !strings.Contains(string(got), githubSource+"helm/BAZEL.md#setup") {
+			t.Fatalf("developer source link %s: %s, %v", link, got, err)
+		}
 	}
 	if _, err := helmdocs.Load([]byte(`[{"source":"README.md","page":"index","title":"Helm","audience":"typo"}]`)); err == nil {
 		t.Fatal("accepted an unknown documentation audience")
