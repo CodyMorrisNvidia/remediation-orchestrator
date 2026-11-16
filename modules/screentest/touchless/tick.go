@@ -309,6 +309,9 @@ func (m *Module) beginTick(ctx workflow.Context, spec *pipelineSpec, scope pipel
 			membersByPhase:   map[membersKey]*phaseMembers{},
 		},
 	}
+	if changeVersion(ctx, tickLaunchBudgetChangeID) != workflow.DefaultVersion {
+		tick.exec.launchBudget = tickLaunchBudget
+	}
 	if tick.launchTags, err = tick.deps.OperatorInputs.DynamicLaunchTags(ctx); err != nil {
 		return nil, err
 	}

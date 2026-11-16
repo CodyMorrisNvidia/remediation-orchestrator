@@ -416,6 +416,9 @@ func footerLines(tick *TickContext, settled []NotificationCondition, settleErr e
 	for _, err := range flushErrors {
 		errs = append(errs, "    flush: "+err)
 	}
+	if tick.exec.launchBudget > 0 && tick.exec.launchesStarted >= tick.exec.launchBudget {
+		lines = append(lines, fmt.Sprintf("  launch budget reached: started %d launches; any further launches wait for a later tick", tick.exec.launchesStarted))
+	}
 	if len(refused) > 0 {
 		lines = append(lines, fmt.Sprintf("  launches refused (%d):", len(refused)))
 		lines = append(lines, capLines(refused, "refusals")...)

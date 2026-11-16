@@ -111,6 +111,7 @@ go_test(
         "engine_execute_phase_records_test.go",
         "engine_execute_test.go",
         "engine_flush_test.go",
+        "engine_launch_budget_test.go",
         "engine_print_test.go",
         "engine_reconcile_test.go",
         "engine_script_holds_test.go",
@@ -295,6 +296,7 @@ go_test(
         "kubernetes_classification_test.go",
         "kubernetes_placement.go",
         "kubernetes_placement_test.go",
+        "engine_launch_budget_test.go",
     ],
     deps = [
         "//modules/builtins",

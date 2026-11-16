@@ -723,6 +723,11 @@ type executor struct {
 	// effected is set once an effect was attempted, failed or not, and cleared
 	// by the next population read; records leave the world as the last read saw it
 	effected bool
+	// launchBudget is how many launches the tick may start; zero means no cap.
+	// launchesStarted counts them across every phase, since the pending-children
+	// limit is per tick, not per phase
+	launchBudget    int
+	launchesStarted int
 }
 
 // Change IDs for workflow.GetVersion
@@ -739,7 +744,17 @@ const (
 	// a phase's observation records and its receipts each ride one write
 	// across all groups instead of one write per group
 	phaseWideRecordsChangeID = "touchless_phase_wide_records"
+	// the tick stops starting screen tests once it has started
+	// tickLaunchBudget of them, leaving the rest to a later tick
+	tickLaunchBudgetChangeID = "touchless_tick_launch_budget"
 )
+
+// tickLaunchBudget caps the screen tests one tick starts, so a tick never
+// launches more than Maestro absorbs: every launch is a screen-test workflow on
+// the shared workers and about twenty events in the tick's history. While
+// launches are children of the tick it also keeps them under Temporal's 2,000
+// pending children per execution. Later ticks start the rest
+const tickLaunchBudget = 1000
 
 // changeVersion takes the new behavior under a nil ctx, which engine unit
 // tests use to run workflow code without a workflow
@@ -812,6 +827,13 @@ func (e *executor) run(ctx workflow.Context, scope pipeline.ResolvedScope, pipel
 		if err := flush(); err != nil {
 			report.Skipped = append(report.Skipped, actions[i:]...)
 			return report, err
+		}
+
+		if action.Kind == ActionLaunch && e.launchBudget > 0 && e.launchesStarted >= e.launchBudget {
+			// not an attempt and not a failure: nothing happened to the nodes,
+			// and the group stays ready for a later tick
+			report.Skipped = append(report.Skipped, action)
+			continue
 		}
 
 		hostnames := hostnamesOf(action.Nodes)
@@ -887,6 +909,7 @@ func (e *executor) run(ctx workflow.Context, scope pipeline.ResolvedScope, pipel
 					continue
 				}
 				pacing.launched = true
+				e.launchesStarted++
 			}
 		default:
 			// unreachable behind validatePlan; kept because the kind contract
