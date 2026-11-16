@@ -7,9 +7,10 @@
 [![CI on main](https://github.com/dsx-ai-factory/remediation-orchestrator/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/dsx-ai-factory/remediation-orchestrator/actions/workflows/ci.yml?query=branch%3Amain)
 
 **Status:** This repository is being prepared for the Apache-2.0 distribution of
-Remediation Orchestrator. It currently contains a generated snapshot of the primary
-source tree. Changes made directly here can be replaced by the next projection.
-This snapshot does not announce public availability or production support.
+Remediation Orchestrator. This GitHub repository is the primary source for
+shared NRO code. Follow [CONTRIBUTING.md](CONTRIBUTING.md) for the fork and
+pull-request process. The documentation migration does not change release or
+production-support status.
 
 NVIDIA Remediation Orchestrator (NRO) is a repair, remediation, and maintenance engine for GPU
 infrastructure. It runs the automation that starts when a node is marked faulty
@@ -123,19 +124,17 @@ To build without starting the service, or run the repository's tests:
 
 ```sh
 bazelisk build //cmd/maestro
-bazelisk test -- //...
+bazelisk test -- //... -//docs:docusaurus_test
 ```
 
-The documentation is a Fern site: `fern/` holds the configuration and `docs/docs/` the pages.
-The API, Starlark, and Helm references are generated and committed. After changing
-what they document, refresh them and check the site:
+The Documentation workflow builds the site and generated API, Starlark, and Helm
+references with GitHub Pages routing. To check the documentation locally:
 
 ```sh
-bazelisk run //docs:sync
-cd fern && fern check
+bazelisk build //docs:build
 ```
 
-See [docs/README.md](docs/README.md) for the full checks and previewing the site.
+See [Pages setup](.github/PAGES.md) for publishing and custom-domain configuration.
 The independent Helm module has its own CI workflow. Root `//...` does not
 cover it.
 
@@ -172,14 +171,21 @@ cd helm
 bazelisk test //...
 ```
 
-The [Fern site sources](docs/) publish the Helm landing page, the guides under
+The [shared documentation sources](docs/) continue to publish through
+Docusaurus on GitHub Pages during the Fern transition. `bazel run //docs:sync`
+exports the operator guides and public API references into the committed Fern
+site. See [Fern publishing](.github/FERN.md) for authenticated staging and
+release-gated production publishing. Developer Helm manuals remain available
+through Docusaurus and their canonical source files.
+
+The [Docusaurus site sources](docs/) publish the Helm landing page, the guides under
 `helm/docs/`, the root design, Bazel and validation guides, and both chart READMEs
-under `deployment/helm/`, with the landing page at
-`deployment/helm/index`. After changing those guides, refresh the generated
-pages from the repository root:
+under `/docs/deployment/helm/`, with the landing page at
+`/docs/deployment/helm/index`. To build the site locally, run this
+from the repository root:
 
 ```sh
-bazelisk run //docs:sync
+bazelisk build //docs:build
 ```
 
 ## Usage

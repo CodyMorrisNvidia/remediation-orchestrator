@@ -132,7 +132,7 @@ bazelisk run //tools/format
 bazelisk run //tools/gazelle
 
 # For documentation changes
-bazelisk run //docs:sync   # then run fern check in fern/
+bazelisk build //docs:build
 ```
 
 Some integration tests need Docker or external services. State which checks you
