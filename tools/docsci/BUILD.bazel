@@ -5,7 +5,10 @@ load("//rules/go:defs.bzl", "go_test")
 
 go_test(
     name = "docsci_test",
-    srcs = ["workflow_test.go"],
+    srcs = [
+        "deployment_test.go",
+        "workflow_test.go",
+    ],
     data = [
         "//:github_files",
         "//docs:projection_test_guides",
