@@ -80,7 +80,8 @@ jobs:
           set +e
           "${RUNNER_TEMP}/bazelisk" test --config=ci \
             -- \
-            //...
+            //... \
+            -//docs:docusaurus_test
           bazel_status=$?
           set -e
 
@@ -275,8 +276,14 @@ jobs:
 
       - name: Build
         shell: bash
-        # The Documentation workflow regenerates and checks the documentation.
+        # The Documentation workflow builds the static site and generated
+        # references with Pages routing. Keep this job focused on runtime targets.
         run: |
           "${RUNNER_TEMP}/bazelisk" build --config=ci \
             -- \
-            //...
+            //... \
+            -//docs:build \
+            -//docs:docusaurus_test \
+            -//docs:gen_fern_reference \
+            -//docs:docusynx_build \
+            -//docs:publish

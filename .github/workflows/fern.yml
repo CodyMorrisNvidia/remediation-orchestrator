@@ -1,0 +1,129 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+name: Publish Fern documentation
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      target:
+        description: Publishing destination
+        type: choice
+        options: [preview, production]
+        default: preview
+        required: true
+      release_tag:
+        description: Reviewed release or docs-only tag; required for production
+        type: string
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fern-documentation
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: >-
+      github.repository == 'dsx-ai-factory/remediation-orchestrator' &&
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
+      ((github.event_name == 'push' && vars.DOCS_FERN_PREVIEW_ENABLED == 'true') ||
+       (github.event_name == 'workflow_dispatch' && inputs.target == 'preview' && vars.DOCS_FERN_PREVIEW_ENABLED == 'true') ||
+       (github.event_name == 'workflow_dispatch' && inputs.target == 'production' && vars.DOCS_FERN_PRODUCTION_ENABLED == 'true'))
+    runs-on: linux-amd64-cpu16
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      id-token: write
+    environment:
+      name: ${{ github.event_name == 'workflow_dispatch' && inputs.target == 'production' && 'docs-production' || 'docs-preview' }}
+    steps:
+      - name: Check out source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Preserve trusted Fern validators
+        run: |
+          set -euo pipefail
+          validation_root="${RUNNER_TEMP}/fern-validation"
+          mkdir -p "$validation_root/docs" "$validation_root/.github/scripts" "$validation_root/tools" "$validation_root/fern"
+          cp docs/check-fern.sh docs/public-scope.json "$validation_root/docs/"
+          cp .github/scripts/check_docs_scope.py "$validation_root/.github/scripts/"
+          cp tools/check-docs-paths "$validation_root/tools/"
+          cp fern/fern.config.json "$validation_root/fern/"
+
+      - name: Select reviewed production revision
+        env:
+          DOCS_TARGET: ${{ inputs.target || 'preview' }}
+          DOCS_RELEASE_TAG: ${{ inputs.release_tag }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          if [[ "$DOCS_TARGET" == production ]]; then
+            if [[ ! "$DOCS_RELEASE_TAG" =~ ^(v[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?|docs-v[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?-[0-9]+)$ ]]; then
+              echo 'Production requires a release or docs-only tag.' >&2
+              exit 1
+            fi
+            revision="$(git rev-parse --verify "refs/tags/${DOCS_RELEASE_TAG}^{commit}")"
+            git merge-base --is-ancestor "$revision" "origin/${DEFAULT_BRANCH}"
+            git checkout --detach "$revision"
+          elif [[ -n "$DOCS_RELEASE_TAG" ]]; then
+            echo 'Preview publishes the default branch; omit release_tag.' >&2
+            exit 1
+          fi
+          git rev-parse HEAD >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Install Bazelisk
+        env:
+          BAZELISK_VERSION: 1.29.0
+          BAZELISK_SHA256: 5a408715e932c0250d28bd84555f12edbf70117de42f9181691c736eacc4a992
+        run: |
+          set -euo pipefail
+          curl --fail --location --retry 3 \
+            --output "${RUNNER_TEMP}/bazelisk" \
+            "https://github.com/bazelbuild/bazelisk/releases/download/v${BAZELISK_VERSION}/bazelisk-linux-amd64"
+          echo "${BAZELISK_SHA256}  ${RUNNER_TEMP}/bazelisk" | sha256sum --check -
+          chmod +x "${RUNNER_TEMP}/bazelisk"
+
+      - name: Verify generated documentation
+        run: |
+          set -euo pipefail
+          "${RUNNER_TEMP}/bazelisk" run --config=ci --remote_download_outputs=toplevel //docs:sync
+          git diff --exit-code -- fern
+          test -z "$(git ls-files --others --exclude-standard -- fern)"
+
+      - name: Set up Node.js
+        uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        with:
+          node-version: "22"
+
+      - name: Install pinned Fern CLI
+        run: npm install -g "fern-api@$(node -p "require(process.env.RUNNER_TEMP + '/fern-validation/fern/fern.config.json').version")"
+
+      - name: Validate Fern documentation
+        # Use the installed trusted CLI even if the tag pins an older version.
+        env:
+          FERN_NO_VERSION_REDIRECTION: "true"
+        run: bash "${RUNNER_TEMP}/fern-validation/docs/check-fern.sh" "$GITHUB_WORKSPACE"
+
+      # The production key belongs only to the protected production environment.
+      - name: Publish
+        env:
+          DOCS_TARGET: ${{ inputs.target || 'preview' }}
+          FERN_NO_VERSION_REDIRECTION: "true"
+          FERN_TOKEN: ${{ secrets[inputs.target == 'production' && 'FERN_TOKEN' || 'FERN_TOKEN_PREVIEW'] }}
+        run: |
+          set -euo pipefail
+          : "${FERN_TOKEN:?Configure the token for this publishing environment}"
+          if [[ "$DOCS_TARGET" == production ]]; then
+            node -e 'const fs = require("fs"); const p = "fern/fern.config.json"; const c = JSON.parse(fs.readFileSync(p)); c.organization = "nvidia"; fs.writeFileSync(p, JSON.stringify(c, null, 2) + "\n");'
+            fern generate --docs --instance nvidia-remediation-orchestrator.docs.buildwithfern.com/remediation-orchestrator --no-prompt
+          else
+            fern generate --docs --preview --id remediation-orchestrator-staging --no-prompt
+          fi
