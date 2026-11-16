@@ -372,10 +372,10 @@ class PolicySelection(unittest.TestCase):
         self.assertTrue(self.selected(sha).endswith("/" + self.publication))
 
     def test_policy_publication_requires_the_exact_live_branch_commit(self):
-        ref = {"ref": "refs/heads/oss/projection", "object": {"type": "commit", "sha": self.publication}}
+        ref = {"ref": "refs/heads/policy/approved", "object": {"type": "commit", "sha": self.publication}}
         with mock.patch.dict(os.environ, {"CANDIDATE_SHA": SHA}), mock.patch.object(gh, "api", return_value=ref) as api:
             self.assertEqual(gh.policy_publication(REPO), self.publication)
-            self.assertEqual(api.call_args.args[1], "git/ref/heads/oss%2Fprojection")
+            self.assertEqual(api.call_args.args[1], "git/ref/heads/policy%2Fapproved")
             for invalid in (
                 {**ref, "ref": "refs/heads/other"},
                 {**ref, "object": {"type": "tag", "sha": self.publication}},

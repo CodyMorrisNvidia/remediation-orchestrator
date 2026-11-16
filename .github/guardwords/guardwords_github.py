@@ -238,7 +238,7 @@ def candidate_policy_lock() -> dict:
 
 def policy_publication(repository: str, *, token: str | None = None) -> str:
     """Resolve current publication intent independently of the candidate lock."""
-    branch = os.environ.get("POLICY_APPROVAL_BRANCH", "oss/projection")
+    branch = os.environ.get("POLICY_APPROVAL_BRANCH", "policy/approved")
     if not branch or branch.startswith("/") or any(part in {"", ".", ".."} for part in branch.split("/")):
         raise ValueError("invalid policy approval branch")
     ref = request_data(
