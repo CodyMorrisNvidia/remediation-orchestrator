@@ -99,6 +99,11 @@ started by hand through the script API.
   tool call, so a `lakehouse.cdc_*` function can run only inside a tool, and a mutating one only behind that
   tool's approval and policy decision. Scripts and the REPL can still call the surface directly with the same
   rights the CDC routes ask for; `cdc_probe_mutate` does exactly that and belongs on a test rig only.
+- **The deployment turns approvals on.** A marked tool waits for a person only when `[modules.agent]`
+  `require_approval` is on, so a deployment that runs these programs sets `require_approval = true` together with
+  `policy_data_file` and `approval_timeout`. With the switch off and the policy configured, the policy refuses
+  every mutating tool for want of an approval, and the programs can read and report only. With neither, a marked
+  tool runs unreviewed: do not load the acting programs on such a deployment.
 - **Workflow code cannot catch an error**, so a read it makes outside a tool must not raise in the states the
   program exists to report. The triage's drift summary uses `lakehouse.cdc_publication_diff(soft = True)`, which
   returns `{error}` when Databricks or the source cannot be read; the notice then says the drift was not read.

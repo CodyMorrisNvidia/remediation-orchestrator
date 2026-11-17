@@ -61,6 +61,14 @@ func TestEvaluatePolicy(t *testing.T) {
 		t.Fatalf("a decision carries an id and the revision of policy and data, got %+v", res)
 	}
 
+	// A marked call that did not wait carries no approval: the compiled-in rules refuse it.
+	unwaited := req
+	unwaited.Approval = approvalOutcome{Result: approvalResultNotRequired}
+	res, err = evaluatePolicy(ctx, engine, policyEvalArgs{Request: unwaited})
+	if err != nil || res.Allow || !slices.Contains(res.DenyReasons, "no approval") {
+		t.Fatalf("a call without an approval must be refused, got %+v, %v", res, err)
+	}
+
 	other := req
 	other.Tool = "drop_everything"
 	res, err = evaluatePolicy(ctx, engine, policyEvalArgs{Request: other})
@@ -120,6 +128,30 @@ func TestEvaluatePolicy(t *testing.T) {
 	res, err = evaluatePolicy(ctx, overridden, policyEvalArgs{RulesDir: rules, Request: req})
 	if err != nil || res.Allow || !slices.Contains(res.DenyReasons, "override: mark is refused here") {
 		t.Fatalf("a rule added to the directory is enforced at the next decision: %+v, %v", res, err)
+	}
+}
+
+func TestPolicyAppliesToAMarkedCallThatDidNotWait(t *testing.T) {
+	tools := map[string]*RegisteredTool{
+		"mark": {Name: "mark", ApprovalRequired: true},
+		"read": {Name: "read"},
+	}
+	for _, tc := range []struct {
+		name   string
+		result string
+		tool   string
+		want   bool
+	}{
+		{"an approved call", approvalResultApproved, "mark", true},
+		{"a marked call that did not wait", approvalResultNotRequired, "mark", true},
+		{"an unmarked call", approvalResultNotRequired, "read", false},
+		{"a call of no registered tool", approvalResultNotRequired, "other", false},
+		{"a denied call", approvalResultDenied, "mark", false},
+		{"an expired call", approvalResultExpired, "mark", false},
+	} {
+		if got := policyApplies(approvalOutcome{Result: tc.result}, tc.tool, tools); got != tc.want {
+			t.Errorf("%s: policyApplies = %v, want %v", tc.name, got, tc.want)
+		}
 	}
 }
 

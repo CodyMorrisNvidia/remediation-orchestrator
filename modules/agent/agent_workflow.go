@@ -398,11 +398,17 @@ func (mod *Module) agentWorkflowImpl(ctx workflow.Context, args AgentWorkflowArg
 				continue
 			}
 
-			if approvalPolicyVersion >= 1 && approvalSettings.PolicyDataFile != "" && approval.Result == approvalResultApproved {
+			if approvalPolicyVersion >= 1 && approvalSettings.PolicyDataFile != "" && policyApplies(approval, validateResult.Command, toolsMap) {
+				// A marked call that did not wait carries no recorded hash; the policy still
+				// gets the hash of the code it is asked about.
+				callHash := approval.CodeHash
+				if callHash == "" {
+					callHash = codeHash(result.StarlarkCode)
+				}
 				input := policyInputBuilder{
 					Tenant: tenantName, TenantUUID: tenantUUID, AgentLabel: agentLabel,
 					WorkflowID: wfID, RunID: runID, StartedBy: args.StartedBy,
-					Tool: validateResult.Command, Code: result.StarlarkCode, CodeHash: approval.CodeHash,
+					Tool: validateResult.Command, Code: result.StarlarkCode, CodeHash: callHash,
 					Approval: approval, ToolParams: unwrappedParams, Now: workflow.Now(ctx),
 				}
 				if parentWorkflowID != nil {

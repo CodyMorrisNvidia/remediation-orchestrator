@@ -5,15 +5,20 @@ package agent
 
 // Approval and policy records for tool calls that require approval.
 //
-// The agent loop proposes one tool call per iteration. A tool marked
-// approval_required waits for a person's decision. That decision is bound to
-// the exact code it approves (a content hash), carries the approver's identity
-// and time, and expires after a configurable wait. Once approved, the call is
-// evaluated by the policy engine (Open Policy Agent as a library, package
-// agentpolicy: the rules compiled into the binary, the environment's data document
-// read from policy_data_file) and executes only on an explicit allow; a deny,
-// an error or no answer refuses the call. Both the approval and the policy decision are stored on the tool-call
-// row so an operator can reconstruct a run from its records.
+// The agent loop proposes one tool call per iteration. A call waits for a
+// person's decision when the module's require_approval is on and its tool is
+// marked approval_required (callNeedsApproval in approval.go). The decision
+// names the pending proposal's call ID; the workflow keeps who decided, when,
+// and the hash of the code decided on, and the wait expires after a
+// configurable time. Once approved, the call is evaluated by the policy engine
+// (Open Policy Agent as a library, package agentpolicy: the rules compiled into
+// the binary, the environment's data document read from policy_data_file) and
+// executes only on an explicit allow; a deny, an error or no answer refuses the
+// call. A marked call that did not wait, because require_approval is off, is
+// put to the policy as well, with no approval in its input, so rules that ask
+// for one refuse it (policyApplies). Both the approval and the policy decision
+// are stored on the tool-call row so an operator can reconstruct a run from its
+// records.
 
 import (
 	"context"
@@ -71,6 +76,25 @@ type approvalOutcome struct {
 
 func (o approvalOutcome) granted() bool {
 	return o.Result == approvalResultApproved || o.Result == approvalResultNotRequired
+}
+
+// policyApplies reports whether a call is put to the policy before it runs. An
+// approved call always is. A call that did not wait is put to it too when its
+// tool is marked approval_required: the module's require_approval is off there,
+// so no approval is on record, and without this a deployment that left the
+// switch off would run a marked tool with neither a person's decision nor a
+// policy decision. Rules that ask for an approval, as the compiled-in ones do,
+// refuse such a call.
+func policyApplies(outcome approvalOutcome, calledTool string, tools map[string]*RegisteredTool) bool {
+	switch outcome.Result {
+	case approvalResultApproved:
+		return true
+	case approvalResultNotRequired:
+		tool, ok := tools[calledTool]
+		return ok && tool.ApprovalRequired
+	default:
+		return false
+	}
 }
 
 // policyEvalArgs is the activity input for one policy evaluation. The request

@@ -212,30 +212,32 @@ tools = [
 ]
 ```
 
-Such a call waits for a person (the run page's Approve/Deny panel, or `POST /system/agents/{workflowID}/approve`
-with `run_id`, `decision` and `code_hash`). The flag alone decides the wait: `require_approval` in
-`[modules.agent]` is only the answer for a call whose tool the run did not register, and since a run accepts
-registered tools only, it adds no wait to a tool that leaves the flag out. (A run that started before the
-approval gate keeps its earlier rule: a call waited when both the module setting and the tool's flag were set.)
+Such a call waits for a person when `require_approval` in `[modules.agent]` is on. The module's switch decides
+whether calls wait at all; the mark says which tools do, and a tool without it never waits. With the switch off
+a marked call does not wait. The person answers on the run page's Approve/Deny panel, or with
+`POST /system/agents/{workflowID}/approve` and `run_id`, `decision` and `call_id`.
 
-The decision is bound to the call that waits, in three places:
+The decision is bound to the call that waits:
 
 - **The call is `name()` and nothing else.** Tools take no arguments, so the validator refuses an argument or
   anything nested in a tool call: Starlark would evaluate it beside the tool and under the tool's name, outside
   the wait and the policy check.
-- **The route checks the hash.** The run records the hash of the pending code. A decision whose `code_hash` is
-  not that hash is refused with 409 (the page showed an earlier request, or sent no hash); the run page reads
-  the hash from the panel at the moment of the click and shows the refusal.
-- **The workflow checks again.** It ignores an approval without a hash, and any decision for other code or
-  another iteration, and it discards a decision that was already in its signal channel when the wait began: a
-  second click, a second approver, an answer that arrived after its request expired. A tool has the same hash
-  on every call, so without that a leftover decision would answer the next call of the same tool.
+- **The decision names the call.** Every proposal that waits has a call ID. The route reads the pending proposal
+  from the workflow and answers 409 when the run is not waiting or the decision names another call (the page
+  showed an earlier request). The workflow takes only the decision that names the pending call, so a second
+  click, a second approver or an answer that arrives after its request expired cannot answer the next call.
+- **The record.** The workflow keeps who decided (the signed-in caller the route saw), when, and the hash of the
+  code decided on, on the tool-call row (`approval_result`, `approved_by`, `approved_at`, `approval_code_hash`).
 
-The approval expires after `approval_timeout`, and is recorded on
-the tool-call row (`approval_result`, `approved_by`, `approved_at`, `approval_code_hash`). When `policy_data_file` is set,
-the approved call is evaluated by the embedded policy engine (`agentpolicy/`: OPA as a library, the data document from that file; `policy_rules_dir` names a directory of `.rego` files that replaces the compiled-in rules, for a deployment that must run other rules without a release) before it runs and executes only on an explicit allow
-(`policy_decision`, `policy_reasons`, `policy_decision_id`). When `approval_notify` names a Slack channel or user id
-and the slack module is loaded, the engine posts the request, its outcome and the verdict there.
+The wait expires after `approval_timeout`. When `policy_data_file` is set, the approved call is evaluated by the
+embedded policy engine (`agentpolicy/`: OPA as a library, the data document from that file; `policy_rules_dir`
+names a directory of `.rego` files that replaces the compiled-in rules, for a deployment that must run other
+rules without a release) before it runs and executes only on an explicit allow (`policy_decision`,
+`policy_reasons`, `policy_decision_id`). A marked call that did not wait, because `require_approval` is off, is
+put to the policy as well, with no approval in its input: rules that ask for one, as the compiled-in rules do,
+refuse it. With neither the switch nor `policy_data_file`, a marked tool runs like any other. When
+`approval_notify` names a Slack channel or user id and the slack module is loaded, the engine posts the request,
+its outcome and the verdict there.
 
 ### Decision record
 Every run has one row in the `decision_records` view (who decided: label, model, `started_by`, approver; what it
@@ -280,7 +282,9 @@ approval_notify = ""                                      # a Slack channel or u
 ```
 
 With `policy_data_file` set, set `approval_timeout` as well: the rules refuse an approval that carries no
-expiry, so without it every approved call is denied.
+expiry, so without it every approved call is denied. A deployment whose programs mark tools `approval_required`
+sets `require_approval = true`: with it off those calls do not wait, and the compiled-in rules then refuse them
+for want of an approval.
 
 ## How it works
 
