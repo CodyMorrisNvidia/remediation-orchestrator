@@ -12,11 +12,11 @@ run's decision record, so every executed call can be traced to the rules and the
 
 ## Layout
 
-The directory is `agentpolicy` (it was `policy` until 2026-11-10): the name follows the deployment side, where the
-chart keys are `agentPolicy.data` and `agentPolicy.rules`, the ConfigMaps `maestro-agent-policy-*` and the mount
+The directory is `agentpolicy`: the name follows the deployment side, where the chart keys are
+`agentPolicy.data` and `agentPolicy.rules`, the ConfigMaps `maestro-agent-policy-*` and the mount
 `/etc/config/agent-policy/`, and it stays clear of the unrelated policy documents elsewhere in the repository. The Go
-import path is `github.com/dsx-ai-factory/remediation-orchestrator/agentpolicy`; the Rego package stays `maestro.cdc`
-and the source revision hash is unchanged, because it is computed over the rule sources by base file name.
+import path is `github.com/dsx-ai-factory/remediation-orchestrator/agentpolicy`; the Rego package is `maestro.cdc`,
+and the source revision hash is computed over the rule sources by base file name.
 
 | Path | What | Loaded as |
 |---|---|---|
