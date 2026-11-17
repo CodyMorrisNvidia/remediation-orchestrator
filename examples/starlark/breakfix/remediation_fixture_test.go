@@ -320,6 +320,9 @@ def read_request(hostname):
 
     Args:
         hostname: string, worker hostname.
+
+    Returns:
+        any: stored request, or None when absent.
     """
     result = kv.get("example_remediation_requests", hostname)
     return result.value if result.found else None
