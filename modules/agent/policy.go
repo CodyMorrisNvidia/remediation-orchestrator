@@ -1,0 +1,278 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+package agent
+
+// Approval and policy records for tool calls that require approval.
+//
+// The agent loop proposes one tool call per iteration. A tool marked
+// approval_required waits for a person's decision. That decision is bound to
+// the exact code it approves (a content hash), carries the approver's identity
+// and time, and expires after a configurable wait. Once approved, the call is
+// evaluated by the policy engine (Open Policy Agent as a library, package
+// agentpolicy: the rules compiled into the binary, the environment's data document
+// read from policy_data_file) and executes only on an explicit allow; a deny,
+// an error or no answer refuses the call. Both the approval and the policy decision are stored on the tool-call
+// row so an operator can reconstruct a run from its records.
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"time"
+
+	"github.com/dsx-ai-factory/remediation-orchestrator/agentpolicy"
+)
+
+const (
+	approvalDecisionApprove = "approve"
+	approvalDecisionDeny    = "deny"
+
+	approvalResultNotRequired = "not_required"
+	approvalResultApproved    = "approved"
+	approvalResultDenied      = "denied"
+	approvalResultExpired     = "expired"
+
+	policyDecisionAllow   = "allow"
+	policyDecisionDeny    = "deny"
+	policyDecisionError   = "error"
+	policyDecisionSkipped = "skipped"
+
+	// approvalPolicyVersionKey gates the approval and policy behaviour so that
+	// workflows started before this change replay with the old semantics.
+	approvalPolicyVersionKey = "agent-approval-policy"
+	// approvalPolicyVersionGate is the change's version: the recorded wait (who
+	// decided, when, the code's hash, an expiry), the policy check, the records,
+	// and a function-tool call that may carry no argument
+	// (ValidateAgentCodeStrict). What binds a decision to its call is the call
+	// ID of approval.go, not anything here.
+	approvalPolicyVersionGate = 1
+)
+
+// codeHash identifies the exact code an approval covers.
+func codeHash(code string) string {
+	sum := sha256.Sum256([]byte(code))
+	return "sha256:" + hex.EncodeToString(sum[:])
+}
+
+// approvalOutcome is what the loop learns from the approval gate.
+type approvalOutcome struct {
+	Result     string    `json:"result"`
+	Approver   string    `json:"approver,omitempty"`
+	ApprovedAt time.Time `json:"approved_at"`
+	ExpiresAt  time.Time `json:"expires_at"`
+	CodeHash   string    `json:"code_hash,omitempty"`
+	Reason     string    `json:"reason,omitempty"`
+}
+
+func (o approvalOutcome) granted() bool {
+	return o.Result == approvalResultApproved || o.Result == approvalResultNotRequired
+}
+
+// policyEvalArgs is the activity input for one policy evaluation. The request
+// is assembled into the policy document inside the activity, so the workflow
+// code stays free of map iteration.
+type policyEvalArgs struct {
+	DataFile string `json:"data_file"`
+	// RulesDir, when set, is the directory of .rego files that replaces the
+	// embedded rules (policy_rules_dir); empty means the embedded rules.
+	RulesDir string             `json:"rules_dir,omitempty"`
+	Timeout  time.Duration      `json:"timeout"`
+	Request  policyInputBuilder `json:"request"`
+}
+
+// policyEvalResult is the decision as the policy engine returned it.
+type policyEvalResult struct {
+	Allow       bool     `json:"allow"`
+	DenyReasons []string `json:"deny_reasons,omitempty"`
+	DecisionID  string   `json:"decision_id,omitempty"`
+	// Revision names the policy sources and the data document that answered.
+	Revision string `json:"revision,omitempty"`
+}
+
+// policyDecisionQuery is the document the engine evaluates: the decision rule
+// of the policy package that governs the module's reviewed tools.
+const policyDecisionQuery = "data.maestro.cdc.decision"
+
+// policyEngineFor returns the engine for a data file and a rules directory
+// (empty = the embedded rules), one per distinct pair; the engine compiles the
+// policy at its first decision.
+func (mod *Module) policyEngineFor(dataFile, rulesDir string) (*agentpolicy.Engine, error) {
+	if dataFile == "" {
+		return nil, errors.New("policy data file is empty")
+	}
+	key := dataFile + "\x00" + rulesDir
+	mod.policyMu.Lock()
+	defer mod.policyMu.Unlock()
+	if e, ok := mod.policyEngines[key]; ok {
+		return e, nil
+	}
+	e, err := agentpolicy.NewEngine(policyDecisionQuery, dataFile, agentpolicy.WithRulesDir(rulesDir))
+	if err != nil {
+		return nil, err
+	}
+	if mod.policyEngines == nil {
+		mod.policyEngines = map[string]*agentpolicy.Engine{}
+	}
+	mod.policyEngines[key] = e
+	return e, nil
+}
+
+// rulesSource names the rules for the decision log: the directory, or "embedded".
+func rulesSource(rulesDir string) string {
+	if rulesDir == "" {
+		return "embedded"
+	}
+	return rulesDir
+}
+
+// policyInputJSON is the input document as the engine receives it: the built
+// document round-tripped through JSON, so the policy sees plain objects, lists,
+// strings and numbers, the same document the decision log records and a replay with the opa CLI evaluates.
+func policyInputJSON(req policyInputBuilder) ([]byte, map[string]any, error) {
+	raw, err := json.Marshal(req.build())
+	if err != nil {
+		return nil, nil, fmt.Errorf("encode policy input: %w", err)
+	}
+	var input map[string]any
+	if err := json.Unmarshal(raw, &input); err != nil {
+		return nil, nil, fmt.Errorf("decode policy input: %w", err)
+	}
+	return raw, input, nil
+}
+
+// evaluatePolicy asks the engine within the timeout. Any failure to obtain a
+// decision is an error; the caller treats every error as a refusal.
+func evaluatePolicy(ctx context.Context, engine *agentpolicy.Engine, args policyEvalArgs) (*policyEvalResult, error) {
+	if engine == nil {
+		return nil, errors.New("policy engine is not configured")
+	}
+	timeout := args.Timeout
+	if timeout <= 0 {
+		timeout = 5 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	_, input, err := policyInputJSON(args.Request)
+	if err != nil {
+		return nil, err
+	}
+	d, err := engine.Decide(ctx, input)
+	if err != nil {
+		return nil, err
+	}
+	return &policyEvalResult{Allow: d.Allow, DenyReasons: d.DenyReasons, DecisionID: d.DecisionID, Revision: d.Revision}, nil
+}
+
+// evaluatePolicyActivity is the Temporal activity wrapper. It is also the
+// decision log: one line per decision with what was asked and what was
+// answered, and the full input at debug level.
+func (mod *Module) evaluatePolicyActivity(ctx context.Context, args policyEvalArgs) (*policyEvalResult, error) {
+	logger := mod.logger
+	if logger == nil {
+		logger = slog.Default()
+	}
+	req := args.Request
+	attrs := []any{
+		"tenant", req.Tenant, "tool", req.Tool, "env", req.param("env"),
+		"approver", req.Approval.Approver, "code_hash", req.CodeHash,
+		"workflow_id", req.WorkflowID, "run_id", req.RunID, "data_file", args.DataFile,
+		"rules", rulesSource(args.RulesDir),
+	}
+	engine, err := mod.policyEngineFor(args.DataFile, args.RulesDir)
+	if err != nil {
+		logger.ErrorContext(ctx, "policy engine unavailable; the call is refused", append(attrs, "error", err)...)
+		return nil, err
+	}
+	started := time.Now()
+	res, err := evaluatePolicy(ctx, engine, args)
+	attrs = append(attrs, "elapsed", time.Since(started))
+	if err != nil {
+		logger.ErrorContext(ctx, "policy decision failed; the call is refused", append(attrs, "error", err)...)
+		return nil, err
+	}
+	decision := policyDecisionDeny
+	if res.Allow {
+		decision = policyDecisionAllow
+	}
+	logger.InfoContext(ctx, "policy decision", append(attrs, "decision", decision, "deny_reasons", res.DenyReasons, "decision_id", res.DecisionID, "revision", res.Revision)...)
+	if logger.Enabled(ctx, slog.LevelDebug) {
+		if raw, _, err := policyInputJSON(req); err == nil {
+			logger.DebugContext(ctx, "policy input", "decision_id", res.DecisionID, "input", string(raw))
+		}
+	}
+	return res, nil
+}
+
+// policyInputBuilder collects what the loop knows about a pending call. It is
+// serialised into the activity, which builds the document.
+type policyInputBuilder struct {
+	Tenant     string                    `json:"tenant"`
+	TenantUUID string                    `json:"tenant_uuid"`
+	AgentLabel string                    `json:"agent_label"`
+	WorkflowID string                    `json:"workflow_id"`
+	RunID      string                    `json:"run_id"`
+	ParentID   string                    `json:"parent_id"`
+	StartedBy  string                    `json:"started_by"`
+	Tool       string                    `json:"tool"`
+	Code       string                    `json:"code"`
+	CodeHash   string                    `json:"code_hash"`
+	Approval   approvalOutcome           `json:"approval"`
+	ToolParams map[string]map[string]any `json:"tool_params"`
+	Now        time.Time                 `json:"now"`
+}
+
+// build returns the input document the policy evaluates. Every value comes
+// from Maestro's own state; nothing is taken from the agent's reasoning.
+func (b policyInputBuilder) build() map[string]any {
+	flat := map[string]any{}
+	for _, group := range b.ToolParams {
+		for k, v := range group {
+			flat[k] = v
+		}
+	}
+	in := map[string]any{
+		"tenant":             b.Tenant,
+		"tenant_uuid":        b.TenantUUID,
+		"agent_label":        b.AgentLabel,
+		"workflow_id":        b.WorkflowID,
+		"run_id":             b.RunID,
+		"parent_workflow_id": b.ParentID,
+		"started_by":         b.StartedBy,
+		"tool":               b.Tool,
+		"code":               b.Code,
+		"code_hash":          b.CodeHash,
+		"params":             flat,
+		"tool_params":        b.ToolParams,
+		"now":                b.Now.UTC().Format(time.RFC3339),
+	}
+	if b.Approval.Result == approvalResultApproved {
+		appr := map[string]any{
+			"approver":    b.Approval.Approver,
+			"approved_at": b.Approval.ApprovedAt.UTC().Format(time.RFC3339),
+			"code_hash":   b.Approval.CodeHash,
+		}
+		if !b.Approval.ExpiresAt.IsZero() {
+			appr["expires_at"] = b.Approval.ExpiresAt.UTC().Format(time.RFC3339)
+		}
+		in["approval"] = appr
+	}
+	return in
+}
+
+// param returns one flattened tool parameter as a string, for log lines.
+func (b policyInputBuilder) param(name string) string {
+	for _, group := range b.ToolParams {
+		if v, ok := group[name]; ok {
+			if s, ok := v.(string); ok {
+				return s
+			}
+			return fmt.Sprint(v)
+		}
+	}
+	return ""
+}

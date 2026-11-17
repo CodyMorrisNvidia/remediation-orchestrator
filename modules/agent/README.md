@@ -23,6 +23,8 @@ result = agent.execute(prompt, choices, tools, tool_params)
 - `choices`: Dict of possible outcomes (key: choice ID, value: description)
 - `tools`: List of tools (functions or inline expressions)
 - `tool_params`: Parameters accessible to tools via `param()`
+- `label` (optional): name of this agent in the run index
+- `reflect_gaps`, `reflect_handoff` (optional): best-effort reflection passes after the choice
 
 ## Defining Tools
 
@@ -201,14 +203,46 @@ def good_tool():  #No parameters
     return ssh.execute(hostname, "ls")
 ```
 
-### Approval Required (not currently in use)
-Set `approval_required: true` for sensitive operations:
+### Approval Required
+Set `approval_required: true` on a tool that changes something:
 
 ```starlark
 tools = [
     {"tool": "reboot", "source": 'power.reboot(param("sys", "host"))', "approval_required": True},
 ]
 ```
+
+Such a call waits for a person (the run page's Approve/Deny panel, or `POST /system/agents/{workflowID}/approve`
+with `run_id`, `decision` and `code_hash`). The flag alone decides the wait: `require_approval` in
+`[modules.agent]` is only the answer for a call whose tool the run did not register, and since a run accepts
+registered tools only, it adds no wait to a tool that leaves the flag out. (A run that started before the
+approval gate keeps its earlier rule: a call waited when both the module setting and the tool's flag were set.)
+
+The decision is bound to the call that waits, in three places:
+
+- **The call is `name()` and nothing else.** Tools take no arguments, so the validator refuses an argument or
+  anything nested in a tool call: Starlark would evaluate it beside the tool and under the tool's name, outside
+  the wait and the policy check.
+- **The route checks the hash.** The run records the hash of the pending code. A decision whose `code_hash` is
+  not that hash is refused with 409 (the page showed an earlier request, or sent no hash); the run page reads
+  the hash from the panel at the moment of the click and shows the refusal.
+- **The workflow checks again.** It ignores an approval without a hash, and any decision for other code or
+  another iteration, and it discards a decision that was already in its signal channel when the wait began: a
+  second click, a second approver, an answer that arrived after its request expired. A tool has the same hash
+  on every call, so without that a leftover decision would answer the next call of the same tool.
+
+The approval expires after `approval_timeout`, and is recorded on
+the tool-call row (`approval_result`, `approved_by`, `approved_at`, `approval_code_hash`). When `policy_data_file` is set,
+the approved call is evaluated by the embedded policy engine (`agentpolicy/`: OPA as a library, the data document from that file; `policy_rules_dir` names a directory of `.rego` files that replaces the compiled-in rules, for a deployment that must run other rules without a release) before it runs and executes only on an explicit allow
+(`policy_decision`, `policy_reasons`, `policy_decision_id`). When `approval_notify` names a Slack channel or user id
+and the slack module is loaded, the engine posts the request, its outcome and the verdict there.
+
+### Decision record
+Every run has one row in the `decision_records` view (who decided: label, model, `started_by`, approver; what it
+saw: the run's context and the ids of its messages and tool calls; what it concluded: status, final choice, verdict text,
+the handoff reflection as the recommendation; what it caused: the mutating calls with approval time, code hash, policy
+decision id and bundle revision, whether each reached the tool (`executed`), finished without an error (`succeeded`) and the recorded error or refusal reason). The run page links to it;
+`GET /system/agents/{workflowID}/decision_record?run_id=...` returns it as JSON for the caller's tenant.
 
 ### Tool Results
 The agent receives tool results and uses them for decision-making. Structure your returns for clarity:
@@ -236,7 +270,17 @@ default_model = ""
 max_iterations = 20
 workflow_timeout = "4h"
 require_approval = false
+
+# Approval and policy for tools flagged approval_required (see "Approval Required"); all optional.
+approval_timeout = "30m"                                  # how long a call waits for a person; 0 = until the workflow times out
+policy_data_file = "/etc/config/agent-policy/data.json"   # the policy engine's data document; empty = no policy gate
+policy_timeout = "5s"                                     # one policy evaluation; the default
+policy_rules_dir = ""                                     # a directory of .rego files that replaces the compiled-in rules
+approval_notify = ""                                      # a Slack channel or user id for the request, the decision and the verdict
 ```
+
+With `policy_data_file` set, set `approval_timeout` as well: the rules refuse an approval that carries no
+expiry, so without it every approved call is denied.
 
 ## How it works
 

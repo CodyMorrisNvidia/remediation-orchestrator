@@ -182,6 +182,15 @@
                                     <div nve-text="body semibold">{{.Info.Iteration}} / {{.Info.MaxIterations}}</div>
                                 </div>
                                 <div nve-layout="column gap:xxs">
+                                    <div nve-text="label xs muted">Record</div>
+                                    <a
+                                        href="/system/agents/{{.WorkflowID}}/decision_record?run_id={{.RunID}}"
+                                        target="_blank"
+                                        nve-text="body link"
+                                        >decision record</a
+                                    >
+                                </div>
+                                <div nve-layout="column gap:xxs">
                                     <div nve-text="label xs muted">Started</div>
                                     {{renderTime .StartTime}}
                                 </div>
@@ -284,6 +293,47 @@
             </nve-alert-group>
             {{end}} {{if and (hasPermission `workflow:admin`) .ApprovalUnavailable}}
             <p nve-text="body muted">Approval is temporarily unavailable. Conversation history is still available.</p>
+            {{end}}
+
+            <!-- Approval and policy records: who approved what, and how the policy engine decided -->
+            {{if .ToolRecords}}
+            <nve-card>
+                <nve-card-header>
+                    <div nve-layout="row gap:xs align:vertical-center">
+                        <h3 nve-text="heading sm semibold">Approvals and policy decisions</h3>
+                        <div nve-text="body muted">(tool calls that required approval)</div>
+                    </div>
+                </nve-card-header>
+                <nve-card-content>
+                    <div nve-layout="column gap:sm">
+                        {{range .ToolRecords}}
+                        <div nve-layout="column gap:xxs">
+                            <div nve-layout="row gap:xs align:vertical-center">
+                                <code nve-text="code">{{.ToolName}}</code>
+                                <span nve-text="body sm muted">iteration {{.Iteration}}</span>
+                                {{if .ApprovalResult}}<nve-badge
+                                    color="{{if eq .ApprovalResult `approved`}}lime-pear{{else if eq .ApprovalResult `not_required`}}gray-slate{{else}}pink-rose{{end}}"
+                                    >approval: {{.ApprovalResult}}</nve-badge
+                                >{{end}} {{if .PolicyDecision}}<nve-badge color="{{if eq .PolicyDecision `allow`}}lime-pear{{else}}pink-rose{{end}}"
+                                    >policy: {{.PolicyDecision}}</nve-badge
+                                >{{end}} {{if not .Executed}}<nve-badge color="gray-slate">not executed</nve-badge>{{end}}
+                            </div>
+                            {{if .ApprovedBy}}<div nve-text="body sm"
+                                >approved by <strong>{{.ApprovedBy}}</strong>{{if .ApprovedAt}} at {{.ApprovedAt}}{{end}}</div
+                            >{{end}} {{if .ApprovalCodeHash}}<div
+                                nve-text="body sm muted"
+                                style="font-family: monospace"
+                                >bound to code {{.ApprovalCodeHash}}</div
+                            >{{end}} {{if .PolicyReasons}}<div nve-text="body sm">policy reasons: {{.PolicyReasons}}</div>{{end}} {{if .PolicyDecisionID}}<div
+                                nve-text="body sm muted"
+                                style="font-family: monospace"
+                                >policy decision id {{.PolicyDecisionID}}</div
+                            >{{end}} {{if .Error}}<div nve-text="body sm muted">{{.Error}}</div>{{end}}
+                        </div>
+                        {{end}}
+                    </div>
+                </nve-card-content>
+            </nve-card>
             {{end}}
         </div>
     </div>
