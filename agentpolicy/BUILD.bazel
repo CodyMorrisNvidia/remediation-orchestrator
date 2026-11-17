@@ -1,0 +1,32 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# The policy sources (cdc/cdc.rego) are compiled into the binary by the Go package
+# here (go:embed); the tests (*_test.rego) and the example data document stay out
+# of it. `opa fmt`, `opa check --strict` and `opa test` run on the directory itself
+# (the policy-test CI job), not through Bazel; the Go test below evaluates the
+# compiled policy against the example document.
+
+load("@rules_go//go:def.bzl", "go_library")
+load("//rules/go:defs.bzl", "go_test")
+
+go_library(
+    name = "agentpolicy",
+    srcs = ["engine.go"],
+    embedsrcs = ["cdc/cdc.rego"],
+    importpath = "github.com/dsx-ai-factory/remediation-orchestrator/agentpolicy",
+    visibility = ["//visibility:public"],
+    deps = [
+        "@com_github_google_uuid//:uuid",
+        "@com_github_open_policy_agent_opa//v1/rego",
+        "@com_github_open_policy_agent_opa//v1/storage",
+        "@com_github_open_policy_agent_opa//v1/storage/inmem",
+    ],
+)
+
+go_test(
+    name = "agentpolicy_test",
+    srcs = ["engine_test.go"],
+    data = ["data.json"],
+    embed = [":agentpolicy"],
+)
