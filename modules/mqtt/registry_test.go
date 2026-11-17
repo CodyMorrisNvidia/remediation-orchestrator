@@ -186,10 +186,33 @@ func TestRegistryReconcileChecksSubscribeGrant(t *testing.T) {
 			if grant == 0x80 && r.subscriberCount("events") != 1 {
 				t.Fatal("denied waiter must remain available for subscription retry")
 			}
-			if recorded := slices.Contains(r.brokerTopicsSnapshot(), "events"); recorded != (grant != 0x80) {
-				t.Fatalf("SUBACK result 0x%02x cleanup hint recorded = %t", grant, recorded)
+			if recorded := slices.Contains(r.brokerTopicsSnapshot(), "events"); !recorded {
+				t.Fatalf("SUBACK result 0x%02x lost cleanup hint", grant)
 			}
 		})
+	}
+}
+
+func TestDeniedResubscribeKeepsResumedFilterForCleanup(t *testing.T) {
+	mqtt := newMockMQTTClient()
+	denied := byte(0x80)
+	mqtt.subscribeGrant = &denied
+	r := newTestRegistry(t, mqtt, &mockTemporalClient{}, nil)
+	r.register("events", "workflow", "run", "signal")
+	if err := r.reconcileBrokerSession(t.Context(), []string{"events"}, true); err != nil {
+		t.Fatal(err)
+	}
+	if got := r.brokerTopicsSnapshot(); !slices.Equal(got, []string{"events"}) {
+		t.Fatalf("denied re-SUBSCRIBE lost resumed-session cleanup hint: %v", got)
+	}
+	if err := r.rebuildFromStore(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.reconcileBrokerSession(t.Context(), nil, true); err != nil {
+		t.Fatal(err)
+	}
+	if got := mqtt.unsubscribedTopics(); !slices.Equal(got, []string{"events"}) {
+		t.Fatalf("obsolete filter was not removed after broker denial: %v", got)
 	}
 }
 

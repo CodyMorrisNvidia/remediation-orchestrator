@@ -191,7 +191,20 @@ QoS 0 messages published during that gap may be lost. Publisher retries or
 interruption after some handoffs can also produce duplicates; the collector
 does not deduplicate them.
 Changing the broker URL or client ID uses a different session. Messages queued
-in the old session do not transfer to the new one.
+in the old session do not transfer to the new one. The ordered delivery callback
+handles recipient calls synchronously, so a burst can delay PINGRESP and SUBACK
+past the client's ten-second ping or subscribe timeout, ending the collector
+attempt and redelivering unacknowledged QoS 1 messages; impact is unmeasured.
+
+MQTT delivery logs use payload byte counts rather than payload bodies and retain
+topics, recipient identities, outcomes and errors. Topics, identifiers and
+errors may still contain sensitive data; restrict log access and retention
+accordingly. Look for the `schedule_mqtt_ensure_connected` schedule, the
+`mqtt/collect` workflow and the `MQTT subscription rejected by broker` or
+`MQTT subscription rejected by client` warnings when diagnosing missing
+messages. The `maestro_mqtt_consumer_health_checks_total` counter records
+`outcome=connected` when an activity returns successfully for a config change,
+not a periodic connection-health sample.
 
 ### Workflow upgrade compatibility
 
@@ -202,12 +215,3 @@ them. The former `ensure_connected` workflow remains registered so scheduled
 runs can finish or fail rather than stall. Its activity fails non-retryably
 without opening a broker connection. Check running workflows and histories
 before upgrading.
-
-MQTT delivery logs use payload byte counts rather than payload bodies and retain
-topics, recipient identities, outcomes and errors. Topics, identifiers and
-errors may still contain sensitive data; restrict log access and retention
-accordingly. Look for the `schedule_mqtt_ensure_connected` schedule, the
-`mqtt/collect` workflow and the `MQTT subscription rejected by broker` or
-`MQTT subscription rejected by client` warnings when diagnosing missing
-messages. The `maestro_mqtt_consumer_health_checks_total` counter records `outcome=connected` when an activity returns successfully for
-a config change, not a periodic connection-health sample.

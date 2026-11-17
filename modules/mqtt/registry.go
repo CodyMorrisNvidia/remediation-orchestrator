@@ -340,9 +340,6 @@ func (r *topicRegistry) subscribe(ctx context.Context, topic string) error {
 		granted = code
 	}
 	if granted == 0x80 {
-		r.mu.Lock()
-		delete(r.brokerTopics, topic)
-		r.mu.Unlock()
 		r.logger.Warn("MQTT subscription rejected by broker", "topic", topic)
 		return nil
 	}

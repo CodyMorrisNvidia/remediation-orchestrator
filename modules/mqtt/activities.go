@@ -33,7 +33,7 @@ type (
 	ensureConnectedResult    struct{}
 )
 
-func legacyMQTTActivity[A, R any](context.Context, A) (*R, error) {
+func legacyEnsureConnected(context.Context, ensureConnectedArgs) (*ensureConnectedResult, error) {
 	return nil, temporal.NewNonRetryableApplicationError("legacy MQTT activity cannot run after collector ownership", "LegacyMQTTActivity", nil)
 }
 
@@ -44,7 +44,7 @@ func noopDeregisterWorkflow(context.Context, deregisterWorkflowArgs) (*deregiste
 func (m *Module) registerActivities(w worker.Worker) {
 	legacyTimeout := temporalutil.Timeout{StartToClose: 10 * time.Second}
 	m.deregisterWorkflowFn = temporalutil.RegisterActivity(w, "mqtt", "deregister-workflow", noopDeregisterWorkflow, legacyTimeout)
-	m.ensureConnectedFn = temporalutil.RegisterActivity(w, "mqtt", "ensure-connected", legacyMQTTActivity[ensureConnectedArgs, ensureConnectedResult], legacyTimeout)
+	m.ensureConnectedFn = temporalutil.RegisterActivity(w, "mqtt", "ensure-connected", legacyEnsureConnected, legacyTimeout)
 
 	m.collectFn = temporalutil.RegisterActivity(w, "mqtt", "collect", m.collectActivity,
 		temporalutil.Timeout{
