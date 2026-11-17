@@ -6,6 +6,7 @@ package launchlayer
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -119,7 +120,24 @@ type vpc struct {
 	Name       string    `json:"name"`
 	Type       string    `json:"type"`
 	Status     string    `json:"status"`
+	UpdatedAt  string    `json:"updated_at"`
 	PeeredWith []peering `json:"peered_with"`
+}
+
+func tenantOperationsVPCName(siteID string) (string, error) {
+	if !resourceID.MatchString(siteID) {
+		return "", invalid("site_id must be a nonempty resource identifier")
+	}
+	// Names are unique per organization; a site key keeps concurrent workflows on one resource.
+	key := sha256.Sum256([]byte(siteID))
+	return fmt.Sprintf("nro-operations-%x", key[:16]), nil
+}
+
+func validateEnsuredVPC(value *vpc, name, orgID string) error {
+	if value == nil || !resourceID.MatchString(value.ID) || value.OrgID != orgID || value.Name != name || value.Type != "BARE_METAL" || value.Status == "DELETING" || value.Status == "DELETED" {
+		return invalid("VPC conflicts with requested name, organization, type, or lifecycle")
+	}
+	return nil
 }
 
 func (c *apiClient) getVPC(ctx context.Context, id string) (*vpc, error) {
@@ -152,7 +170,10 @@ func (c *apiClient) ensureVPC(ctx context.Context, name string) (*vpc, error) {
 			if item.Name != name {
 				continue
 			}
-			if match != nil || item.ID == "" || item.OrgID != c.cfg.OrgID || item.Type != "BARE_METAL" || item.Status == "DELETING" || item.Status == "DELETED" {
+			if match != nil {
+				return nil, invalid("multiple VPCs match the requested name")
+			}
+			if err := validateEnsuredVPC(&item, name, c.cfg.OrgID); err != nil {
 				return nil, invalid("existing VPC conflicts with requested name, organization, type, or lifecycle")
 			}
 			value := item
@@ -183,10 +204,17 @@ func (c *apiClient) ensureVPC(ctx context.Context, name string) (*vpc, error) {
 	if err != nil {
 		return nil, err
 	}
-	if created.ID == "" || created.OrgID != c.cfg.OrgID || created.Name != name || created.Type != "BARE_METAL" {
-		return nil, invalid("created VPC does not match requested identity")
+	if validationErr := validateEnsuredVPC(&created, name, c.cfg.OrgID); validationErr != nil {
+		return nil, validationErr
 	}
-	return &created, nil
+	value, err := c.getVPC(ctx, created.ID)
+	if err != nil {
+		return nil, fmt.Errorf("read VPC after creation: %w", err)
+	}
+	if err := validateEnsuredVPC(value, name, c.cfg.OrgID); err != nil {
+		return nil, err
+	}
+	return value, nil
 }
 
 func invalid(message string) error {

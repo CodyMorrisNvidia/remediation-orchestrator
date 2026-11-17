@@ -23,9 +23,10 @@ type operationArgs struct {
 // Response exposes resource data as JSON for scripts to inspect.
 // ID and Status allow readiness polling without parsing that document in a workflow.
 type Response struct {
-	ID       string `json:"id"`
-	Status   string `json:"status"`
-	BodyJSON string `json:"body_json"`
+	ID        string `json:"id"`
+	Status    string `json:"status"`
+	BodyJSON  string `json:"body_json"`
+	UpdatedAt string `json:"updated_at,omitempty"`
 }
 
 func response(value any, id, status string) (*Response, error) {
@@ -46,18 +47,29 @@ func (c *apiClient) execute(ctx context.Context, args operationArgs) (*Response,
 
 func (c *apiClient) executeOperation(ctx context.Context, args operationArgs) (*Response, error) {
 	switch args.Operation {
-	case "ensure_vpc", "get_vpc":
+	case "ensure_vpc", "ensure_tenant_operations_vpc", "get_vpc":
 		var value *vpc
 		var err error
-		if args.Operation == "ensure_vpc" {
+		switch args.Operation {
+		case "ensure_tenant_operations_vpc":
+			name, nameErr := tenantOperationsVPCName(args.ID)
+			if nameErr != nil {
+				return nil, nameErr
+			}
+			value, err = c.ensureVPC(ctx, name)
+		case "ensure_vpc":
 			value, err = c.ensureVPC(ctx, args.ID)
-		} else {
+		default:
 			value, err = c.getVPC(ctx, args.ID)
 		}
 		if err != nil {
 			return nil, err
 		}
-		return response(value, value.ID, value.Status)
+		result, err := response(value, value.ID, value.Status)
+		if err == nil {
+			result.UpdatedAt = value.UpdatedAt
+		}
+		return result, err
 	case "ensure_vpc_peering", "get_vpc_peering":
 		return c.vpcPeering(ctx, args)
 	case "create_instance":

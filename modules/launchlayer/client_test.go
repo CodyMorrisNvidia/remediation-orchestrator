@@ -222,7 +222,7 @@ func TestConfigurationAndBindings(t *testing.T) {
 		t.Fatal(err)
 	}
 	bindings := m.ToStarDict(nil, nil)
-	for _, name := range []string{"ensure_vpc", "ensure_vpc_peering", "create_instance", "wait_for_request", "get_instance"} {
+	for _, name := range []string{"ensure_vpc", "ensure_tenant_operations_vpc", "wait_for_vpc", "ensure_vpc_peering", "create_instance", "wait_for_request", "get_instance"} {
 		if _, ok := bindings[name]; !ok {
 			t.Errorf("missing binding %s", name)
 		}

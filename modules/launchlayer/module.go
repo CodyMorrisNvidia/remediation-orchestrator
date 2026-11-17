@@ -22,6 +22,11 @@ import (
 // ModuleName is the configuration and activity namespace.
 const ModuleName = "launchlayer"
 
+const (
+	vpcReadyPollInterval      = 30 * time.Second
+	vpcReadyInactivityTimeout = 30 * time.Minute
+)
+
 func init() {
 	modules.RegisterConstruct(ModuleName, func(cfg *ModuleConfig, _ *modules.Loader, _ modules.Infra, w worker.Worker) (scriptrt.Module, error) {
 		return NewModule(cfg, w)
@@ -77,9 +82,10 @@ func (*Module) StarTypes() []scriptrt.StarType {
 // Attrs exposes the response document without credentials or client configuration.
 func (r *Response) Attrs() scriptrt.StarDict {
 	return scriptrt.StarDict{
-		"id":        scriptrt.MakeStarValue("Resource ID; create_instance returns the compute request ID.", r.ID),
-		"status":    scriptrt.MakeStarValue("Server lifecycle state; acceptance does not imply readiness.", r.Status),
-		"body_json": scriptrt.MakeStarValue("JSON response document; decode with json.decode().", r.BodyJSON),
+		"id":         scriptrt.MakeStarValue("Resource ID; create_instance returns the compute request ID.", r.ID),
+		"status":     scriptrt.MakeStarValue("Server lifecycle state; acceptance does not imply readiness.", r.Status),
+		"body_json":  scriptrt.MakeStarValue("JSON response document; decode with json.decode().", r.BodyJSON),
+		"updated_at": scriptrt.MakeStarValue("Last resource update reported by LaunchLayer, when available.", r.UpdatedAt),
 	}
 }
 
@@ -91,6 +97,7 @@ func (m *Module) ToStarDict(_ *scriptrt.Session, _ *slog.Logger) scriptrt.StarDi
 		optional         bool
 	}{
 		{"ensure_vpc", "name", "Create or reuse a named BARE_METAL VPC in the configured organization. Safe to retry. Example: launchlayer.ensure_vpc(name=\"repair-network\").", false},
+		{"ensure_tenant_operations_vpc", "site_id", "Create or reuse a BARE_METAL VPC using a stable organization/site name. This logical site key does not validate physical shard readiness. Example: launchlayer.ensure_tenant_operations_vpc(site_id=\"site-1\").", false},
 		{"get_vpc", "vpc_id", "Get a VPC and check its organization. Example: launchlayer.get_vpc(vpc_id=\"vpc-1\").", false},
 		{"get_instance", "instance_id", "Get an instance and check its organization. Example: launchlayer.get_instance(instance_id=\"instance-1\").", false},
 		{"get_request", "request_id", "Observe an asynchronous compute request. Example: launchlayer.get_request(request_id=\"request-1\").", false},
@@ -122,8 +129,14 @@ func (m *Module) ToStarDict(_ *scriptrt.Session, _ *slog.Logger) scriptrt.StarDi
 			return m.submit(ctx, operationArgs{Operation: "create_instance", PayloadJSON: payload}).Get(ctx)
 		},
 	)
+	result["wait_for_vpc"] = scriptrt.MakeStarFn("Wait for aggregate VPC readiness, polling every 30 seconds and failing after 30 minutes without status or updated_at progress. Example: launchlayer.wait_for_vpc(id=\"vpc-1\").",
+		[]scriptrt.Param{{Name: "id", Doc: "VPC ID returned by ensure or get."}},
+		[]scriptrt.Return{{Name: "result", Doc: "Ready VPC, or an error on failure, cancellation, or inactivity."}},
+		func(ctx workflow.Context, id string) (*Response, error) {
+			return m.waitForVPC(ctx, id)
+		},
+	)
 	for _, binding := range []struct{ name, operation, desired string }{
-		{"wait_for_vpc", "get_vpc", "READY"},
 		{"wait_for_instance", "get_instance", "RUNNING"},
 		{"wait_for_request", "get_request", "COMPLETED"},
 	} {
@@ -143,6 +156,37 @@ func (m *Module) ToStarDict(_ *scriptrt.Session, _ *slog.Logger) scriptrt.StarDi
 		},
 	)
 	return result
+}
+
+func (m *Module) waitForVPC(ctx workflow.Context, id string) (*Response, error) {
+	lastProgressAt := workflow.Now(ctx)
+	var previous *Response
+	for {
+		value, err := m.execute(ctx, operationArgs{Operation: "get_vpc", ID: id}).Get(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if value == nil || value.ID != id {
+			return nil, errors.New("VPC readiness response does not match requested identity")
+		}
+		if value.Status == "READY" {
+			return value, nil
+		}
+		switch value.Status {
+		case "ERROR", "FAILED", "DELETED", "DELETING", "TERMINATING", "TERMINATED":
+			return nil, fmt.Errorf("LaunchLayer VPC reached terminal state %s", value.Status)
+		}
+		if previous == nil || value.Status != previous.Status || value.UpdatedAt != "" && value.UpdatedAt != previous.UpdatedAt {
+			lastProgressAt = workflow.Now(ctx)
+		}
+		if workflow.Now(ctx).Sub(lastProgressAt) >= vpcReadyInactivityTimeout {
+			return nil, fmt.Errorf("VPC %q made no observable progress for %s (last status %q)", id, vpcReadyInactivityTimeout, value.Status)
+		}
+		previous = value
+		if err := workflow.Sleep(ctx, vpcReadyPollInterval); err != nil {
+			return nil, err
+		}
+	}
 }
 
 func (m *Module) wait(ctx workflow.Context, operation, id, peer, desired string, attempts int) (*Response, error) {
