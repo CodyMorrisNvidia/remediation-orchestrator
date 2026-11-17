@@ -182,7 +182,7 @@ migrations in between.
 
 Do not roll back by setting the older image in state and running `sync`. The image is
 part of the migration Job's name hash, so the change reruns the Job with the older binary.
-If the newer release added migrations, `maestro migrate` then fails because the database
+If the newer release added migrations, `remediation-orchestrator migrate` then fails because the database
 is ahead of the binary's migrations, with
 `current version N is outside the valid versions of 0 to M`. Bootstrap fails, and
 Helmfile does not upgrade NRO.
