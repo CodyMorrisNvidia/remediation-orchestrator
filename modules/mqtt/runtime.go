@@ -131,7 +131,7 @@ func (r *Runtime) collect(ctx context.Context, previous collectorState) (collect
 			}
 			return collectorState{}, fmt.Errorf("mqtt recipient lookup failed; reconnecting for redelivery")
 		case <-ticker.C:
-			readCtx, cancel := context.WithTimeout(ctx, signalStoreTimeout)
+			readCtx, cancel := context.WithTimeout(ctx, storeOperationTimeout)
 			changed, readErr := tenant.ConfigRefChanged(readCtx)
 			cancel()
 			if readErr != nil {

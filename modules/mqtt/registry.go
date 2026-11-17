@@ -28,7 +28,7 @@ const signalKind = "mqtt/on_topic"
 const (
 	subscribeTimeout                   = 10 * time.Second
 	signalWorkflowTimeout              = 10 * time.Second
-	signalStoreTimeout                 = 10 * time.Second
+	storeOperationTimeout              = 10 * time.Second
 	machineStateDispatchBudget         = 10 * time.Second
 	machineStateDispatchAttemptTimeout = 3 * time.Second
 )
@@ -84,7 +84,7 @@ func (r *topicRegistry) rebuildFromStore(ctx context.Context) error {
 		return errors.New("mqtt signalstore client is nil")
 	}
 
-	getCtx, cancelGet := context.WithTimeout(ctx, signalStoreTimeout)
+	getCtx, cancelGet := context.WithTimeout(ctx, storeOperationTimeout)
 	signals, err := r.sc.Get(getCtx, signalstore.WithKind(signalKind))
 	cancelGet()
 	if err != nil {
@@ -139,7 +139,7 @@ func (r *topicRegistry) rebuildFromStore(ctx context.Context) error {
 				"workflow_id", sig.WorkflowID,
 				"topic", topic,
 			)
-			removeCtx, cancelRemove := context.WithTimeout(ctx, signalStoreTimeout)
+			removeCtx, cancelRemove := context.WithTimeout(ctx, storeOperationTimeout)
 			removeErr := r.sc.Remove(removeCtx, sig.ID.String())
 			cancelRemove()
 			if removeErr != nil {
@@ -447,7 +447,7 @@ func (r *topicRegistry) subscribersForDelivery(ctx context.Context, topic string
 // interrupts the delivery before all recipients can be attempted.
 func (r *topicRegistry) acceptMessage(baseContext context.Context, topic string, body []byte) bool {
 	payload := string(body)
-	lookupCtx, lookupCancel := context.WithTimeout(baseContext, signalStoreTimeout)
+	lookupCtx, lookupCancel := context.WithTimeout(baseContext, storeOperationTimeout)
 	subs, lookupErr := r.subscribersForDelivery(lookupCtx, topic)
 	lookupCancel()
 	if lookupErr != nil {
@@ -493,7 +493,7 @@ func (r *topicRegistry) acceptMessage(baseContext context.Context, topic string,
 				"signal_name", s.signalName,
 				"error", err,
 			)
-			removeCtx, removeCancel := context.WithTimeout(baseContext, signalStoreTimeout)
+			removeCtx, removeCancel := context.WithTimeout(baseContext, storeOperationTimeout)
 			removeErr := r.sc.Remove(removeCtx, s.signalName)
 			removeCancel()
 			if removeErr != nil {

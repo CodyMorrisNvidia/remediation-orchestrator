@@ -996,8 +996,8 @@ func TestCollectorDiscoveryCallsHaveIndividualDeadlines(t *testing.T) {
 		return func(ctx context.Context) {
 			t.Helper()
 			deadline, ok := ctx.Deadline()
-			if !ok || time.Until(deadline) < 8*time.Second || time.Until(deadline) > signalStoreTimeout {
-				t.Errorf("%s deadline = %v, want a fresh %s budget", name, deadline, signalStoreTimeout)
+			if !ok || time.Until(deadline) < 8*time.Second || time.Until(deadline) > storeOperationTimeout {
+				t.Errorf("%s deadline = %v, want a fresh %s budget", name, deadline, storeOperationTimeout)
 			}
 			checked[name] = true
 		}

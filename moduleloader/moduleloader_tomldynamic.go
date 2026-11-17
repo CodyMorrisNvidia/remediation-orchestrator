@@ -675,12 +675,13 @@ func DynamicActivityDefinition(
 
 		ctx = secrets.WithActivityValues(ctx, build.secrets)
 		ctx = scriptrt.WithFileSourceRegistry(ctx, build.fileSources)
+		initialConfigRef := snapshot.ConfigRef
 		ctx = tenant.WithConfigRefChangeProbe(ctx, func(readCtx context.Context) (bool, error) {
 			latest, readErr := resolveSnapshot(readCtx)
 			if readErr != nil {
 				return false, readErr
 			}
-			return latest.ConfigRef != snapshot.ConfigRef, nil
+			return latest.ConfigRef != initialConfigRef, nil
 		})
 
 		return invokeNamedRegisteredFunction("activity", fullName, activityFn, encodedValues, reflect.ValueOf(ctx), validateActivityFuncType)

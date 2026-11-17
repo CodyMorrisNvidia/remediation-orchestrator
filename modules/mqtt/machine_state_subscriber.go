@@ -114,7 +114,7 @@ func (r *Runtime) refreshMachineStateEntrypoints(ctx context.Context, registry *
 	if r.machineStateEntrypoints == nil {
 		return nil
 	}
-	readCtx, cancel := context.WithTimeout(ctx, signalStoreTimeout)
+	readCtx, cancel := context.WithTimeout(ctx, storeOperationTimeout)
 	entrypoints, err := r.machineStateEntrypoints.GetLatestEntrypoints(readCtx, EntrypointTypeOnMachineState)
 	cancel()
 	if err != nil {

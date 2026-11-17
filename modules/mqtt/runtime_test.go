@@ -6,6 +6,7 @@ package mqtt
 import (
 	"context"
 	"errors"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -21,6 +22,8 @@ import (
 	enums "go.temporal.io/api/enums/v1"
 	"go.temporal.io/api/workflow/v1"
 	"go.temporal.io/api/workflowservice/v1"
+	"go.temporal.io/sdk/activity"
+	"go.temporal.io/sdk/converter"
 	"go.temporal.io/sdk/testsuite"
 	sdkworker "go.temporal.io/sdk/worker"
 
@@ -28,6 +31,32 @@ import (
 	"github.com/dsx-ai-factory/remediation-orchestrator/sdk/temporalutil"
 	"github.com/dsx-ai-factory/remediation-orchestrator/sdk/tenant"
 )
+
+func startCollectorBroker(t *testing.T, hooks ...broker.Hook) string {
+	t.Helper()
+	server := broker.New(nil)
+	if err := server.AddHook(new(auth.AllowHook), nil); err != nil {
+		t.Fatal(err)
+	}
+	for _, hook := range hooks {
+		if err := server.AddHook(hook, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	listener := listeners.NewTCP(listeners.Config{ID: "collector", Address: "127.0.0.1:0"})
+	if err := server.AddListener(listener); err != nil {
+		t.Fatal(err)
+	}
+	if err := server.Serve(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := server.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	return "tcp://" + listener.Address()
+}
 
 type collectorBrokerHook struct {
 	broker.HookBase
@@ -59,27 +88,8 @@ func (h *collectorBrokerHook) OnQosComplete(cl *broker.Client, _ packets.Packet)
 }
 
 func TestCollectorActivityBrokerDeliveryAndRedelivery(t *testing.T) {
-	server := broker.New(nil)
-	if err := server.AddHook(new(auth.AllowHook), nil); err != nil {
-		t.Fatal(err)
-	}
 	hook := &collectorBrokerHook{subscribed: make(chan struct{}, 4), acked: make(chan struct{}, 4)}
-	if err := server.AddHook(hook, nil); err != nil {
-		t.Fatal(err)
-	}
-	listener := listeners.NewTCP(listeners.Config{ID: "collector", Address: "127.0.0.1:0"})
-	if err := server.AddListener(listener); err != nil {
-		t.Fatal(err)
-	}
-	if err := server.Serve(); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		if err := server.Close(); err != nil {
-			t.Error(err)
-		}
-	})
-	address := "tcp://" + listener.Address()
+	address := startCollectorBroker(t, hook)
 
 	publisher := paho.NewClient(paho.NewClientOptions().AddBroker(address).SetClientID("publisher").SetAutoReconnect(false))
 	if token := publisher.Connect(); !token.WaitTimeout(5*time.Second) || token.Error() != nil {
@@ -264,4 +274,117 @@ func TestCollectorActivityBrokerDeliveryAndRedelivery(t *testing.T) {
 	await(hook.acked, "broker PUBACK after interrupted redelivery")
 	stopFifth()
 	_ = waitOutcome(fifth)
+}
+
+type missingGrantHook struct{ broker.HookBase }
+
+func (*missingGrantHook) ID() string              { return "missing-grant-test" }
+func (*missingGrantHook) Provides(code byte) bool { return code == broker.OnSubscribe }
+func (*missingGrantHook) OnSubscribe(_ *broker.Client, pk packets.Packet) packets.Packet {
+	if len(pk.Filters) == 1 && pk.Filters[0].Filter == "z/failing" {
+		// The client sees a SUBACK with no matching grant after sending the
+		// filter. This models an uncertain broker outcome, not a denial.
+		pk.Filters = nil
+	}
+	return pk
+}
+
+func TestCollectorPartialInitialReconcileHeartbeatsHints(t *testing.T) {
+	address := startCollectorBroker(t, new(missingGrantHook))
+	primer := paho.NewClient(paho.NewClientOptions().AddBroker(address).SetClientID("maestro-mqtt").SetCleanSession(false).SetAutoReconnect(false))
+	if token := primer.Connect(); !token.WaitTimeout(5*time.Second) || token.Error() != nil {
+		t.Fatalf("prime persistent broker session: %v", token.Error())
+	}
+	primer.Disconnect(0)
+
+	sc := &mockSignalstoreClient{}
+	for _, topic := range []string{"a/old", "b/healthy", "z/failing"} {
+		sc.signals = append(sc.signals, signalstore.Signal{ID: uuid.New(), WorkflowID: "workflow", RunID: "run", Metadata: map[string]any{"topic": topic}})
+	}
+	tc := &mockTemporalClient{DescribeWorkflowExecutionFunc: func(context.Context, string, string) (*workflowservice.DescribeWorkflowExecutionResponse, error) {
+		return &workflowservice.DescribeWorkflowExecutionResponse{WorkflowExecutionInfo: &workflow.WorkflowExecutionInfo{Status: enums.WORKFLOW_EXECUTION_STATUS_RUNNING}}, nil
+	}}
+	counter, err := otel.GetMeterProvider().Meter("mqtt-checkpoint-test").Int64Counter("mqtt_checkpoint_test_completions")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := &Module{runtime: newRuntime(&ModuleConfig{BrokerURL: address}, sc, slogt.New(t)), consumerHealthChecks: counter}
+	env := (&testsuite.WorkflowTestSuite{}).NewTestActivityEnvironment()
+	env.SetTestTimeout(15 * time.Second)
+	env.SetWorkerOptions(sdkworker.Options{BackgroundActivityContext: temporalutil.WithClient(context.Background(), tc)})
+	env.RegisterActivity(m.collectActivity)
+	env.SetHeartbeatDetails(collectorState{BrokerURL: address, ClientID: "maestro-mqtt", Topics: []string{"a/old"}})
+	var checkpoints []collectorState
+	env.SetOnActivityHeartbeatListener(func(_ *activity.Info, details converter.EncodedValues) {
+		var state collectorState
+		if err := details.Get(&state); err != nil {
+			t.Errorf("decode checkpoint: %v", err)
+		}
+		checkpoints = append(checkpoints, state)
+	})
+	if _, err := env.ExecuteActivity(m.collectActivity, collectorState{}); err == nil {
+		t.Fatal("missing SUBACK grant did not end initial reconciliation")
+	}
+	if len(checkpoints) == 0 {
+		t.Fatal("initial reconciliation recorded no heartbeat")
+	}
+	got := checkpoints[len(checkpoints)-1]
+	if got.BrokerURL != address || got.ClientID != "maestro-mqtt" || !slices.Equal(got.Topics, []string{"a/old", "b/healthy", "z/failing"}) {
+		t.Fatalf("checkpoint after partial initial reconcile = %+v", got)
+	}
+}
+
+func TestCollectorActivityPreservesCheckpointBeforeSessionReconcile(t *testing.T) {
+	counter, err := otel.GetMeterProvider().Meter("mqtt-test").Int64Counter("mqtt-collector-health-checks")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name     string
+		previous collectorState
+	}{
+		{name: "matching session", previous: collectorState{BrokerURL: "tcp://test:1883", ClientID: "maestro-mqtt", Topics: []string{"obsolete/filter"}}},
+		{name: "different client", previous: collectorState{BrokerURL: "tcp://test:1883", ClientID: "another-client", Topics: []string{"obsolete/filter"}}},
+		{name: "fresh activity"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			heartbeat := make(chan struct{}, 1)
+			sc := &mockSignalstoreClient{
+				getErr: errors.New("store unavailable"),
+				onGet: func(ctx context.Context) {
+					select {
+					case <-heartbeat:
+					case <-ctx.Done():
+					}
+				},
+			}
+			m := &Module{runtime: newRuntime(&ModuleConfig{BrokerURL: "tcp://test:1883"}, sc, slogt.New(t)), consumerHealthChecks: counter}
+			var suite testsuite.WorkflowTestSuite
+			env := suite.NewTestActivityEnvironment()
+			env.SetWorkerOptions(sdkworker.Options{BackgroundActivityContext: temporalutil.WithClient(context.Background(), &mockTemporalClient{})})
+			env.RegisterActivity(m.collectActivity)
+			env.SetHeartbeatDetails(tc.previous)
+			var checkpoints []collectorState
+			env.SetOnActivityHeartbeatListener(func(_ *activity.Info, details converter.EncodedValues) {
+				var state collectorState
+				if err := details.Get(&state); err != nil {
+					t.Errorf("decode heartbeat: %v", err)
+				}
+				checkpoints = append(checkpoints, state)
+				select {
+				case heartbeat <- struct{}{}:
+				default:
+				}
+			})
+			if _, err := env.ExecuteActivity(m.collectActivity, collectorState{}); err == nil {
+				t.Fatal("discovery failure should end the activity")
+			}
+			if len(checkpoints) == 0 {
+				t.Fatal("no heartbeat before discovery failed")
+			}
+			if got := checkpoints[len(checkpoints)-1]; got.BrokerURL != tc.previous.BrokerURL || got.ClientID != tc.previous.ClientID || !slices.Equal(got.Topics, tc.previous.Topics) {
+				t.Fatalf("pre-connect checkpoint = %+v, want restored %+v", got, tc.previous)
+			}
+		})
+	}
 }

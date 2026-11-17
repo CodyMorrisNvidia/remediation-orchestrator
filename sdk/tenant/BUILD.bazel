@@ -8,7 +8,6 @@ go_library(
     name = "tenant",
     srcs = [
         "config_ref.go",
-        "config_ref_probe.go",
         "constants.go",
         "context.go",
         "core_ui.go",
@@ -30,7 +29,6 @@ go_library(
 go_test(
     name = "tenant_test",
     srcs = [
-        "config_ref_probe_test.go",
         "context_test.go",
         "id_validation_test.go",
         "scoped_id_test.go",

@@ -7,31 +7,138 @@ import (
 	"context"
 	"errors"
 	"log/slog"
-	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/neilotoole/slogt"
-	"go.opentelemetry.io/otel"
 	enums "go.temporal.io/api/enums/v1"
 	"go.temporal.io/sdk/activity"
 	"go.temporal.io/sdk/client"
-	"go.temporal.io/sdk/converter"
+	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/testsuite"
-	sdkworker "go.temporal.io/sdk/worker"
 	"go.temporal.io/sdk/workflow"
 
+	"github.com/dsx-ai-factory/remediation-orchestrator/modules/patterns"
 	signalstoremod "github.com/dsx-ai-factory/remediation-orchestrator/modules/signalstore"
 	"github.com/dsx-ai-factory/remediation-orchestrator/modules/workflows"
 	"github.com/dsx-ai-factory/remediation-orchestrator/sdk/scriptrt"
-	"github.com/dsx-ai-factory/remediation-orchestrator/sdk/temporalutil"
 	"github.com/dsx-ai-factory/remediation-orchestrator/sdk/worker"
+	"github.com/dsx-ai-factory/remediation-orchestrator/sdk/worker/workertest"
 )
 
 func newTestSignalstoreModule(w worker.Worker) *signalstoremod.Module {
 	return signalstoremod.New(&signalstoremod.ModuleConfig{}, w, &mockSignalstoreClient{}, nil, "")
+}
+
+func TestCleanupAtScriptLoadAndExecute(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		version   workflow.Version
+		wantCalls int
+	}{
+		{name: "existing workflow", version: workflow.DefaultVersion, wantCalls: 2},
+		{name: "new workflow", version: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := &Module{}
+			m.registerActivities(worker.NewMockWorker())
+			rt := scriptrt.NewRuntimeWithModules(slogt.New(t), scriptrt.NewModules(scriptrt.WithBuiltin(workflows.NewModule(nil)), scriptrt.WithModule("mqtt", m)))
+			env := (&testsuite.WorkflowTestSuite{}).NewTestWorkflowEnvironment()
+			env.OnGetVersion(cleanupVersion, workflow.DefaultVersion, 1).Return(tc.version)
+			calls := 0
+			env.RegisterActivityWithOptions(func(ctx context.Context, args deregisterWorkflowArgs) (*deregisterWorkflowResult, error) {
+				calls++
+				if args.WorkflowID == "" || args.RunID == "" {
+					t.Fatal("cleanup did not identify the workflow run")
+				}
+				return noopDeregisterWorkflow(ctx, args)
+			}, activity.RegisterOptions{Name: "mqtt/deregister-workflow"})
+			env.ExecuteWorkflow(func(ctx workflow.Context) error {
+				session, err := rt.LoadScript(&scriptrt.Script{Name: "mqtt.star", Contents: "def main():\n    return 'ok'\n"}, scriptrt.WithWorkflowContext(ctx))
+				if err != nil {
+					return err
+				}
+				main, err := session.GetGlobal("main")
+				if err != nil {
+					return err
+				}
+				_, err = session.Execute(main, &scriptrt.Args{}, scriptrt.WithTemporalThreadModifier(ctx))
+				return err
+			})
+			if err := env.GetWorkflowError(); err != nil {
+				t.Fatal(err)
+			}
+			if calls != tc.wantCalls {
+				t.Fatalf("deregister activity calls = %d, want %d", calls, tc.wantCalls)
+			}
+			env.AssertExpectations(t)
+		})
+	}
+}
+
+func TestOnTopicWaitSchedulesOnlySignalstoreCreation(t *testing.T) {
+	env := (&testsuite.WorkflowTestSuite{}).NewTestWorkflowEnvironment()
+	created := 0
+	env.RegisterActivityWithOptions(func(context.Context, any) (*signalstoremod.CreateSignalResult, error) {
+		created++
+		return &signalstoremod.CreateSignalResult{SignalName: "mqtt-signal"}, nil
+	}, activity.RegisterOptions{Name: "signalstore/create_signal"})
+	env.RegisterDelayedCallback(func() { env.SignalWorkflow("mqtt-signal", "payload") }, time.Second)
+	env.ExecuteWorkflow(func(ctx workflow.Context) (any, error) {
+		src := &OnTopicEventSource{topic: "sensors/temp"}
+		return patterns.Select(ctx, []*patterns.Conditional{{When: patterns.NewConstant(src), Then: patterns.NewConstant("received")}}, &patterns.Options{Scenario: "mqtt"}).Value(ctx, nil)
+	})
+	if err := env.GetWorkflowError(); err != nil {
+		t.Fatal(err)
+	}
+	var got string
+	if err := env.GetWorkflowResult(&got); err != nil || got != "received" || created != 1 {
+		t.Fatalf("wait result=%q creation=%d err=%v", got, created, err)
+	}
+}
+
+func TestLegacyMQTTRegistrationAndExecution(t *testing.T) {
+	w := workertest.NewRecordingWorker()
+	_, err := NewModule(&ModuleConfig{BrokerURL: "tcp://127.0.0.1:1"}, w, newTestSignalstoreModule(w), slogt.New(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w.Workflows[legacyWorkflowName] == nil || w.Activities["mqtt/deregister-workflow"] == nil || w.Activities["mqtt/ensure-connected"] == nil {
+		t.Fatalf("missing registered legacy workflow or activities: workflows=%v activities=%v", w.Workflows, w.Activities)
+	}
+	if w.Activities["mqtt/register"] != nil {
+		t.Fatal("removed registration activity is still registered")
+	}
+
+	env := (&testsuite.WorkflowTestSuite{}).NewTestActivityEnvironment()
+	env.RegisterActivityWithOptions(w.Activities["mqtt/deregister-workflow"], activity.RegisterOptions{Name: "mqtt/deregister-workflow"})
+	result, err := env.ExecuteActivity("mqtt/deregister-workflow", deregisterWorkflowArgs{WorkflowID: "wf", RunID: "run"})
+	if err != nil {
+		t.Fatalf("legacy cleanup activity: %v", err)
+	}
+	var cleanup deregisterWorkflowResult
+	err = result.Get(&cleanup)
+	if err != nil {
+		t.Fatal(err)
+	}
+	env.RegisterActivityWithOptions(w.Activities["mqtt/ensure-connected"], activity.RegisterOptions{Name: "mqtt/ensure-connected"})
+	_, err = env.ExecuteActivity("mqtt/ensure-connected", ensureConnectedArgs{})
+	assertLegacyFailure := func(err error) {
+		t.Helper()
+		var app *temporal.ApplicationError
+		if !errors.As(err, &app) || !app.NonRetryable() || app.Type() != "LegacyMQTTActivity" {
+			t.Fatalf("legacy connection error = %v, want nonretryable LegacyMQTTActivity", err)
+		}
+	}
+	assertLegacyFailure(err)
+
+	workflowEnv := (&testsuite.WorkflowTestSuite{}).NewTestWorkflowEnvironment()
+	workflowEnv.RegisterWorkflowWithOptions(w.Workflows[legacyWorkflowName], workflow.RegisterOptions{Name: legacyWorkflowName})
+	workflowEnv.RegisterActivityWithOptions(w.Activities["mqtt/ensure-connected"], activity.RegisterOptions{Name: "mqtt/ensure-connected"})
+	workflowEnv.ExecuteWorkflow(legacyWorkflowName)
+	assertLegacyFailure(workflowEnv.GetWorkflowError())
 }
 
 func TestNewModuleNoSideEffects(t *testing.T) {
@@ -43,61 +150,6 @@ func TestNewModuleNoSideEffects(t *testing.T) {
 	}
 	if m.runtime == nil {
 		t.Fatal("expected runtime after NewModule")
-	}
-}
-
-func TestCollectorActivityPreservesCheckpointBeforeSessionReconcile(t *testing.T) {
-	counter, err := otel.GetMeterProvider().Meter("mqtt-test").Int64Counter("mqtt-collector-health-checks")
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, tc := range []struct {
-		name     string
-		previous collectorState
-	}{
-		{name: "matching session", previous: collectorState{BrokerURL: "tcp://test:1883", ClientID: "maestro-mqtt", Topics: []string{"obsolete/filter"}}},
-		{name: "different client", previous: collectorState{BrokerURL: "tcp://test:1883", ClientID: "another-client", Topics: []string{"obsolete/filter"}}},
-		{name: "fresh activity"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			heartbeat := make(chan struct{}, 1)
-			sc := &mockSignalstoreClient{
-				getErr: errors.New("store unavailable"),
-				onGet: func(ctx context.Context) {
-					select {
-					case <-heartbeat:
-					case <-ctx.Done():
-					}
-				},
-			}
-			m := &Module{runtime: newRuntime(&ModuleConfig{BrokerURL: "tcp://test:1883"}, sc, slogt.New(t)), consumerHealthChecks: counter}
-			var suite testsuite.WorkflowTestSuite
-			env := suite.NewTestActivityEnvironment()
-			env.SetWorkerOptions(sdkworker.Options{BackgroundActivityContext: temporalutil.WithClient(context.Background(), &mockTemporalClient{})})
-			env.RegisterActivity(m.collectActivity)
-			env.SetHeartbeatDetails(tc.previous)
-			var checkpoints []collectorState
-			env.SetOnActivityHeartbeatListener(func(_ *activity.Info, details converter.EncodedValues) {
-				var state collectorState
-				if err := details.Get(&state); err != nil {
-					t.Errorf("decode heartbeat: %v", err)
-				}
-				checkpoints = append(checkpoints, state)
-				select {
-				case heartbeat <- struct{}{}:
-				default:
-				}
-			})
-			if _, err := env.ExecuteActivity(m.collectActivity, collectorState{}); err == nil {
-				t.Fatal("discovery failure should end the activity")
-			}
-			if len(checkpoints) == 0 {
-				t.Fatal("no heartbeat before discovery failed")
-			}
-			if got := checkpoints[len(checkpoints)-1]; got.BrokerURL != tc.previous.BrokerURL || got.ClientID != tc.previous.ClientID || !slices.Equal(got.Topics, tc.previous.Topics) {
-				t.Fatalf("pre-connect checkpoint = %+v, want restored %+v", got, tc.previous)
-			}
-		})
 	}
 }
 
