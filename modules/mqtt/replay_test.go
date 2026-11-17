@@ -19,12 +19,10 @@ import (
 	"go.temporal.io/sdk/workflow"
 	"google.golang.org/protobuf/types/known/durationpb"
 
-	"github.com/dsx-ai-factory/remediation-orchestrator/modules/patterns"
-	signalstoremod "github.com/dsx-ai-factory/remediation-orchestrator/modules/signalstore"
 	"github.com/dsx-ai-factory/remediation-orchestrator/sdk/worker"
 )
 
-func mqttHistory(t *testing.T, name string) (*historypb.History, func() int64, func(string, any), func(string)) {
+func mqttHistory(t *testing.T, name string) (*historypb.History, func() int64, func(string, any)) {
 	t.Helper()
 	h := &historypb.History{}
 	add := func(e *historypb.HistoryEvent) int64 {
@@ -52,86 +50,17 @@ func mqttHistory(t *testing.T, name string) (*historypb.History, func() int64, f
 		started := add(&historypb.HistoryEvent{EventType: enumspb.EVENT_TYPE_ACTIVITY_TASK_STARTED, Attributes: &historypb.HistoryEvent_ActivityTaskStartedEventAttributes{ActivityTaskStartedEventAttributes: &historypb.ActivityTaskStartedEventAttributes{ScheduledEventId: id}}})
 		add(&historypb.HistoryEvent{EventType: enumspb.EVENT_TYPE_ACTIVITY_TASK_COMPLETED, Attributes: &historypb.HistoryEvent_ActivityTaskCompletedEventAttributes{ActivityTaskCompletedEventAttributes: &historypb.ActivityTaskCompletedEventAttributes{ScheduledEventId: id, StartedEventId: started, Result: payload(value)}}})
 	}
-	signal := func(name string) {
-		add(&historypb.HistoryEvent{EventType: enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED, Attributes: &historypb.HistoryEvent_WorkflowExecutionSignaledEventAttributes{WorkflowExecutionSignaledEventAttributes: &historypb.WorkflowExecutionSignaledEventAttributes{SignalName: name, Input: payload("payload")}}})
-	}
-	return h, task, activity, signal
-}
-
-func TestOldMQTTRegistrationThenNewTopicReplays(t *testing.T) {
-	const name = "mqtt-old-then-new"
-	h, task, recordedActivity, signal := mqttHistory(t, name)
-	m := &Module{}
-	m.registerActivities(worker.NewMockWorker())
-	replayer := temporalworker.NewWorkflowReplayer()
-	replayer.RegisterWorkflowWithOptions(func(ctx workflow.Context) error {
-		for range 2 {
-			src := &OnTopicEventSource{topic: "sensors/temp", registerFn: m.registerFn}
-			if _, err := patterns.Select(ctx, []*patterns.Conditional{{When: patterns.NewConstant(src), Then: patterns.NewConstant("received")}}, &patterns.Options{Scenario: "mqtt"}).Value(ctx, nil); err != nil {
-				return err
-			}
-		}
-		return nil
-	}, workflow.RegisterOptions{Name: name})
-	// The first call belongs to a pre-upgrade workflow and records registration.
-	task()
-	recordedActivity("signalstore/create_signal", &signalstoremod.CreateSignalResult{SignalName: "mqtt-1"})
-	task()
-	recordedActivity("mqtt/register", registerResult{})
-	task()
-	signal("mqtt-1")
-	task()
-	recordedActivity("signalstore/create_signal", &signalstoremod.CreateSignalResult{SignalName: "mqtt-2"})
-	completed := task()
-	payload := func(value any) *commonpb.Payloads {
-		result, err := converter.GetDefaultDataConverter().ToPayloads(value)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return result
-	}
-	add := func(event *historypb.HistoryEvent) {
-		event.EventId = int64(len(h.Events) + 1)
-		h.Events = append(h.Events, event)
-	}
-	changeID := registrationVersion + "/mqtt-2"
-	add(&historypb.HistoryEvent{EventType: enumspb.EVENT_TYPE_MARKER_RECORDED, Attributes: &historypb.HistoryEvent_MarkerRecordedEventAttributes{MarkerRecordedEventAttributes: &historypb.MarkerRecordedEventAttributes{
-		MarkerName: "Version", WorkflowTaskCompletedEventId: completed,
-		Details: map[string]*commonpb.Payloads{"change-id": payload(changeID), "version": payload(workflow.Version(1))},
-	}}})
-	add(&historypb.HistoryEvent{EventType: enumspb.EVENT_TYPE_UPSERT_WORKFLOW_SEARCH_ATTRIBUTES, Attributes: &historypb.HistoryEvent_UpsertWorkflowSearchAttributesEventAttributes{UpsertWorkflowSearchAttributesEventAttributes: &historypb.UpsertWorkflowSearchAttributesEventAttributes{
-		WorkflowTaskCompletedEventId: completed,
-		SearchAttributes:             &commonpb.SearchAttributes{IndexedFields: map[string]*commonpb.Payload{"TemporalChangeVersion": payload([]string{changeID + "-1"}).Payloads[0]}},
-	}}})
-	signal("mqtt-2")
-	last := task()
-	add(&historypb.HistoryEvent{EventType: enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_COMPLETED, Attributes: &historypb.HistoryEvent_WorkflowExecutionCompletedEventAttributes{WorkflowExecutionCompletedEventAttributes: &historypb.WorkflowExecutionCompletedEventAttributes{WorkflowTaskCompletedEventId: last}}})
-	if err := replayer.ReplayWorkflowHistory(temporallog.NewStructuredLogger(slogt.New(t)), h); err != nil {
-		t.Fatal(err)
-	}
+	return h, task, activity
 }
 
 func TestLegacyMQTTCommandsReplay(t *testing.T) {
-	for _, name := range []string{"on_topic", "cleanup", "ensure_connected"} {
+	for _, name := range []string{"cleanup", "ensure_connected"} {
 		t.Run(name, func(t *testing.T) {
-			h, task, activity, signal := mqttHistory(t, name)
+			h, task, activity := mqttHistory(t, name)
 			m := &Module{}
 			m.registerActivities(worker.NewMockWorker())
 			replayer := temporalworker.NewWorkflowReplayer()
 			switch name {
-			case "on_topic":
-				replayer.RegisterWorkflowWithOptions(func(ctx workflow.Context) error {
-					src := &OnTopicEventSource{topic: "sensors/temp", registerFn: m.registerFn}
-					_, err := patterns.Select(ctx, []*patterns.Conditional{{When: patterns.NewConstant(src), Then: patterns.NewConstant("delivered")}}, &patterns.Options{Scenario: "mqtt"}).Value(ctx, nil)
-					return err
-				}, workflow.RegisterOptions{Name: name})
-				task()
-				activity("signalstore/create_signal", &signalstoremod.CreateSignalResult{SignalName: "mqtt-signal"})
-				task()
-				activity("mqtt/register", registerResult{})
-				task()
-				signal("mqtt-signal")
-				task()
 			case "cleanup":
 				replayer.RegisterWorkflowWithOptions(m.CleanupWorkflow, workflow.RegisterOptions{Name: name})
 				task()
@@ -143,9 +72,8 @@ func TestLegacyMQTTCommandsReplay(t *testing.T) {
 				activity("mqtt/ensure-connected", ensureConnectedResult{})
 				task()
 			}
-			// The history records completed base commands; their failing activity
-			// implementations must never be invoked during deterministic replay.
-			h.Events = append(h.Events, &historypb.HistoryEvent{EventId: int64(len(h.Events) + 1), EventType: enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_COMPLETED, Attributes: &historypb.HistoryEvent_WorkflowExecutionCompletedEventAttributes{WorkflowExecutionCompletedEventAttributes: &historypb.WorkflowExecutionCompletedEventAttributes{WorkflowTaskCompletedEventId: int64(len(h.Events))}}})
+			last := int64(len(h.Events))
+			h.Events = append(h.Events, &historypb.HistoryEvent{EventId: last + 1, EventType: enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_COMPLETED, Attributes: &historypb.HistoryEvent_WorkflowExecutionCompletedEventAttributes{WorkflowExecutionCompletedEventAttributes: &historypb.WorkflowExecutionCompletedEventAttributes{WorkflowTaskCompletedEventId: last}}})
 			if err := replayer.ReplayWorkflowHistory(temporallog.NewStructuredLogger(slogt.New(t)), h); err != nil {
 				t.Fatal(err)
 			}

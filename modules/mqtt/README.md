@@ -41,7 +41,8 @@ payload = patterns.select("mqtt single", {
 including `+` and `#` wildcards. Consuming this source registers a waiter;
 the collector subscribes on a later discovery pass, nominally every two
 seconds. Messages before that subscription may be missed. This wait does not
-fail immediately when the broker is unavailable or rejects a filter; use a
+fail immediately when the broker is unavailable or rejects a filter. Invalid
+filters are logged and skipped without stopping healthy subscriptions; use a
 workflow timeout when a bounded wait is required.
 
 ## Requirements
@@ -180,7 +181,10 @@ lets the broker resend it on reconnect to the same session. Actual delivery QoS
 is the lower of publication QoS and broker-granted subscription QoS; a QoS 0
 delivery has no ACK to withhold or this recovery, even when QoS 1 was requested.
 The collector subscribes wanted filters on every connection, even when resuming
-a session; rejected filters are retried without stopping healthy ones. Retained
+a session; rejected filters are retried without stopping healthy ones. A
+filter whose SUBACK was lost remains a cleanup hint in the activity checkpoint,
+so the next connection can remove it if no waiter remains. Heartbeats are
+best-effort and cannot guarantee cleanup after an abrupt crash. Retained
 messages may replay on each reconnect. Activating a different tenant config
 version restarts an unpinned collector, even when MQTT settings are unchanged.
 QoS 0 messages published during that gap may be lost. Publisher retries or
@@ -189,11 +193,21 @@ does not deduplicate them.
 Changing the broker URL or client ID uses a different session. Messages queued
 in the old session do not transfer to the new one.
 
+### Workflow upgrade compatibility
+
+Earlier `on_topic` runs that recorded `mqtt/register` may fail replay after the
+registration cutover. Existing `mqtt/deregister-workflow` commands complete as
+no-ops even when cleanup runs more than once; new workflows do not schedule
+them. The former `ensure_connected` workflow remains registered so scheduled
+runs can finish or fail rather than stall. Its activity fails non-retryably
+without opening a broker connection. Check running workflows and histories
+before upgrading.
+
 MQTT delivery logs use payload byte counts rather than payload bodies and retain
 topics, recipient identities, outcomes and errors. Topics, identifiers and
 errors may still contain sensitive data; restrict log access and retention
 accordingly. Look for the `schedule_mqtt_ensure_connected` schedule, the
-`mqtt/collect` workflow and the `MQTT subscription rejected by broker` warning
-when diagnosing missing messages. The `maestro_mqtt_consumer_health_checks_total`
-counter records `outcome=connected` when an activity returns successfully for
+`mqtt/collect` workflow and the `MQTT subscription rejected by broker` or
+`MQTT subscription rejected by client` warnings when diagnosing missing
+messages. The `maestro_mqtt_consumer_health_checks_total` counter records `outcome=connected` when an activity returns successfully for
 a config change, not a periodic connection-health sample.

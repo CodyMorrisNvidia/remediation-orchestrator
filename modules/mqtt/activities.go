@@ -21,16 +21,9 @@ type collectorState struct {
 	Topics    []string
 }
 
-// These argument and result shapes are retained for recorded workflow commands.
-// New executions of the former process-owned activities fail without broker I/O.
+// The cleanup command remains executable for older workflows that can run
+// cleanup at both script load and function completion. It no longer owns I/O.
 type (
-	registerArgs struct {
-		Topic      string `json:"topic"`
-		WorkflowID string `json:"workflow_id"`
-		RunID      string `json:"run_id"`
-		SignalName string `json:"signal_name"`
-	}
-	registerResult         struct{}
 	deregisterWorkflowArgs struct {
 		WorkflowID string `json:"workflow_id"`
 		RunID      string `json:"run_id"`
@@ -44,10 +37,13 @@ func legacyMQTTActivity[A, R any](context.Context, A) (*R, error) {
 	return nil, temporal.NewNonRetryableApplicationError("legacy MQTT activity cannot run after collector ownership", "LegacyMQTTActivity", nil)
 }
 
+func noopDeregisterWorkflow(context.Context, deregisterWorkflowArgs) (*deregisterWorkflowResult, error) {
+	return &deregisterWorkflowResult{}, nil
+}
+
 func (m *Module) registerActivities(w worker.Worker) {
 	legacyTimeout := temporalutil.Timeout{StartToClose: 10 * time.Second}
-	m.registerFn = temporalutil.RegisterActivity(w, "mqtt", "register", legacyMQTTActivity[registerArgs, registerResult], legacyTimeout)
-	m.deregisterWorkflowFn = temporalutil.RegisterActivity(w, "mqtt", "deregister-workflow", legacyMQTTActivity[deregisterWorkflowArgs, deregisterWorkflowResult], legacyTimeout)
+	m.deregisterWorkflowFn = temporalutil.RegisterActivity(w, "mqtt", "deregister-workflow", noopDeregisterWorkflow, legacyTimeout)
 	m.ensureConnectedFn = temporalutil.RegisterActivity(w, "mqtt", "ensure-connected", legacyMQTTActivity[ensureConnectedArgs, ensureConnectedResult], legacyTimeout)
 
 	m.collectFn = temporalutil.RegisterActivity(w, "mqtt", "collect", m.collectActivity,

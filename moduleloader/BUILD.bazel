@@ -76,7 +76,10 @@ js_library(
 
 go_test(
     name = "moduleloader_test",
-    srcs = ["config_ref_probe_test.go"],
+    srcs = [
+        "config_ref_probe_test.go",
+        "mqtt_legacy_test.go",
+    ],
     embed = [":moduleloader"],
     deps = [
         "//modules",

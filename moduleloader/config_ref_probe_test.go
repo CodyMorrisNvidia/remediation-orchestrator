@@ -5,61 +5,22 @@ package moduleloader
 
 import (
 	"context"
-	"errors"
 	"log/slog"
 	"testing"
 	"time"
 
 	"github.com/neilotoole/slogt"
 	"go.temporal.io/sdk/activity"
-	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/testsuite"
 	"go.temporal.io/sdk/workflow"
 
 	"github.com/dsx-ai-factory/remediation-orchestrator/modules"
-	_ "github.com/dsx-ai-factory/remediation-orchestrator/modules/mqtt"
 	"github.com/dsx-ai-factory/remediation-orchestrator/sdk/scriptrt"
 	"github.com/dsx-ai-factory/remediation-orchestrator/sdk/tenant"
 	"github.com/dsx-ai-factory/remediation-orchestrator/sdk/tenantcontext"
 	"github.com/dsx-ai-factory/remediation-orchestrator/sdk/worker"
 	"github.com/dsx-ai-factory/remediation-orchestrator/sdk/workflowexec"
 )
-
-type mqttRouteGetter struct{}
-
-func (*mqttRouteGetter) GetDynamicConfigSnapshot(context.Context, string) (*tenant.ConfigSnapshot, error) {
-	return &tenant.ConfigSnapshot{
-		ConfigRef:  tenant.ConfigRef{ConfigID: 1, ConfigSHA: "mqtt"},
-		ConfigTOML: "[modules.signalstore]\n[modules.mqtt]\nbroker_url = \"tcp://127.0.0.1:1\"\nauth_method = \"none\"\n",
-	}, nil
-}
-
-func (*mqttRouteGetter) GetDynamicConfigSnapshotByRef(context.Context, string, tenant.ConfigRef) (*tenant.ConfigSnapshot, error) {
-	panic("unexpected config pin")
-}
-
-func TestLegacyMQTTActivitiesRouteThroughDynamicLoader(t *testing.T) {
-	infra := ModuleInfra{Infra: modules.Infra{Logger: slogt.New(t), TenantWorkflowExecutor: workflowexec.NewTenantExecutor(workflowexec.ModeSingle)}}
-	var suite testsuite.WorkflowTestSuite
-	env := suite.NewTestActivityEnvironment()
-	env.RegisterDynamicActivity(DynamicActivityDefinition(&mqttRouteGetter{}, infra), activity.DynamicRegisterOptions{})
-	for _, tc := range []struct {
-		name string
-		args any
-	}{
-		{"mqtt/register", map[string]string{"topic": "sensors/temp"}},
-		{"mqtt/deregister-workflow", map[string]string{"workflow_id": "workflow"}},
-		{"mqtt/ensure-connected", struct{}{}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			_, err := env.ExecuteActivity(tc.name, tc.args)
-			var app *temporal.ApplicationError
-			if !errors.As(err, &app) || !app.NonRetryable() || app.Type() != "LegacyMQTTActivity" {
-				t.Fatalf("dynamic legacy activity error = %v, want non-retryable LegacyMQTTActivity", err)
-			}
-		})
-	}
-}
 
 type (
 	changingProbeGetter struct{ calls, pins int }
@@ -81,7 +42,7 @@ func TestDynamicActivityConfigRefChangeUsesDispatchSnapshot(t *testing.T) {
 	infra := ModuleInfra{Infra: modules.Infra{Logger: slogt.New(t), TenantWorkflowExecutor: workflowexec.NewTenantExecutor(workflowexec.ModeSingle)}}
 	construct := NewModuleSpecNoConfig("probe", func(_ *ParsedTOMLConfig, _ ModuleInfra, _ *modules.Loader, w worker.Worker) (scriptrt.Module, error) {
 		w.RegisterActivity("probe/check", func(ctx context.Context, _ struct{}) (*configProbeResult, error) {
-			changed, err := modules.ConfigRefChanged(ctx)
+			changed, err := tenant.ConfigRefChanged(ctx)
 			return &configProbeResult{Changed: changed}, err
 		})
 		return scriptrt.ModuleFunc("config probe", func(*scriptrt.Session, *slog.Logger) scriptrt.StarDict { return nil }), nil

@@ -11,19 +11,14 @@ import (
 	"github.com/dsx-ai-factory/remediation-orchestrator/modules/patterns"
 	signalstoremod "github.com/dsx-ai-factory/remediation-orchestrator/modules/signalstore"
 	"github.com/dsx-ai-factory/remediation-orchestrator/sdk/scriptrt"
-	"github.com/dsx-ai-factory/remediation-orchestrator/sdk/temporalutil"
 	"github.com/dsx-ai-factory/remediation-orchestrator/third_party/starlark-go/starlark"
 )
 
-const (
-	moduleName          = "mqtt"
-	registrationVersion = "mqtt-collector-registration"
-)
+const moduleName = "mqtt"
 
 // OnTopicEventSource fires when an MQTT message arrives on the configured topic.
 type OnTopicEventSource struct {
-	topic      string
-	registerFn temporalutil.ExecuteActivityFunc[registerArgs, registerResult]
+	topic string
 
 	signalName      string
 	receivedPayload string
@@ -45,18 +40,6 @@ func (s *OnTopicEventSource) SourceEvents(ctx workflow.Context, _ *patterns.Prec
 			panic("failed to create MQTT signal: nil result")
 		}
 		s.signalName = result.SignalName
-		if workflow.GetVersion(ctx, registrationVersion, workflow.DefaultVersion, 1) == workflow.DefaultVersion &&
-			workflow.GetVersion(ctx, registrationVersion+"/"+s.signalName, workflow.DefaultVersion, 1) == workflow.DefaultVersion {
-			info := workflow.GetInfo(ctx)
-			if _, err := s.registerFn(ctx, registerArgs{
-				Topic:      s.topic,
-				WorkflowID: info.WorkflowExecution.ID,
-				RunID:      info.WorkflowExecution.RunID,
-				SignalName: s.signalName,
-			}).Get(ctx); err != nil {
-				panic(fmt.Sprintf("legacy MQTT registration failed for %q: %v", s.topic, err))
-			}
-		}
 	}
 
 	sink.AddReceiveNoDiscard(ctx, workflow.GetSignalChannel(ctx, s.signalName), func(c workflow.ReceiveChannel, _ bool) {

@@ -24,9 +24,9 @@ import (
 	"go.temporal.io/sdk/testsuite"
 	sdkworker "go.temporal.io/sdk/worker"
 
-	"github.com/dsx-ai-factory/remediation-orchestrator/modules"
 	"github.com/dsx-ai-factory/remediation-orchestrator/sdk/signalstore"
 	"github.com/dsx-ai-factory/remediation-orchestrator/sdk/temporalutil"
+	"github.com/dsx-ai-factory/remediation-orchestrator/sdk/tenant"
 )
 
 type collectorBrokerHook struct {
@@ -121,7 +121,7 @@ func TestCollectorActivityBrokerDeliveryAndRedelivery(t *testing.T) {
 	}
 	start := func(previous collectorState) (<-chan outcome, context.CancelFunc) {
 		ctx, cancel := context.WithCancel(temporalutil.WithClient(context.Background(), tc))
-		ctx = modules.WithConfigRefChangeProbe(ctx, func(context.Context) (bool, error) { return changeConfig.Load(), nil })
+		ctx = tenant.WithConfigRefChangeProbe(ctx, func(context.Context) (bool, error) { return changeConfig.Load(), nil })
 		var suite testsuite.WorkflowTestSuite
 		env := suite.NewTestActivityEnvironment()
 		env.SetTestTimeout(12 * time.Second)

@@ -186,8 +186,8 @@ func TestRegistryReconcileChecksSubscribeGrant(t *testing.T) {
 			if grant == 0x80 && r.subscriberCount("events") != 1 {
 				t.Fatal("denied waiter must remain available for subscription retry")
 			}
-			if recorded := slices.Contains(r.brokerTopicsSnapshot(), "events"); recorded != (grant <= 2) {
-				t.Fatalf("SUBACK result 0x%02x recorded in brokerTopics = %t", grant, recorded)
+			if recorded := slices.Contains(r.brokerTopicsSnapshot(), "events"); recorded != (grant != 0x80) {
+				t.Fatalf("SUBACK result 0x%02x cleanup hint recorded = %t", grant, recorded)
 			}
 		})
 	}
@@ -199,7 +199,7 @@ func TestRegistryReconcileCancelledBrokerGrant(t *testing.T) {
 		unsubscribe bool
 		wantTopics  []string
 	}{
-		{name: "subscribe"},
+		{name: "subscribe", wantTopics: []string{"events"}},
 		{name: "unsubscribe", unsubscribe: true, wantTopics: []string{"events"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -239,6 +239,56 @@ func TestRegistryReconcileCancelledBrokerGrant(t *testing.T) {
 				t.Fatalf("broker topics after cancellation = %v, want known %v", topics, tc.wantTopics)
 			}
 		})
+	}
+}
+
+func TestRegistryInvalidFilterDoesNotBlockHealthySubscriptions(t *testing.T) {
+	mqtt := newMockMQTTClient()
+	mqtt.subscribeErrors = map[string]error{"a/#/b": fmt.Errorf("subscribe: %w", pahomqtt.ErrInvalidTopicMultilevel)}
+	r := newTestRegistry(t, mqtt, &mockTemporalClient{}, nil)
+	r.register("a/#/b", "invalid", "run", "invalid-signal")
+	r.register("z/healthy", "healthy", "run", "healthy-signal")
+	if err := r.reconcileBrokerSession(t.Context(), nil, true); err != nil {
+		t.Fatal(err)
+	}
+	if got := r.brokerTopicsSnapshot(); !slices.Equal(got, []string{"z/healthy"}) {
+		t.Fatalf("cleanup hints after local rejection = %v, want only healthy filter", got)
+	}
+	if r.subscriberCount("a/#/b") != 1 || !slices.Equal(mqtt.subscribedTopics(), []string{"z/healthy"}) {
+		t.Fatal("rejected filter lost its waiter or prevented the healthy subscription")
+	}
+	mqtt.subscribeErrors["a/#/b"] = errors.New("broker transport failed")
+	if err := r.reconcileBrokerSession(t.Context(), nil, true); err == nil {
+		t.Fatal("non-topic broker failure must remain fatal")
+	}
+	if got := r.brokerTopicsSnapshot(); !slices.Equal(got, []string{"a/#/b", "z/healthy"}) {
+		t.Fatalf("uncertain subscribe lost its cleanup hint: %v", got)
+	}
+}
+
+func TestPartialInitialReconcileRetainsOldAndUncertainFilters(t *testing.T) {
+	mqtt := newMockMQTTClient()
+	mqtt.unsubscribeErr = errors.New("UNSUBACK lost")
+	mqtt.subscribeErrors = map[string]error{"c/uncertain": errors.New("SUBACK lost")}
+	r := newTestRegistry(t, mqtt, &mockTemporalClient{}, nil)
+	r.register("b/healthy", "workflow", "run", "healthy")
+	r.register("c/uncertain", "workflow", "run", "uncertain")
+	if err := r.reconcileBrokerSession(t.Context(), []string{"a/old"}, true); err == nil {
+		t.Fatal("partial broker failure must end reconciliation")
+	}
+	checkpoint := r.brokerTopicsSnapshot()
+	if !slices.Equal(checkpoint, []string{"a/old", "b/healthy", "c/uncertain"}) {
+		t.Fatalf("partial initial checkpoint = %v, want old, granted and uncertain filters", checkpoint)
+	}
+	mqtt.unsubscribeErr = nil
+	mqtt.subscribeErrors = nil
+	next := newTestRegistry(t, mqtt, &mockTemporalClient{}, nil)
+	next.register("b/healthy", "workflow", "run", "healthy")
+	if err := next.reconcileBrokerSession(t.Context(), checkpoint, true); err != nil {
+		t.Fatal(err)
+	}
+	if got := mqtt.unsubscribedTopics(); !slices.Equal(got, []string{"a/old", "c/uncertain"}) {
+		t.Fatalf("restart cleanup = %v, want obsolete old and uncertain filters", got)
 	}
 }
 

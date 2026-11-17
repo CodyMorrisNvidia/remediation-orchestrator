@@ -51,9 +51,11 @@ go_library(
 go_test(
     name = "mqtt_test",
     srcs = [
+        "checkpoint_integration_test.go",
         "collector_integration_test.go",
         "config_test.go",
         "consumer_health_test.go",
+        "cutover_test.go",
         "init_test.go",
         "machine_state_test.go",
         "mocks_test.go",
@@ -73,6 +75,7 @@ go_test(
         "//sdk/signalstore",
         "//sdk/store/mockstore",
         "//sdk/temporalutil",
+        "//sdk/tenant",
         "//sdk/tenantcontext",
         "//sdk/worker",
         "//sdk/workflowexec",

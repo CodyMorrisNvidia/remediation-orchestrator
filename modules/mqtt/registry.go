@@ -299,6 +299,11 @@ func (r *topicRegistry) subscribe(ctx context.Context, topic string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	// The broker may install the filter before we receive SUBACK. Keep a
+	// cleanup hint across cancellation, timeouts and reconnects.
+	r.mu.Lock()
+	r.brokerTopics[topic] = false
+	r.mu.Unlock()
 	// A single default publish handler avoids duplicate delivery when MQTT wildcard subscriptions overlap.
 	token := r.client.Subscribe(topic, 1, nil)
 	select {
@@ -312,6 +317,13 @@ func (r *topicRegistry) subscribe(ctx context.Context, topic string) error {
 		return err
 	}
 	if err := token.Error(); err != nil {
+		if errors.Is(err, pahomqtt.ErrInvalidTopicEmptyString) || errors.Is(err, pahomqtt.ErrInvalidTopicMultilevel) {
+			r.mu.Lock()
+			delete(r.brokerTopics, topic)
+			r.mu.Unlock()
+			r.logger.Warn("MQTT subscription rejected by client", "topic", topic, "error", err)
+			return nil
+		}
 		return fmt.Errorf("mqtt subscribe to %q: %w", topic, err)
 	}
 	// Paho reports a rejected SUBACK in Result, without setting Token.Error.
@@ -328,6 +340,9 @@ func (r *topicRegistry) subscribe(ctx context.Context, topic string) error {
 		granted = code
 	}
 	if granted == 0x80 {
+		r.mu.Lock()
+		delete(r.brokerTopics, topic)
+		r.mu.Unlock()
 		r.logger.Warn("MQTT subscription rejected by broker", "topic", topic)
 		return nil
 	}

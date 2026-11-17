@@ -14,10 +14,10 @@ import (
 	pahomqtt "github.com/eclipse/paho.mqtt.golang"
 	"go.temporal.io/sdk/activity"
 
-	"github.com/dsx-ai-factory/remediation-orchestrator/modules"
 	"github.com/dsx-ai-factory/remediation-orchestrator/sdk/signalstore"
 	"github.com/dsx-ai-factory/remediation-orchestrator/sdk/ssaauth"
 	"github.com/dsx-ai-factory/remediation-orchestrator/sdk/temporalutil"
+	"github.com/dsx-ai-factory/remediation-orchestrator/sdk/tenant"
 )
 
 const connectTimeout = 8 * time.Second
@@ -102,10 +102,18 @@ func (r *Runtime) collect(ctx context.Context, previous collectorState) (collect
 	}()
 	registry.setClient(mqttClient)
 	var previousTopics []string
-	if previous.BrokerURL == cfg.BrokerURL && previous.ClientID == cfg.MQTTClientID {
+	sameSession := previous.BrokerURL == cfg.BrokerURL && previous.ClientID == cfg.MQTTClientID
+	if sameSession {
 		previousTopics = previous.Topics
 	}
 	if err := registry.reconcileBrokerSession(ctx, previousTopics, sessionPresent); err != nil {
+		// Do not replace an old session's checkpoint with a failed attempt on
+		// a different session. For the same session, include partial SUBSCRIBE
+		// hints as well as the filters carried into this attempt.
+		if sameSession || (previous.BrokerURL == "" && previous.ClientID == "") {
+			connected.Store(registry)
+			activity.RecordHeartbeat(ctx, checkpointState())
+		}
 		return collectorState{}, err
 	}
 	connected.Store(registry)
@@ -124,7 +132,7 @@ func (r *Runtime) collect(ctx context.Context, previous collectorState) (collect
 			return collectorState{}, fmt.Errorf("mqtt recipient lookup failed; reconnecting for redelivery")
 		case <-ticker.C:
 			readCtx, cancel := context.WithTimeout(ctx, signalStoreTimeout)
-			changed, readErr := modules.ConfigRefChanged(readCtx)
+			changed, readErr := tenant.ConfigRefChanged(readCtx)
 			cancel()
 			if readErr != nil {
 				return collectorState{}, readErr

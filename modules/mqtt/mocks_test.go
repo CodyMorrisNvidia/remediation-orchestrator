@@ -45,6 +45,7 @@ type mockMQTTClient struct {
 	unsubscribed       []string
 	subscribeCalls     int
 	subscribeErr       error
+	subscribeErrors    map[string]error
 	subscribeGrant     *byte
 	subscribeToken     pahomqtt.Token
 	subscribeStarted   chan struct{}
@@ -68,6 +69,9 @@ func (m *mockMQTTClient) Subscribe(topic string, qos byte, callback pahomqtt.Mes
 			close(m.subscribeStarted)
 		}
 		return m.subscribeToken
+	}
+	if err := m.subscribeErrors[topic]; err != nil {
+		return &mockToken{err: err}
 	}
 	if m.subscribeErr != nil {
 		return &mockToken{err: m.subscribeErr}

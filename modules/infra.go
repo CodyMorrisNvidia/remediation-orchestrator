@@ -54,26 +54,6 @@ type Infra struct {
 	MetadataOnly bool
 }
 
-type configRefChangeProbeKey struct{}
-
-type configRefChangeProbe func(context.Context) (bool, error)
-
-// WithConfigRefChangeProbe lets a dynamic activity check whether its selected
-// tenant config version has changed. Static modules have no probe.
-func WithConfigRefChangeProbe(ctx context.Context, probe func(context.Context) (bool, error)) context.Context {
-	return context.WithValue(ctx, configRefChangeProbeKey{}, configRefChangeProbe(probe))
-}
-
-// ConfigRefChanged returns false for static modules, whose configuration is
-// fixed for the lifetime of the worker.
-func ConfigRefChanged(ctx context.Context) (bool, error) {
-	probe, ok := ctx.Value(configRefChangeProbeKey{}).(configRefChangeProbe)
-	if !ok {
-		return false, nil
-	}
-	return probe(ctx)
-}
-
 // Maestro is the workflow-flavoured Maestro a constructor hands its module:
 // the process one under the static loader, a minimal one otherwise.
 func (infra Infra) Maestro(w worker.Worker) *core.Maestro {

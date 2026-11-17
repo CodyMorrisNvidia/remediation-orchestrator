@@ -675,7 +675,7 @@ func DynamicActivityDefinition(
 
 		ctx = secrets.WithActivityValues(ctx, build.secrets)
 		ctx = scriptrt.WithFileSourceRegistry(ctx, build.fileSources)
-		ctx = modules.WithConfigRefChangeProbe(ctx, func(readCtx context.Context) (bool, error) {
+		ctx = tenant.WithConfigRefChangeProbe(ctx, func(readCtx context.Context) (bool, error) {
 			latest, readErr := resolveSnapshot(readCtx)
 			if readErr != nil {
 				return false, readErr

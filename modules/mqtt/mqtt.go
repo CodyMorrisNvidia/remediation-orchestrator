@@ -39,7 +39,6 @@ type Module struct {
 	runtime              *Runtime
 	consumerHealthChecks metric.Int64Counter
 	collectFn            temporalutil.ExecuteActivityFunc[collectorState, collectorState]
-	registerFn           temporalutil.ExecuteActivityFunc[registerArgs, registerResult]
 	deregisterWorkflowFn temporalutil.ExecuteActivityFunc[deregisterWorkflowArgs, deregisterWorkflowResult]
 	ensureConnectedFn    temporalutil.ExecuteActivityFunc[ensureConnectedArgs, ensureConnectedResult]
 }
@@ -74,6 +73,7 @@ func (m *Module) ensureConnectedWorkflow(ctx workflow.Context) error {
 }
 
 // CleanupWorkflow preserves recorded deregistration commands during replay.
+// Older executions can call it twice; the registered activity is a no-op.
 func (m *Module) CleanupWorkflow(ctx workflow.Context) error {
 	if ctx == nil || workflow.GetVersion(ctx, cleanupVersion, workflow.DefaultVersion, 1) != workflow.DefaultVersion {
 		return nil
@@ -132,7 +132,7 @@ func (m *Module) ToStarDict(s *scriptrt.Session, _ *slog.Logger) scriptrt.StarDi
 				{Name: "event_source", Doc: "An event source for use with patterns.select()."},
 			},
 			func(_ workflow.Context, topic string) (*OnTopicEventSource, error) {
-				return &OnTopicEventSource{topic: topic, registerFn: m.registerFn}, nil
+				return &OnTopicEventSource{topic: topic}, nil
 			},
 		),
 	}
