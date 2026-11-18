@@ -32,12 +32,14 @@ type Options struct {
 // Runtime shares the core command parser and state machine with ordinary MCS
 // commands; a renderer can replace responses without reimplementing effects.
 type Runtime struct {
-	ctx     context.Context
-	cluster *mcs.ClusterState
-	handler *simcore.ClusterCommandHandler
-	options Options
-	session *scriptrt.Session
-	turn    chan struct{}
+	ctx      context.Context
+	cluster  *mcs.ClusterState
+	handler  *simcore.ClusterCommandHandler
+	options  Options
+	session  *scriptrt.Session
+	invoke   starlark.Value
+	returned starlark.Value
+	turn     chan struct{}
 
 	mu          sync.Mutex
 	routes      map[string]map[string]*route
@@ -113,15 +115,37 @@ func (r *Runtime) Load(root, script string, config *starlark.Dict) error {
 	if err != nil {
 		return err
 	}
-	modifier, cleanup := r.threadSetup(r.ctx, "mcs renderer load")
-	defer cleanup()
-	r.session, err = scriptrt.NewRuntime(slog.Default()).LoadScript(entrypoint,
-		scriptrt.WithScriptSource(source),
-		scriptrt.WithNativeLoadModules(map[string]starlark.StringDict{"mcs_runtime": HostModule(r.ctx)}),
-		scriptrt.WithLoadThreadModifiers(modifier),
-	)
+	rt := scriptrt.NewRuntime(slog.Default())
+	rt.LoadModules(scriptrt.NewModules(scriptrt.WithModule("mcs_runtime", scriptrt.ModuleFunc(
+		"MCS renderer host capabilities.", func(*scriptrt.Session, *slog.Logger) scriptrt.StarDict {
+			capture := starlark.NewBuiltin("mcs_runtime._capture", func(_ *starlark.Thread, _ *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
+				var value starlark.Value
+				if unpackErr := starlark.UnpackArgs("mcs_runtime._capture", args, kwargs, "value", &value); unpackErr != nil {
+					return nil, unpackErr
+				}
+				r.returned = value
+				return starlark.None, nil
+			})
+			return scriptrt.StarDict{
+				"host":     scriptrt.MakeStarValue("Renderer clock, decoding and uploads.", HostModule(r.ctx)["host"]),
+				"_capture": scriptrt.MakeStarValue("Preserve native callback values without JSON conversion.", capture),
+			}
+		},
+	))))
+	r.session, err = rt.LoadScript(entrypoint, scriptrt.WithScriptSource(source))
 	if err != nil {
 		return rendererError(err)
+	}
+	bridge, err := rt.LoadScript(&scriptrt.Script{Name: "mcs-callback.star", Contents: `
+def invoke(handler, arguments):
+    mcs_runtime._capture(handler(*arguments))
+`})
+	if err != nil {
+		return rendererError(err)
+	}
+	r.invoke, err = bridge.GetGlobal("invoke")
+	if err != nil {
+		return err
 	}
 	configure, err := r.session.GetGlobal("configure")
 	if err != nil {
@@ -294,7 +318,24 @@ func (r *Runtime) call(ctx context.Context, name string, function starlark.Value
 	}
 	modifier, cleanup := r.threadSetup(ctx, name)
 	defer cleanup()
-	return r.session.ExecuteValue(function, args, nil, modifier)
+	bindings := &scriptrt.Args{
+		Positional: map[string]any{"handler": function, "arguments": args},
+		Types: scriptrt.ArgTypes{
+			PositionalArgsOrder: []string{"handler", "arguments"},
+			Args: map[string]scriptrt.ArgType{
+				"handler":   {Name: "handler", Type: "any", Positional: true, Position: 0},
+				"arguments": {Name: "arguments", Type: "any", Positional: true, Position: 1},
+			},
+		},
+	}
+	r.returned = nil
+	if _, err := r.session.Execute(r.invoke, bindings, modifier); err != nil {
+		return nil, err
+	}
+	if r.returned == nil {
+		return nil, errors.New("renderer invocation did not capture a result")
+	}
+	return r.returned, nil
 }
 
 func (r *Runtime) threadSetup(ctx context.Context, name string) (scriptrt.ThreadModifier, func()) {

@@ -2080,27 +2080,3 @@ func TestThreadLocalStorageRunningWorkflow(t *testing.T) {
 		t.Errorf("RunningWorkflow() = (%q, %q, %v), want the recorded pair", script, workflowName, ok)
 	}
 }
-
-func TestExecuteValuePreservesNativeValuesAndKeywords(t *testing.T) {
-	session, err := NewRuntime(slogt.New(t)).LoadScript(&Script{
-		Name: "native.star", Contents: "def echo(value, *, suffix):\n    return (value, suffix)\n",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	function, err := session.GetGlobal("echo")
-	if err != nil {
-		t.Fatal(err)
-	}
-	input := starlark.NewDict(0)
-	value, err := session.ExecuteValue(function, starlark.Tuple{input}, []starlark.Tuple{
-		{starlark.String("suffix"), starlark.String("kept")},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	items := value.(starlark.Tuple)
-	if len(items) != 2 || items[0] != input || items[1] != starlark.String("kept") {
-		t.Fatalf("native result = %v", value)
-	}
-}

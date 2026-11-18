@@ -50,12 +50,24 @@ The ordinary shell dispatcher retains gates, cleanup, and grouped execution.
 Only matching executed primitives reach the callback. State snapshots remain
 isolated while callbacks or uploads run. Each route retains submission order;
 callbacks run serially outside the MCS state lock. Context cancellation and a
-callback timeout bound execution. See [the test API](../../cmd/maestroctl/SCRIPT_TESTS.md)
+callback timeout bound handler execution. Imports and top-level initialization
+use the SDK's ordinary loader; callback cancellation and timeouts do not interrupt
+that initialization. See [the test API](../../cmd/maestroctl/SCRIPT_TESTS.md)
 for the snapshot fields and command execution contract.
 
 ## Host capabilities
 
-Renderers can load `host` from `mcs_runtime`:
+Renderers use the SDK-configured `mcs_runtime` namespace in the entrypoint and
+imported scripts:
+
+```starlark
+host = mcs_runtime.host
+```
+
+The SDK's `load()` resolves `.star` files; `load("mcs_runtime", "host")` is not
+supported. Existing bundles using that import need the assignment above.
+
+The host provides:
 
 - `host.now()` returns a UTC RFC3339 timestamp.
 - `host.decode_base64(text, default=...)` decodes a base64 string. An invalid

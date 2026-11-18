@@ -21,8 +21,7 @@ type dependencyScriptLoader struct {
 	dependencyScripts map[string]*Script
 
 	// Used for non-workflow sessions (HTTP, tests) to fetch scripts on-demand.
-	source        ScriptSource
-	nativeModules map[string]starlark.StringDict
+	source ScriptSource
 
 	// cache and stack are mutated during Load() and must be accessed under mu.
 	cache map[string]starlark.StringDict
@@ -37,9 +36,6 @@ func newDependencyScriptLoader() *dependencyScriptLoader {
 
 func (sl *dependencyScriptLoader) Load(s *Session, thread *starlark.Thread, scriptName string) (starlark.StringDict, error) {
 	scriptName = strings.TrimSpace(scriptName)
-	if globals, ok := sl.nativeModules[scriptName]; ok {
-		return globals, nil
-	}
 	if err := validateLoadScriptName(scriptName); err != nil {
 		return nil, fmt.Errorf("%w %q: %w", ErrInvalidLoadScriptName, scriptName, err)
 	}
@@ -83,7 +79,6 @@ func (sl *dependencyScriptLoader) Load(s *Session, thread *starlark.Thread, scri
 		metadataValidation:       s.metadataValidation,
 		wctx:                     s.wctx,
 		depScriptLoader:          sl,
-		loadThreadModifiers:      s.loadThreadModifiers,
 	}
 
 	if loadedSession.InWorkflow() {
