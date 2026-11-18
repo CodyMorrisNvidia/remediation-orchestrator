@@ -508,7 +508,7 @@ func checkExampleResumeAfterValidation(h exampleHistory, hostname string) error 
 	return nil
 }
 
-func assertNoResume(t *testing.T, h exampleHistory) {
+func assertNoReturnToService(t *testing.T, h exampleHistory) {
 	t.Helper()
 	for _, run := range append([]exampleRunHistory{h.Root}, h.Descendants...) {
 		ids, err := resumeSchedules(run)
@@ -518,12 +518,6 @@ func assertNoResume(t *testing.T, h exampleHistory) {
 		if len(ids) != 0 {
 			t.Errorf("run %s scheduled RESUME at %v", runKey(run), ids)
 		}
-	}
-}
-
-func assertNoResolution(t *testing.T, h exampleHistory) {
-	t.Helper()
-	for _, run := range append([]exampleRunHistory{h.Root}, h.Descendants...) {
 		for _, activity := range recordedActivities(run) {
 			value, success, err := requestWrite(activity, exampleHost)
 			if err != nil {

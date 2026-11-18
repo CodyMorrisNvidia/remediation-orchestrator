@@ -92,15 +92,6 @@ func newRemediationFixture(t *testing.T, options fixtureOptions) *remediationFix
 		t.Fatal(err)
 	}
 	f := &remediationFixture{slurm: ms, bcm: &bcmObserver{BCMSimulator: bcm, target: node.UUID, reject: options.rejectPowerOn}, llm: &exampleLLM{turns: options.turns}}
-	llmAddress, closeLLM, err := testenv.StartHTTP(ctx, f.llm)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		if closeErr := closeLLM(); closeErr != nil {
-			t.Error(closeErr)
-		}
-	})
 	configPath, err := runfiles.Rlocation(exampleConfigPath)
 	if err != nil {
 		t.Fatal(err)
@@ -125,9 +116,11 @@ func newRemediationFixture(t *testing.T, options fixtureOptions) *remediationFix
 	f.env, err = testenv.New(ctx, slogt.New(t), testenv.Config{
 		TestName: t.Name(), TempDir: t.TempDir(), PostgreSQL: postgres, Timeout: 5 * time.Minute,
 		RawTOMLConfig: string(config), Scripts: scripts,
-		Simulators: map[string]testenv.Simulator{"bcm": testenv.HTTPSimulator{Handler: f.bcm}},
+		Simulators: map[string]testenv.Simulator{
+			"bcm": testenv.HTTPSimulator{Handler: f.bcm},
+			"llm": testenv.HTTPSimulator{Handler: f.llm},
+		},
 		ModuleConfigs: map[string]string{
-			"llm":          fmt.Sprintf("base_url = %q\napi_key = 'local-test'\ndefault_model = 'test-model'\n", "http://"+llmAddress),
 			"ssh":          fmt.Sprintf("user = 'root'\npassword = 'minislurm'\ngroup_name = 'root'\nallow_insecure_host_key = true\nknown_hosts_file = ''\ndefault_port = '%d'\n", ms.HostSSHPort),
 			"noderegistry": "enable_atomic_sync = true",
 		},
@@ -167,16 +160,13 @@ func newRemediationFixture(t *testing.T, options fixtureOptions) *remediationFix
 
 func (f *remediationFixture) runSchedule(t *testing.T, id string) {
 	t.Helper()
-	run, err := temporaltest.TriggerScheduledWorkflow(f.env.Context(), f.env.TemporalService.GetClient(), id, client.ScheduleTriggerOptions{Overlap: enums.SCHEDULE_OVERLAP_POLICY_BUFFER_ONE})
-	if err != nil {
-		t.Fatal(err)
-	}
+	run := temporaltest.TriggerScheduledWorkflowRun(t, f.env.Context(), f.env.TemporalService.GetClient(), id)
 	if err := run.Get(f.env.Context(), nil); err != nil {
 		t.Fatal(err)
 	}
 }
 
-func (f *remediationFixture) syncSlurm(t *testing.T) nodeSnapshot {
+func (f *remediationFixture) syncSlurm(t *testing.T) {
 	t.Helper()
 	f.runSchedule(t, slurm.SyncSlurmDBScheduleID)
 	var states []string
@@ -189,7 +179,6 @@ func (f *remediationFixture) syncSlurm(t *testing.T) nodeSnapshot {
 	if stale || !sameStates(states, actual.States) {
 		t.Fatalf("Slurm cache = %v stale=%v; controller = %v", states, stale, actual.States)
 	}
-	return actual
 }
 
 func (f *remediationFixture) start(t *testing.T, script, function string, args map[string]any) client.WorkflowRun {
@@ -201,12 +190,11 @@ func (f *remediationFixture) start(t *testing.T, script, function string, args m
 	return run
 }
 
-func (f *remediationFixture) submit(t *testing.T) client.WorkflowRun {
+func (f *remediationFixture) submit(t *testing.T) {
 	t.Helper()
 	run := f.start(t, "example_entrypoint.star", "request_remediation", map[string]any{"hostname": exampleHost, "summary": exampleSummary})
 	f.await(t, run)
 	f.assertDrained(t)
-	return run
 }
 
 func (f *remediationFixture) remediate(t *testing.T) client.WorkflowRun {

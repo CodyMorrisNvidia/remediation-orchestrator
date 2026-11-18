@@ -33,6 +33,10 @@ type exampleLLM struct {
 	problems []string
 }
 
+func (s *exampleLLM) AdditionalModuleConfig(address string) (string, string) {
+	return "llm", fmt.Sprintf("base_url = %q\napi_key = 'local-test'\ndefault_model = 'test-model'\n", "http://"+address)
+}
+
 func repairTurns(success bool) []llmTurn {
 	choice, message, result := "RETURN_TO_SERVICE", "Repair succeeded; validate the node.", "success: True"
 	if !success {

@@ -41,8 +41,7 @@ func TestExampleRemediationSuccess(t *testing.T) {
 		run := f.remediate(t)
 		f.await(t, run)
 		history := f.history(t, run)
-		assertNoResume(t, history)
-		assertNoResolution(t, history)
+		assertNoReturnToService(t, history)
 		if len(history.Descendants) != 0 {
 			t.Fatal("resolved request launched another child workflow")
 		}
@@ -135,8 +134,7 @@ func TestExampleRemediationRejectedPowerOn(t *testing.T) {
 	f.assertPowerCalls(t, 1, http.StatusBadRequest)
 	f.assertBCM(t, "DOWN")
 	f.assertDrained(t)
-	assertNoResume(t, f.history(t, run))
-	assertNoResolution(t, f.history(t, run))
+	assertNoReturnToService(t, f.history(t, run))
 }
 
 func TestExampleRemediationFailedValidation(t *testing.T) {
@@ -154,15 +152,7 @@ func TestExampleRemediationFailedValidation(t *testing.T) {
 	})
 	for _, failure := range []string{"bcm_down_after_successful_action", "slurm_allocated_after_successful_action"} {
 		t.Run(failure, func(t *testing.T) {
-			gate := newValidationGate("slurm/get_node_by_key", false)
-			t.Cleanup(gate.release)
-			f := newRemediationFixture(t, fixtureOptions{turns: repairTurns(true), hook: gate.hook})
-			f.submit(t)
-			run := f.remediate(t)
-			gate.wait(t, run)
-			if err := checkRecordedRepair(f.history(t, run), exampleHost); err != nil {
-				t.Fatal(err)
-			}
+			f, gate, run := startAtValidation(t, "slurm/get_node_by_key", false)
 			var job *heldWork
 			wantStates, wantBCM := []string{"IDLE", "DRAIN"}, "DOWN"
 			if failure == "bcm_down_after_successful_action" {
@@ -217,17 +207,9 @@ func (f *remediationFixture) assertResolved(t *testing.T) {
 	t.Helper()
 	request := f.request(t)
 	assertRequestFields(t, request, map[string]any{"status": "resolved", "agent_choice": "RETURN_TO_SERVICE", "remediation_applied": true, "validated": true, "validated_bcm_status": "UP"})
-	var states []string
-	values, ok := request["validated_slurm_states"].([]any)
+	states, ok := valueStates(request["validated_slurm_states"])
 	if !ok {
 		t.Fatalf("validation states missing or malformed: %v", request)
-	}
-	for _, value := range values {
-		state, ok := value.(string)
-		if !ok {
-			t.Fatalf("invalid state %v", value)
-		}
-		states = append(states, state)
 	}
 	if !sameStates(states, []string{"IDLE", "DRAIN"}) {
 		t.Errorf("validated states = %v", states)
@@ -257,7 +239,7 @@ func (f *remediationFixture) assertNoRepairOrResume(t *testing.T, run client.Wor
 		t.Errorf("unsafe request invoked LLM %d times", count)
 	}
 	history := f.history(t, run)
-	assertNoResume(t, history)
+	assertNoReturnToService(t, history)
 	if len(history.Descendants) != 0 {
 		t.Errorf("unsafe request launched %d child workflows", len(history.Descendants))
 	}
@@ -270,6 +252,5 @@ func (f *remediationFixture) assertValidationRejected(t *testing.T, run client.W
 	assertAbsent(t, request, "validated", "validated_slurm_states", "validated_bcm_status")
 	f.assertDrained(t)
 	history := f.history(t, run)
-	assertNoResume(t, history)
-	assertNoResolution(t, history)
+	assertNoReturnToService(t, history)
 }

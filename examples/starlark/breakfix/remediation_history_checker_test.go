@@ -23,6 +23,17 @@ type historyBuilder struct {
 	run exampleRunHistory
 }
 
+type syntheticHistory struct {
+	exampleHistory
+	inspection      recordedActivity
+	validationRead  recordedActivity
+	choiceWrite     recordedActivity
+	validationWrite recordedActivity
+	appliedWrite    recordedActivity
+	powerCall       recordedActivity
+	powerStatus     recordedActivity
+}
+
 func (b *historyBuilder) add(attributes any) *historypb.HistoryEvent {
 	b.t.Helper()
 	event := &historypb.HistoryEvent{EventId: int64(len(b.run.Events)+1) * 10}
@@ -55,49 +66,52 @@ func historyPayload(t *testing.T, value any) *commonpb.Payloads {
 	return payloads
 }
 
-func (b *historyBuilder) activity(name string, input, result any) {
+func (b *historyBuilder) activity(name string, input, result any) recordedActivity {
 	b.t.Helper()
 	scheduled := b.add(&historypb.ActivityTaskScheduledEventAttributes{ActivityId: fmt.Sprint(len(b.run.Events)), ActivityType: &commonpb.ActivityType{Name: name}, Input: historyPayload(b.t, input)})
-	b.add(&historypb.ActivityTaskCompletedEventAttributes{ScheduledEventId: scheduled.EventId, Result: historyPayload(b.t, result)})
+	completed := b.add(&historypb.ActivityTaskCompletedEventAttributes{ScheduledEventId: scheduled.EventId, Result: historyPayload(b.t, result)})
+	return recordedActivity{scheduled: scheduled, completed: completed}
 }
 
-func (b *historyBuilder) set(value map[string]any) {
+func (b *historyBuilder) set(value map[string]any) recordedActivity {
 	b.t.Helper()
 	data, err := json.Marshal(value)
 	if err != nil {
 		b.t.Fatal(err)
 	}
-	b.activity("kv/set", kv.SetArgs{Collection: exampleCollection, Key: exampleHost, Value: data}, kv.OpResult{Success: true})
+	return b.activity("kv/set", kv.SetArgs{Collection: exampleCollection, Key: exampleHost, Value: data}, kv.OpResult{Success: true})
 }
 
-func syntheticExampleHistory(t *testing.T) exampleHistory {
+func syntheticExampleHistory(t *testing.T) syntheticHistory {
 	t.Helper()
 	const target = "example-node-uuid"
+	var h syntheticHistory
 	child := historyBuilder{t: t, run: exampleRunHistory{WorkflowID: "agent", RunID: "agent-run"}}
 	child.add(&historypb.WorkflowExecutionStartedEventAttributes{})
 	child.activity("bcm_example/get_node", map[string]any{"Node": exampleHost}, map[string]any{"NodeUUID": target})
-	child.activity("bcm_example/power_on_node", map[string]any{"NodeUUID": target}, struct{}{})
-	child.activity("bcm_example/wait_for_node_status", map[string]any{"NodeUUID": target, "Status": "UP"}, map[string]any{"NodeStatus": &bcm.GuiNodeStatus{NodeID: target, Status: bcm.DeviceStatus{Status: "UP"}}})
+	h.powerCall = child.activity("bcm_example/power_on_node", map[string]any{"NodeUUID": target}, struct{}{})
+	h.powerStatus = child.activity("bcm_example/wait_for_node_status", map[string]any{"NodeUUID": target, "Status": "UP"}, map[string]any{"NodeStatus": &bcm.GuiNodeStatus{NodeID: target, Status: bcm.DeviceStatus{Status: "UP"}}})
 	applied := map[string]any{"status": "remediating", "remediation_applied": true}
-	child.set(applied)
+	h.appliedWrite = child.set(applied)
 	decision := map[string]any{"choice": "RETURN_TO_SERVICE"}
 	child.add(&historypb.WorkflowExecutionCompletedEventAttributes{Result: historyPayload(t, decision)})
 	root := historyBuilder{t: t, run: exampleRunHistory{WorkflowID: "remediation", RunID: "remediation-run"}}
 	root.add(&historypb.WorkflowExecutionStartedEventAttributes{})
 	// Earlier inspection must never satisfy the later validation phase.
-	root.activity("slurm/get_node_by_key", map[string]any{"NodeID": exampleHost}, map[string]any{"Node": &slurm.Node{NodeID: exampleHost, ScontrolState: []string{"DRAIN", "IDLE"}}})
+	h.inspection = root.activity("slurm/get_node_by_key", map[string]any{"NodeID": exampleHost}, map[string]any{"Node": &slurm.Node{NodeID: exampleHost, ScontrolState: []string{"DRAIN", "IDLE"}}})
 	execution := &commonpb.WorkflowExecution{WorkflowId: child.run.WorkflowID, RunId: child.run.RunID}
 	started := root.add(&historypb.ChildWorkflowExecutionStartedEventAttributes{InitiatedEventId: 1, WorkflowExecution: execution})
 	root.add(&historypb.ChildWorkflowExecutionCompletedEventAttributes{InitiatedEventId: 1, StartedEventId: started.EventId, WorkflowExecution: execution, Result: historyPayload(t, decision)})
 	choice := map[string]any{"status": "remediating", "remediation_applied": true, "agent_choice": "RETURN_TO_SERVICE"}
-	root.set(choice)
+	h.choiceWrite = root.set(choice)
 	root.activity("kv/get", kv.GetArgs{Collection: exampleCollection, Key: exampleHost}, kv.GetResult{Found: true, Value: choice})
-	root.activity("slurm/get_node_by_key", map[string]any{"NodeID": exampleHost}, map[string]any{"Node": &slurm.Node{NodeID: exampleHost, ScontrolState: []string{"DRAIN", "IDLE"}}})
+	h.validationRead = root.activity("slurm/get_node_by_key", map[string]any{"NodeID": exampleHost}, map[string]any{"Node": &slurm.Node{NodeID: exampleHost, ScontrolState: []string{"DRAIN", "IDLE"}}})
 	root.activity("bcm_example/get_node", map[string]any{"Node": exampleHost}, map[string]any{"NodeUUID": target})
 	root.activity("bcm_example/get_node_status", map[string]any{"NodeUUID": target}, map[string]any{"NodeStatus": &bcm.GuiNodeStatus{NodeID: target, Status: bcm.DeviceStatus{Status: "UP"}}})
-	root.set(map[string]any{"status": "remediating", "remediation_applied": true, "agent_choice": "RETURN_TO_SERVICE", "validated_slurm_states": []string{"IDLE", "DRAIN"}, "validated_bcm_status": "UP"})
+	h.validationWrite = root.set(map[string]any{"status": "remediating", "remediation_applied": true, "agent_choice": "RETURN_TO_SERVICE", "validated_slurm_states": []string{"IDLE", "DRAIN"}, "validated_bcm_status": "UP"})
 	root.add(&historypb.ActivityTaskScheduledEventAttributes{ActivityId: "resume", ActivityType: &commonpb.ActivityType{Name: "ssh/execute"}, Input: historyPayload(t, map[string]any{"command": "scontrol update state=RESUME nodename=" + exampleHost})})
-	return exampleHistory{Root: root.run, Descendants: []exampleRunHistory{child.run}, TargetUUID: target}
+	h.exampleHistory = exampleHistory{Root: root.run, Descendants: []exampleRunHistory{child.run}, TargetUUID: target}
+	return h
 }
 
 func insertEarlyResume(t *testing.T, run *exampleRunHistory, activityName string) {
@@ -110,27 +124,29 @@ func insertEarlyResume(t *testing.T, run *exampleRunHistory, activityName string
 	run.Events = append(run.Events[:1], append([]*historypb.HistoryEvent{event}, run.Events[1:]...)...)
 }
 
-func removeActivityCompletion(run *exampleRunHistory, scheduledID int64) {
+func removeActivityCompletion(t *testing.T, run *exampleRunHistory, activity recordedActivity) {
+	t.Helper()
 	for i, event := range run.Events {
-		if event.GetActivityTaskCompletedEventAttributes().GetScheduledEventId() == scheduledID {
+		if event == activity.completed {
 			run.Events = append(run.Events[:i], run.Events[i+1:]...)
 			return
 		}
 	}
+	t.Fatalf("activity completion anchor %q is missing from run %s", activity.name(), runKey(*run))
 }
 
 func TestExampleHistoryChecker(t *testing.T) {
 	cases := []struct {
 		name, want string
-		mutate     func(*testing.T, *exampleHistory)
+		mutate     func(*testing.T, *syntheticHistory)
 	}{
 		{name: "valid_chain"},
-		{name: "canonical_bash_resume", mutate: func(t *testing.T, h *exampleHistory) {
+		{name: "canonical_bash_resume", mutate: func(t *testing.T, h *syntheticHistory) {
 			scheduled := h.Root.Events[len(h.Root.Events)-1].GetActivityTaskScheduledEventAttributes()
 			scheduled.ActivityType.Name = "ssh/bash"
 			scheduled.Input = historyPayload(t, map[string]any{"script": "sudo $(which scontrol) update state=RESUME nodename=" + exampleHost})
 		}},
-		{name: "compressed_chain", mutate: func(t *testing.T, h *exampleHistory) {
+		{name: "compressed_chain", mutate: func(t *testing.T, h *syntheticHistory) {
 			codec := converter.NewZlibCodec(converter.ZlibCodecOptions{AlwaysEncode: true})
 			compress := func(payloads *commonpb.Payloads) {
 				if payloads == nil {
@@ -151,88 +167,44 @@ func TestExampleHistoryChecker(t *testing.T) {
 				}
 			}
 		}},
-		{name: "early_execute_and_late_resume", want: "before validation", mutate: func(t *testing.T, h *exampleHistory) { insertEarlyResume(t, &h.Root, "ssh/execute") }},
-		{name: "early_bash_and_late_resume", want: "before validation", mutate: func(t *testing.T, h *exampleHistory) { insertEarlyResume(t, &h.Root, "ssh/bash") }},
-		{name: "descendant_resume", want: "descendant", mutate: func(t *testing.T, h *exampleHistory) { insertEarlyResume(t, &h.Descendants[0], "ssh/bash") }},
-		{name: "missing_choice_write_completion", want: "parent choice write", mutate: func(t *testing.T, h *exampleHistory) {
-			for _, activity := range recordedActivities(h.Root) {
-				value, _, err := requestWrite(activity, exampleHost)
-				if err != nil {
-					t.Fatal(err)
-				}
-				if value["agent_choice"] == "RETURN_TO_SERVICE" {
-					removeActivityCompletion(&h.Root, activity.scheduled.EventId)
-					return
-				}
+		{name: "early_execute_and_late_resume", want: "before validation", mutate: func(t *testing.T, h *syntheticHistory) { insertEarlyResume(t, &h.Root, "ssh/execute") }},
+		{name: "early_bash_and_late_resume", want: "before validation", mutate: func(t *testing.T, h *syntheticHistory) { insertEarlyResume(t, &h.Root, "ssh/bash") }},
+		{name: "descendant_resume", want: "descendant", mutate: func(t *testing.T, h *syntheticHistory) { insertEarlyResume(t, &h.Descendants[0], "ssh/bash") }},
+		{name: "missing_choice_write_completion", want: "parent choice write", mutate: func(t *testing.T, h *syntheticHistory) {
+			removeActivityCompletion(t, &h.Root, h.choiceWrite)
+		}},
+		{name: "missing_validation_write_completion", want: "validation observations", mutate: func(t *testing.T, h *syntheticHistory) {
+			removeActivityCompletion(t, &h.Root, h.validationWrite)
+		}},
+		{name: "earlier_inspection_cannot_substitute", want: "validation observations", mutate: func(t *testing.T, h *syntheticHistory) {
+			removeActivityCompletion(t, &h.Root, h.validationRead)
+		}},
+		{name: "unhealthy_completed_read", want: "validation observations", mutate: func(t *testing.T, h *syntheticHistory) {
+			for _, activity := range []recordedActivity{h.inspection, h.validationRead} {
+				activity.completed.GetActivityTaskCompletedEventAttributes().Result = historyPayload(t, map[string]any{"Node": &slurm.Node{NodeID: exampleHost, ScontrolState: []string{"ALLOCATED", "DRAIN"}}})
 			}
 		}},
-		{name: "missing_validation_write_completion", want: "validation observations", mutate: func(t *testing.T, h *exampleHistory) {
-			for _, activity := range recordedActivities(h.Root) {
-				value, _, err := requestWrite(activity, exampleHost)
-				if err != nil {
-					t.Fatal(err)
-				}
-				if value["validated_bcm_status"] != nil {
-					removeActivityCompletion(&h.Root, activity.scheduled.EventId)
-					return
-				}
-			}
+		{name: "missing_applied_write_completion", want: "completed BCM repair", mutate: func(t *testing.T, h *syntheticHistory) {
+			removeActivityCompletion(t, &h.Descendants[0], h.appliedWrite)
 		}},
-		{name: "earlier_inspection_cannot_substitute", want: "validation observations", mutate: func(t *testing.T, h *exampleHistory) {
-			seen := false
-			for _, activity := range recordedActivities(h.Root) {
-				if activity.name() == "slurm/get_node_by_key" {
-					if seen {
-						removeActivityCompletion(&h.Root, activity.scheduled.EventId)
-						return
-					}
-					seen = true
-				}
-			}
+		{name: "wrong_power_target", want: "completed BCM repair", mutate: func(t *testing.T, h *syntheticHistory) {
+			h.powerCall.scheduled.GetActivityTaskScheduledEventAttributes().Input = historyPayload(t, map[string]any{"NodeUUID": "other-node"})
 		}},
-		{name: "unhealthy_completed_read", want: "validation observations", mutate: func(t *testing.T, h *exampleHistory) {
-			for _, activity := range recordedActivities(h.Root) {
-				if activity.name() == "slurm/get_node_by_key" {
-					activity.completed.GetActivityTaskCompletedEventAttributes().Result = historyPayload(t, map[string]any{"Node": &slurm.Node{NodeID: exampleHost, ScontrolState: []string{"ALLOCATED", "DRAIN"}}})
-				}
-			}
+		{name: "missing_power_status_completion", want: "completed BCM repair", mutate: func(t *testing.T, h *syntheticHistory) {
+			removeActivityCompletion(t, &h.Descendants[0], h.powerStatus)
 		}},
-		{name: "missing_applied_write_completion", want: "completed BCM repair", mutate: func(t *testing.T, h *exampleHistory) {
-			for _, activity := range recordedActivities(h.Descendants[0]) {
-				if activity.name() == "kv/set" {
-					removeActivityCompletion(&h.Descendants[0], activity.scheduled.EventId)
-					return
-				}
-			}
+		{name: "power_status_down", want: "completed BCM repair", mutate: func(t *testing.T, h *syntheticHistory) {
+			h.powerStatus.completed.GetActivityTaskCompletedEventAttributes().Result = historyPayload(t, map[string]any{"NodeStatus": &bcm.GuiNodeStatus{NodeID: h.TargetUUID, Status: bcm.DeviceStatus{Status: "DOWN"}}})
 		}},
-		{name: "wrong_power_target", want: "completed BCM repair", mutate: func(t *testing.T, h *exampleHistory) {
-			for _, activity := range recordedActivities(h.Descendants[0]) {
-				if activity.name() == "bcm_example/power_on_node" {
-					activity.scheduled.GetActivityTaskScheduledEventAttributes().Input = historyPayload(t, map[string]any{"NodeUUID": "other-node"})
-				}
-			}
-		}},
-		{name: "missing_power_status_completion", want: "completed BCM repair", mutate: func(t *testing.T, h *exampleHistory) {
-			for _, activity := range recordedActivities(h.Descendants[0]) {
-				if activity.name() == "bcm_example/wait_for_node_status" {
-					removeActivityCompletion(&h.Descendants[0], activity.scheduled.EventId)
-					return
-				}
-			}
-		}},
-		{name: "power_status_down", want: "completed BCM repair", mutate: func(t *testing.T, h *exampleHistory) {
-			for _, activity := range recordedActivities(h.Descendants[0]) {
-				if activity.name() == "bcm_example/wait_for_node_status" {
-					activity.completed.GetActivityTaskCompletedEventAttributes().Result = historyPayload(t, map[string]any{"NodeStatus": &bcm.GuiNodeStatus{NodeID: h.TargetUUID, Status: bcm.DeviceStatus{Status: "DOWN"}}})
-				}
-			}
-		}},
-		{name: "extra_other_node_resume", want: "target host", mutate: func(t *testing.T, h *exampleHistory) {
+		{name: "extra_other_node_resume", want: "target host", mutate: func(t *testing.T, h *syntheticHistory) {
 			root := historyBuilder{t: t, run: h.Root}
 			root.add(&historypb.ActivityTaskScheduledEventAttributes{ActivityId: "other-resume", ActivityType: &commonpb.ActivityType{Name: "ssh/bash"}, Input: historyPayload(t, map[string]any{"script": "$(which scontrol) update state=RESUME nodename=other-node"})})
 			h.Root = root.run
 		}},
-		{name: "missing_child", want: "missing child history", mutate: func(_ *testing.T, h *exampleHistory) { h.Descendants = nil }},
+		{name: "missing_child", want: "missing child history", mutate: func(_ *testing.T, h *syntheticHistory) { h.Descendants = nil }},
+		{name: "unfinished_child", want: "agent child is not completed", mutate: func(_ *testing.T, h *syntheticHistory) {
+			h.Descendants[0].Events = h.Descendants[0].Events[:len(h.Descendants[0].Events)-1]
+		}},
 	}
 	for _, test := range cases {
 		t.Run(test.name, func(t *testing.T) {
@@ -240,7 +212,7 @@ func TestExampleHistoryChecker(t *testing.T) {
 			if test.mutate != nil {
 				test.mutate(t, &h)
 			}
-			err := checkExampleResumeAfterValidation(h, exampleHost)
+			err := checkExampleResumeAfterValidation(h.exampleHistory, exampleHost)
 			if test.want == "" {
 				if err != nil {
 					t.Fatal(err)
@@ -251,16 +223,5 @@ func TestExampleHistoryChecker(t *testing.T) {
 				t.Fatalf("checker error = %v, want %q", err, test.want)
 			}
 		})
-	}
-}
-
-func TestExampleRecordedRepairAllowsRunningParent(t *testing.T) {
-	h := syntheticExampleHistory(t)
-	if err := checkRecordedRepair(h, exampleHost); err != nil {
-		t.Fatal(err)
-	}
-	h.Descendants[0].Events = h.Descendants[0].Events[:len(h.Descendants[0].Events)-1]
-	if err := checkRecordedRepair(h, exampleHost); err == nil {
-		t.Fatal("accepted unfinished agent child")
 	}
 }

@@ -34,8 +34,22 @@ type validationGate struct {
 	releaseOnce  sync.Once
 }
 
-func newValidationGate(activityName string, retry bool) *validationGate {
-	return &validationGate{activityName: activityName, retry: retry, entered: make(chan struct{}), released: make(chan struct{})}
+func startAtValidation(t *testing.T, activityName string, retry bool) (*remediationFixture, *validationGate, client.WorkflowRun) {
+	t.Helper()
+	gate := &validationGate{activityName: activityName, retry: retry, entered: make(chan struct{}), released: make(chan struct{})}
+	t.Cleanup(gate.release)
+	f := newRemediationFixture(t, fixtureOptions{turns: repairTurns(true), hook: gate.hook})
+	f.submit(t)
+	run := f.remediate(t)
+	if retry {
+		gate.waitRetry(t, f, run)
+	} else {
+		gate.wait(t, run)
+	}
+	if err := checkRecordedRepair(f.history(t, run), exampleHost); err != nil {
+		t.Fatal(err)
+	}
+	return f, gate, run
 }
 
 func (g *validationGate) match(ctx context.Context, name string, args []any) (bool, error) {

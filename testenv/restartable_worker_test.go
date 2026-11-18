@@ -60,52 +60,7 @@ func (w *replacementWorkerSpy) Stop() {
 	}
 }
 
-func TestRestartableWorkerPreservesRegistrationOrder(t *testing.T) {
-	var generations []*replacementWorkerSpy
-	w := newRestartableWorker(func() worker.Worker {
-		generation := newReplacementWorkerSpy()
-		generations = append(generations, generation)
-		return generation
-	})
-	w.RegisterWorkflow("first", 1)
-	w.RegisterDynamicActivity(2)
-	w.RegisterActivity("third", 3)
-	w.RegisterDynamicWorkflow(4)
-	w.RegisterActivity("last", 5)
-	shutdown, err := w.Start()
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(shutdown)
-	if err := w.restart(); err != nil {
-		t.Fatal(err)
-	}
-	want := []string{"workflow:first:1", "dynamic-activity:2", "activity:third:3", "dynamic-workflow:4", "activity:last:5"}
-	if len(generations) != 2 || generations[0] == generations[1] {
-		t.Fatalf("replacement did not construct a fresh worker: %v", generations)
-	}
-	for i, generation := range generations {
-		if !slices.Equal(generation.registrations, want) {
-			t.Errorf("generation %d registrations = %v, want %v", i, generation.registrations, want)
-		}
-		if generation.starts != 1 {
-			t.Errorf("generation %d starts = %d, want 1", i, generation.starts)
-		}
-	}
-	if generations[0].stops != 1 || generations[1].stops != 0 {
-		t.Fatalf("replacement stops = [%d, %d], want [1, 0]", generations[0].stops, generations[1].stops)
-	}
-	if w.TaskQueue() != "mock-task-queue" {
-		t.Fatalf("task queue changed: %s", w.TaskQueue())
-	}
-	shutdown()
-	w.Stop()
-	if generations[1].stops != 1 {
-		t.Fatalf("stable shutdown stopped replacement %d times, want 1", generations[1].stops)
-	}
-}
-
-func TestEnvironmentRestartFailureRemainsClosableAndRetryable(t *testing.T) {
+func TestEnvironmentWorkerReplacementLifecycle(t *testing.T) {
 	startErr := errors.New("replacement start failed")
 	first, failed, recovered := newReplacementWorkerSpy(), newReplacementWorkerSpy(), newReplacementWorkerSpy()
 	failed.startErr = startErr
@@ -116,6 +71,11 @@ func TestEnvironmentRestartFailureRemainsClosableAndRetryable(t *testing.T) {
 		next++
 		return generation
 	})
+	w.RegisterWorkflow("first", 1)
+	w.RegisterDynamicActivity(2)
+	w.RegisterActivity("third", 3)
+	w.RegisterDynamicWorkflow(4)
+	w.RegisterActivity("last", 5)
 	shutdown, err := w.Start()
 	if err != nil {
 		t.Fatal(err)
@@ -142,9 +102,33 @@ func TestEnvironmentRestartFailureRemainsClosableAndRetryable(t *testing.T) {
 	if env.TemporalWorker != w {
 		t.Fatal("restart replaced the stable worker interface")
 	}
+	want := []string{"workflow:first:1", "dynamic-activity:2", "activity:third:3", "dynamic-workflow:4", "activity:last:5"}
+	for i, generation := range generations {
+		if !slices.Equal(generation.registrations, want) {
+			t.Errorf("generation %d registrations = %v, want %v", i, generation.registrations, want)
+		}
+		if generation.starts != 1 {
+			t.Errorf("generation %d starts = %d, want 1", i, generation.starts)
+		}
+	}
+	if w.TaskQueue() != "mock-task-queue" {
+		t.Fatalf("task queue changed: %s", w.TaskQueue())
+	}
+	cancel()
+	if err := env.RestartTemporalWorker(); !errors.Is(err, context.Canceled) {
+		t.Fatalf("restart error = %v, want context.Canceled", err)
+	}
+	if next != 3 {
+		t.Fatalf("canceled environment created a generation: %d", next)
+	}
+	if recovered.stops != 0 {
+		t.Fatalf("recovered worker stopped before cleanup: %d", recovered.stops)
+	}
 	if err := env.Close(); err != nil {
 		t.Fatal(err)
 	}
+	shutdown()
+	w.Stop()
 	if first.stops != 1 || failed.stops != 1 || recovered.stops != 1 {
 		t.Fatalf("cleanup stops = [%d, %d, %d], want [1, 1, 1]", first.stops, failed.stops, recovered.stops)
 	}
@@ -173,24 +157,6 @@ func TestRestartableWorkerFailedInitialStartStopsOnlyOnce(t *testing.T) {
 func TestEnvironmentRestartRequiresInitializedWorker(t *testing.T) {
 	if err := (&Environment{}).RestartTemporalWorker(); err == nil {
 		t.Fatal("restart without a worker succeeded")
-	}
-}
-
-func TestEnvironmentRestartRejectsCanceledContext(t *testing.T) {
-	generation := newReplacementWorkerSpy()
-	created := 0
-	w := newRestartableWorker(func() worker.Worker {
-		created++
-		return generation
-	})
-	ctx, cancel := context.WithCancel(t.Context())
-	cancel()
-	env := &Environment{ctx: ctx, cancel: cancel, TemporalWorker: w, restartableWorker: w}
-	if err := env.RestartTemporalWorker(); !errors.Is(err, context.Canceled) {
-		t.Fatalf("restart error = %v, want context.Canceled", err)
-	}
-	if created != 1 {
-		t.Fatalf("canceled environment created %d workers, want 1", created)
 	}
 }
 

@@ -55,6 +55,7 @@ jobs:
         id: policy
         shell: bash
         env:
+          EVENT_NAME: ${{ github.event_name }}
           REF: ${{ github.ref }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
           USE_CACHE: ${{ github.event_name != 'workflow_dispatch' || inputs['use-cache'] }}
@@ -67,8 +68,8 @@ jobs:
           if [[ "${USE_CACHE}" == true ]]; then
             cache_from="type=gha,version=2,scope=minislurm-linux-amd64"
             if [[ "${REF}" == "${default_ref}" &&
-                  ( "${{ github.event_name }}" == push || "${{ github.event_name }}" == schedule ||
-                    "${{ github.event_name }}" == workflow_dispatch ) ]]; then
+                  ( "${EVENT_NAME}" == push || "${EVENT_NAME}" == schedule ||
+                    "${EVENT_NAME}" == workflow_dispatch ) ]]; then
               cache_to="type=gha,version=2,mode=max,scope=minislurm-linux-amd64"
             fi
           fi

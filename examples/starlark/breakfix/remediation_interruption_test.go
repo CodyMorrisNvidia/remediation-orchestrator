@@ -19,15 +19,7 @@ import (
 )
 
 func TestExampleRemediationCancellationBeforeResume(t *testing.T) {
-	gate := newValidationGate("bcm_example/get_node_status", false)
-	t.Cleanup(gate.release)
-	f := newRemediationFixture(t, fixtureOptions{turns: repairTurns(true), hook: gate.hook})
-	f.submit(t)
-	run := f.remediate(t)
-	gate.wait(t, run)
-	if err := checkRecordedRepair(f.history(t, run), exampleHost); err != nil {
-		t.Fatal(err)
-	}
+	f, gate, run := startAtValidation(t, "bcm_example/get_node_status", false)
 	f.assertDrained(t)
 	before := f.request(t)
 	assertRequestFields(t, before, map[string]any{"status": "remediating", "remediation_applied": true})
@@ -56,20 +48,11 @@ func TestExampleRemediationCancellationBeforeResume(t *testing.T) {
 	f.assertDrained(t)
 	f.assertBCM(t, "UP")
 	f.assertPowerCalls(t, 1, http.StatusOK)
-	assertNoResume(t, f.history(t, run))
-	assertNoResolution(t, f.history(t, run))
+	assertNoReturnToService(t, f.history(t, run))
 }
 
 func TestExampleRemediationTerminationBeforeResume(t *testing.T) {
-	gate := newValidationGate("bcm_example/get_node_status", false)
-	t.Cleanup(gate.release)
-	f := newRemediationFixture(t, fixtureOptions{turns: repairTurns(true), hook: gate.hook})
-	f.submit(t)
-	run := f.remediate(t)
-	gate.wait(t, run)
-	if err := checkRecordedRepair(f.history(t, run), exampleHost); err != nil {
-		t.Fatal(err)
-	}
+	f, gate, run := startAtValidation(t, "bcm_example/get_node_status", false)
 	before := f.request(t)
 	if err := f.env.TemporalService.GetClient().TerminateWorkflow(f.env.Context(), run.GetID(), run.GetRunID(), "composition test interruption"); err != nil {
 		t.Fatal(err)
@@ -92,22 +75,13 @@ func TestExampleRemediationTerminationBeforeResume(t *testing.T) {
 	f.assertDrained(t)
 	f.assertBCM(t, "UP")
 	f.assertPowerCalls(t, 1, http.StatusOK)
-	assertNoResume(t, f.history(t, run))
-	assertNoResolution(t, f.history(t, run))
+	assertNoReturnToService(t, f.history(t, run))
 }
 
 func TestExampleRemediationRecoversAfterWorkerReplacement(t *testing.T) {
-	gate := newValidationGate("bcm_example/get_node_status", true)
-	t.Cleanup(gate.release)
-	f := newRemediationFixture(t, fixtureOptions{turns: repairTurns(true), hook: gate.hook})
-	f.submit(t)
-	run := f.remediate(t)
-	gate.waitRetry(t, f, run)
+	f, gate, run := startAtValidation(t, "bcm_example/get_node_status", true)
 	before := f.history(t, run)
-	if err := checkRecordedRepair(before, exampleHost); err != nil {
-		t.Fatal(err)
-	}
-	assertNoResume(t, before)
+	assertNoReturnToService(t, before)
 	f.assertDrained(t)
 	f.assertPowerCalls(t, 1, http.StatusOK)
 	beforeCalls := f.llm.callCount()
