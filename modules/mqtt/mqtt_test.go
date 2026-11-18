@@ -78,7 +78,7 @@ func TestCleanupAtScriptLoadAndExecute(t *testing.T) {
 	}
 }
 
-func TestOnTopicWaitSchedulesOnlySignalstoreCreation(t *testing.T) {
+func TestOnTopicWaitReceivesSignal(t *testing.T) {
 	env := (&testsuite.WorkflowTestSuite{}).NewTestWorkflowEnvironment()
 	created := 0
 	env.RegisterActivityWithOptions(func(context.Context, any) (*signalstoremod.CreateSignalResult, error) {

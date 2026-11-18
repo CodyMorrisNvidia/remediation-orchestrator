@@ -203,8 +203,10 @@ accordingly. Look for the `schedule_mqtt_ensure_connected` schedule, the
 `mqtt/collect` workflow and the `MQTT subscription rejected by broker` or
 `MQTT subscription rejected by client` warnings when diagnosing missing
 messages. The `maestro_mqtt_consumer_health_checks_total` counter records
-`outcome=connected` when an activity returns successfully for a config change,
-not a periodic connection-health sample.
+collector activity completions: `outcome=config_changed` when a config change ends an
+activity successfully and `outcome=error` when it fails. It is not a periodic
+connection-health sample. Update dashboard filters for the former
+`outcome=connected` label to `outcome=config_changed`.
 
 ### Workflow upgrade compatibility
 

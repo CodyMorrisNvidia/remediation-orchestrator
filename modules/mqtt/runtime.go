@@ -92,7 +92,7 @@ func (r *Runtime) collect(ctx context.Context, previous collectorState) (collect
 	}
 	handler, reconnect, drainCallbacks := newCollectorCallbacks(ctx, registry)
 	lost := make(chan error, 1)
-	mqttClient, sessionPresent, err := defaultConnect(&cfg, handler, lost, r.logger)
+	mqttClient, sessionPresent, err := connectBroker(&cfg, handler, lost, r.logger)
 	if err != nil {
 		return collectorState{}, err
 	}
@@ -184,7 +184,7 @@ func newCollectorCallbacks(ctx context.Context, registry *topicRegistry) (pahomq
 	return handler, reconnect, drain
 }
 
-func defaultConnect(cfg *ModuleConfig, defaultHandler pahomqtt.MessageHandler, lost chan<- error, logger *slog.Logger) (pahomqtt.Client, bool, error) {
+func connectBroker(cfg *ModuleConfig, defaultHandler pahomqtt.MessageHandler, lost chan<- error, logger *slog.Logger) (pahomqtt.Client, bool, error) {
 	opts := pahomqtt.NewClientOptions().
 		SetProtocolVersion(4).
 		AddBroker(cfg.BrokerURL).

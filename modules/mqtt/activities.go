@@ -59,7 +59,7 @@ func (m *Module) registerActivities(w worker.Worker) {
 
 func (m *Module) collectActivity(ctx context.Context, previous collectorState) (*collectorState, error) {
 	current, err := m.runtime.collect(ctx, previous)
-	outcome := "connected"
+	outcome := "config_changed"
 	if err != nil {
 		outcome = "error"
 	}
