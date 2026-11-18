@@ -143,8 +143,8 @@ func newRemediationFixture(t *testing.T, options fixtureOptions) *remediationFix
 		if err := f.env.Close(); err != nil {
 			t.Error(err)
 		}
+		f.llm.assertConsumed(t)
 	})
-	t.Cleanup(func() { f.llm.assertConsumed(t) })
 	// Script uploads register entrypoints; the production reconciler creates
 	// their schedules on its next run.
 	f.runSchedule(t, moduleloader.SyncModuleSchedulesScheduleID)

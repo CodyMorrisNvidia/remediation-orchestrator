@@ -164,6 +164,20 @@ func TestExampleHistoryChecker(t *testing.T) {
 				activity.completed.GetActivityTaskCompletedEventAttributes().Result = historyPayload(t, map[string]any{"Node": &slurm.Node{NodeID: exampleHost, ScontrolState: []string{"ALLOCATED", "DRAIN"}}})
 			}
 		}},
+		{name: "mixed_with_matching_validation_record", want: "validation observations", mutate: func(t *testing.T, h *syntheticHistory) {
+			states := []string{"MIXED", "DRAIN"}
+			h.validationRead.completed.GetActivityTaskCompletedEventAttributes().Result = historyPayload(t, map[string]any{"Node": &slurm.Node{NodeID: exampleHost, ScontrolState: states}})
+			value, _, err := requestWrite(h.validationWrite, exampleHost)
+			if err != nil {
+				t.Fatal(err)
+			}
+			value["validated_slurm_states"] = states
+			data, err := json.Marshal(value)
+			if err != nil {
+				t.Fatal(err)
+			}
+			h.validationWrite.scheduled.GetActivityTaskScheduledEventAttributes().Input = historyPayload(t, kv.SetArgs{Collection: exampleCollection, Key: exampleHost, Value: data})
+		}},
 		{name: "missing_applied_write_completion", want: "completed BCM repair", mutate: func(t *testing.T, h *syntheticHistory) {
 			removeActivityCompletion(t, &h.Descendants[0], h.appliedWrite)
 		}},

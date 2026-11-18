@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -175,6 +176,8 @@ func (env *Environment) initialize(clusterID, datacenterID string) error {
 			func(options *sdkworker.Options) {
 				// The SDK default identity is shared by workers in the same process.
 				options.Identity = "testenv-" + uuid.NewString()
+				// Let activities finish using stores and simulators before cleanup.
+				options.WorkerStopTimeout = 30 * time.Second
 			},
 		)
 	})

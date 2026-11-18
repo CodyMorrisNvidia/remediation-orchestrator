@@ -410,7 +410,7 @@ func safelyDrained(states []string) bool {
 	if !slices.Contains(states, "DRAIN") && !slices.Contains(states, "DOWN") {
 		return false
 	}
-	for _, state := range []string{"ALLOCATED", "COMPLETING", "PLANNED"} {
+	for _, state := range []string{"ALLOCATED", "MIXED", "COMPLETING", "PLANNED"} {
 		if slices.Contains(states, state) {
 			return false
 		}

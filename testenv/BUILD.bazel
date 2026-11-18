@@ -89,6 +89,8 @@ go_test(
         "//sdk/worker",
         "//sdk/workflowexec",
         "@com_github_neilotoole_slogt//:slogt",
+        "@io_temporal_go_sdk//activity",
+        "@io_temporal_go_sdk//client",
         "@io_temporal_go_sdk//converter",
         "@io_temporal_go_sdk//interceptor",
         "@io_temporal_go_sdk//temporal",
