@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -306,6 +307,62 @@ def configure(cluster, config):
 				t.Fatal("failed load left active routes")
 			}
 		})
+	}
+}
+
+func TestRendererLoadRejectsNonRegularFiles(t *testing.T) {
+	for _, kind := range []string{"directory", "fifo"} {
+		t.Run(kind, func(t *testing.T) {
+			root, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(root, "nonregular.star")
+			if kind == "directory" {
+				if err := os.Mkdir(path, 0o700); err != nil {
+					t.Fatal(err)
+				}
+			} else if err := syscall.Mkfifo(path, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			// Check resolution before Load so a regression cannot block reading a FIFO.
+			if _, err := resolveFile(root, "nonregular.star"); err == nil || !strings.Contains(err.Error(), "not a regular file") {
+				t.Fatalf("resolveFile error = %v, want non-regular file rejection", err)
+			}
+			rendererFile(t, root, "import.star", "load(\"nonregular.star\", \"value\")\n")
+			for _, script := range []string{"nonregular.star", "import.star"} {
+				t.Run(script, func(t *testing.T) {
+					runtime := New(t.Context(), mcs.NewClusterState("node-1"), Options{})
+					if err := runtime.Load(root, script, nil); err == nil || !strings.Contains(err.Error(), "not a regular file") {
+						t.Fatalf("Load error = %v, want non-regular file rejection", err)
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestRendererLoadAllowsInternalRegularSymlinks(t *testing.T) {
+	root := t.TempDir()
+	rendererFile(t, root, "scripts/value.star", "value = \"internal symlinks\"\n")
+	rendererFile(t, root, "scripts/renderer.star", `
+load("value.star", "value")
+
+def configure(cluster, config):
+    cluster.on_render("node-1", "probe", lambda call: {"stdout": value})
+`)
+	for _, name := range []string{"renderer.star", "value.star"} {
+		if err := os.Symlink(filepath.Join("scripts", name), filepath.Join(root, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	runtime := New(t.Context(), mcs.NewClusterState("node-1"), Options{})
+	if err := runtime.Load(root, "renderer.star", nil); err != nil {
+		t.Fatal(err)
+	}
+	result := runtime.HandleCommand("node-1", "probe")
+	if result.ExitCode != 0 || result.Stdout != "internal symlinks" {
+		t.Fatalf("symlink renderer response = %+v", result)
 	}
 }
 

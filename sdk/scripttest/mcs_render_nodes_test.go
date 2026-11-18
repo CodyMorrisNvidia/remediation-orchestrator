@@ -4,6 +4,7 @@
 package scripttest
 
 import (
+	"encoding/json"
 	"reflect"
 	"strings"
 	"testing"
@@ -71,7 +72,7 @@ def configure(cluster, config):
 `
 	for _, literalDefault := range []bool{false, true} {
 		t.Run(map[bool]string{false: "bridge-alias", true: "literal-default-node"}[literalDefault], func(t *testing.T) {
-			cluster := mcs.NewClusterState("node-1", "node-2")
+			cluster := mcs.NewClusterState("aaa", "node-1", "node-2")
 			if literalDefault {
 				cluster.AddNode("default")
 			}
@@ -89,7 +90,7 @@ def configure(cluster, config):
 				t.Fatal(err)
 			}
 			harness := newRenderHarness(t, cluster)
-			targets := []string{"mcs-scontrol", "node-1", "node-2"}
+			targets := []string{"mcs-scontrol", "aaa", "node-1", "node-2"}
 			if literalDefault {
 				targets = append(targets, "default")
 			}
@@ -119,6 +120,28 @@ def configure(cluster, config):
 					got := harness.HandleCommandWithEnvironment(target, command, environment)
 					if want.ExitCode != 0 || !reflect.DeepEqual(got, want) {
 						t.Fatalf("%q %q: script=%+v, standalone=%+v", target, command, got, want)
+					}
+					if command == "probe" {
+						var call struct {
+							Target string
+							Node   string
+							Scope  []string
+						}
+						if err := json.Unmarshal([]byte(got.Stdout), &call); err != nil {
+							t.Fatalf("%q: decode renderer output: %v", target, err)
+						}
+						wantNode, wantScope := "aaa", []string{}
+						switch target {
+						case "default":
+							if literalDefault {
+								wantNode, wantScope = "default", []string{"node-2"}
+							}
+						case "node-1", "serial-1":
+							wantNode, wantScope = "node-1", []string{"node-2"}
+						}
+						if call.Target != target || call.Node != wantNode || !reflect.DeepEqual(call.Scope, wantScope) {
+							t.Errorf("%q: rendered target=%q, node=%q, scope=%v; want target=%q, node=%q, scope=%v", target, call.Target, call.Node, call.Scope, target, wantNode, wantScope)
+						}
 					}
 				}
 			}
