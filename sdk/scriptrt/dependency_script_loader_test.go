@@ -12,8 +12,11 @@ import (
 	"testing"
 	"testing/fstest"
 
+	"github.com/neilotoole/slogt"
 	"go.temporal.io/sdk/testsuite"
 	"go.temporal.io/sdk/workflow"
+
+	"github.com/dsx-ai-factory/remediation-orchestrator/third_party/starlark-go/starlark"
 )
 
 func TestDependencyScriptLoader_PrivateSymbolsNotLoadable(t *testing.T) {
@@ -268,5 +271,52 @@ func TestScriptSourceFromFolder_ResolvesLoad(t *testing.T) {
 	// Y should be 42 from dep.star
 	if val.String() != "42" {
 		t.Fatalf("expected Y=42, got %s", val.String())
+	}
+}
+
+func TestNativeLoadModulesReachImportedScripts(t *testing.T) {
+	runtime := NewRuntime(slogt.New(t))
+	calls := 0
+	source := func(_ context.Context, name string) (*Script, error) {
+		calls++
+		if name != "dependency.star" {
+			t.Fatalf("native module reached file source: %s", name)
+		}
+		return &Script{Name: name, Contents: "load(\"host_runtime\", native_value = \"value\")\nvalue = native_value\n"}, nil
+	}
+	script := &Script{Name: "root.star", Contents: "load(\"dependency.star\", \"value\")\nRESULT = value\n"}
+	session, err := runtime.LoadScript(script,
+		WithScriptSource(source),
+		WithNativeLoadModules(map[string]starlark.StringDict{
+			"host_runtime": {"value": starlark.String("native")},
+		}),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	value, err := session.GetGlobal("RESULT")
+	if err != nil || value != starlark.String("native") || calls != 1 {
+		t.Fatalf("value=%v, calls=%d, error=%v", value, calls, err)
+	}
+	_, err = runtime.LoadScript(&Script{Name: "default.star", Contents: `load("host_runtime", "value")`}, WithScriptSource(source))
+	if err == nil || !strings.Contains(err.Error(), "must end with .star") {
+		t.Fatalf("default load validation changed: %v", err)
+	}
+}
+
+func TestLoadThreadModifiersBoundImportedInitialization(t *testing.T) {
+	calls := 0
+	_, err := NewRuntime(slogt.New(t)).LoadScript(
+		&Script{Name: "root.star", Contents: `load("dependency.star", "value")`},
+		WithDependencyScripts(map[string]*Script{
+			"dependency.star": {Name: "dependency.star", Contents: "def spin():\n    for _ in range(100000):\n        pass\nspin()\nvalue = 1\n"},
+		}),
+		WithLoadThreadModifiers(func(thread *starlark.Thread) {
+			calls++
+			thread.SetMaxExecutionSteps(50)
+		}),
+	)
+	if err == nil || !strings.Contains(err.Error(), "too many steps") || calls != 2 {
+		t.Fatalf("initialization error=%v, modified threads=%d", err, calls)
 	}
 }

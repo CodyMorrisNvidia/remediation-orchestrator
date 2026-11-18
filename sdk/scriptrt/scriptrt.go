@@ -103,6 +103,7 @@ type Session struct {
 	additionalBuiltinModules []Module
 	additionalNamedModules   map[string]Module
 	depScriptLoader          *dependencyScriptLoader
+	loadThreadModifiers      []ThreadModifier
 
 	execLock sync.Mutex
 
@@ -406,6 +407,27 @@ func WithScriptSource(source ScriptSource) SessionOption {
 	}
 }
 
+// WithNativeLoadModules exposes caller-owned capabilities through load() without
+// relaxing path validation for scripts resolved from a ScriptSource.
+func WithNativeLoadModules(modules map[string]starlark.StringDict) SessionOption {
+	return func(s *Session) {
+		s.depScriptLoader.nativeModules = make(map[string]starlark.StringDict, len(modules))
+		for name, globals := range modules {
+			globalsCopy := maps.Clone(globals)
+			globalsCopy.Freeze()
+			s.depScriptLoader.nativeModules[name] = globalsCopy
+		}
+	}
+}
+
+// WithLoadThreadModifiers lets non-workflow hosts bound initialization and
+// propagate their execution context into imported scripts as well as the root.
+func WithLoadThreadModifiers(modifiers ...ThreadModifier) SessionOption {
+	return func(s *Session) {
+		s.loadThreadModifiers = append(s.loadThreadModifiers, modifiers...)
+	}
+}
+
 // WithDependencyScripts provides an in-memory map of load() module name -> Script used to satisfy load().
 func WithDependencyScripts(scripts map[string]*Script) SessionOption {
 	return func(s *Session) {
@@ -534,6 +556,9 @@ func (s *Session) executeGlobal() error {
 		}
 
 		thread := s.getThread()
+		for _, modifier := range s.loadThreadModifiers {
+			modifier(thread)
+		}
 		globals, err = starlark.ExecFileOptions(fileOptions, thread, s.script.Name, s.script.Contents, builtIns)
 		if err != nil {
 			err = fmt.Errorf("couldn't exec file: %w", err)
@@ -618,6 +643,24 @@ func (s *Session) constructBuiltIns() (starlark.StringDict, error) {
 }
 
 func (s *Session) Execute(fn starlark.Value, args *Args, threadModifiers ...ThreadModifier) (*ExecuteHandle, error) {
+	return s.execute(fn, func() (starlark.Tuple, []starlark.Tuple, error) {
+		return args.ToStarlarkTuple(s.rt)
+	}, threadModifiers...)
+}
+
+// ExecuteValue preserves native Starlark values for embedding hosts whose
+// callbacks exchange live capabilities rather than serialized workflow arguments.
+func (s *Session) ExecuteValue(fn starlark.Value, args starlark.Tuple, kwargs []starlark.Tuple, threadModifiers ...ThreadModifier) (starlark.Value, error) {
+	handle, err := s.execute(fn, func() (starlark.Tuple, []starlark.Tuple, error) {
+		return args, kwargs, nil
+	}, threadModifiers...)
+	if err != nil {
+		return nil, err
+	}
+	return handle.res, nil
+}
+
+func (s *Session) execute(fn starlark.Value, arguments func() (starlark.Tuple, []starlark.Tuple, error), threadModifiers ...ThreadModifier) (*ExecuteHandle, error) {
 	if !s.initialized {
 		return nil, fmt.Errorf("(*Runtime).ExecuteGlobal() must be called prior to Execute")
 	}
@@ -638,7 +681,7 @@ func (s *Session) Execute(fn starlark.Value, args *Args, threadModifiers ...Thre
 	recovered := panics.Try(func() {
 		var starArgs starlark.Tuple
 		var starKwargs []starlark.Tuple
-		starArgs, starKwargs, err = args.ToStarlarkTuple(s.rt)
+		starArgs, starKwargs, err = arguments()
 		if err != nil {
 			err = fmt.Errorf("runtime: failed to convert args for function %q: %w", fn.String(), err)
 			return
