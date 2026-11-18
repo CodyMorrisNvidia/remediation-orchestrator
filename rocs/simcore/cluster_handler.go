@@ -16,6 +16,9 @@ import (
 // ControlNode is the target the Slurm control node's commands arrive under.
 const ControlNode = rocs.ControlNodeName
 
+// Existing registries keep this control ID when the simulator is renamed.
+const legacyControlNode = "mcs-scontrol"
+
 // ClusterCommandHandler resolves bridge commands against an ROCS cluster.
 type ClusterCommandHandler struct {
 	cluster *rocs.ClusterState
@@ -79,7 +82,7 @@ func (h *ClusterCommandHandler) handleSingleWithRenderer(nodeID, command string,
 }
 
 func isDefaultBridgeNode(nodeID string) bool {
-	return nodeID == "" || nodeID == defaultTargetNode || nodeID == unknownTargetNode || nodeID == ControlNode
+	return nodeID == "" || nodeID == defaultTargetNode || nodeID == unknownTargetNode || nodeID == ControlNode || nodeID == legacyControlNode
 }
 
 // The script executor runs exactly the grammar a composed set of scontrol updates

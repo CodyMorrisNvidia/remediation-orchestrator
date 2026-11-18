@@ -395,6 +395,61 @@ func TestRendererFallbackExecutesActionOnce(t *testing.T) {
 	}
 }
 
+func TestControlNodeTargetsPreserveDeployedRegistryID(t *testing.T) {
+	for _, target := range []string{simcore.ControlNode, "mcs-scontrol", "unregistered-control"} {
+		t.Run(target, func(t *testing.T) {
+			cluster := rocs.NewClusterState("node-02", "node-01")
+			rocsrender.RegisterDefaults(cluster)
+			if err := cluster.InjectScenario("node-01", &rocs.Scenario{
+				ID: "worker-observation", InitialState: "waiting",
+				Commands: map[string]rocs.CommandMode{
+					"rocs-list-nodes":    rocs.CommandModeSilentSuccess,
+					"scontrol show node": rocs.CommandModeSilentSuccess,
+				},
+				Actions: []rocs.Action{
+					{Name: "inventory", Kind: rocs.ActionObservation, From: []rocs.StateID{"waiting"}, To: "observed"},
+					{Name: "slurm", Kind: rocs.ActionScontrolShow, From: []rocs.StateID{"waiting"}, To: "observed"},
+				},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			handler := simcore.NewClusterCommandHandler(cluster)
+			for _, command := range []string{"rocs-list-nodes", "scontrol show node --json"} {
+				result := handler.HandleCommand(target, command)
+				if target == "unregistered-control" {
+					if result.ExitCode == 0 || !strings.Contains(result.Stderr, `node "unregistered-control" not found`) {
+						t.Fatalf("unknown control target = %+v, want an unknown-node error", result)
+					}
+					continue
+				}
+				if result.ExitCode != 0 || !strings.Contains(result.Stdout, `"node-01"`) || !strings.Contains(result.Stdout, `"node-02"`) {
+					t.Fatalf("%s = %+v, want the cluster inventory", command, result)
+				}
+			}
+			first, _ := cluster.GetNode("node-01")
+			if first.State != "waiting" || len(first.Attempts) != 0 || len(cluster.ListNodes()) != 2 {
+				t.Fatalf("control commands changed worker state or inventory: %+v", first)
+			}
+			if target == "unregistered-control" {
+				return
+			}
+			if _, err := cluster.ApplySSHCommand("node-01", "ipmitool -H node-01.bmc chassis power off"); err != nil {
+				t.Fatal(err)
+			}
+			if result := handler.HandleCommand(target, "scontrol ping"); result.ExitCode != 0 || !strings.Contains(result.Stdout, "is UP") {
+				t.Fatalf("control ping with a powered-off first worker = %+v", result)
+			}
+			if result := handler.HandleCommand(target, "scontrol update state=DRAIN nodename=node-02 reason=maintenance"); result.ExitCode != 0 {
+				t.Fatalf("targeted control update = %+v", result)
+			}
+			second, _ := cluster.GetNode("node-02")
+			if !second.SlurmFlags[rocs.SlurmFlagDrain] || second.DrainReason != "maintenance" {
+				t.Fatalf("control update did not reach its named worker: %+v", second)
+			}
+		})
+	}
+}
+
 // The successful probe uses only its command node. The skipped report route
 // needs the whole cluster; including that scope wastes copying on every probe.
 // Both paths use Go callbacks so the comparison excludes Starlark conversion.
