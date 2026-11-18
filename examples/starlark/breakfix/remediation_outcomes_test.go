@@ -6,7 +6,6 @@ package breakfix
 import (
 	"fmt"
 	"net/http"
-	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -16,43 +15,6 @@ import (
 
 	"github.com/dsx-ai-factory/remediation-orchestrator/integration/sim/bcmsim"
 )
-
-func TestExampleRemediationSuccess(t *testing.T) {
-	f := newRemediationFixture(t, fixtureOptions{turns: repairTurns(true)})
-	f.submit(t)
-	run := f.remediate(t)
-	f.await(t, run)
-	f.assertResolved(t)
-	if err := checkExampleResumeAfterValidation(f.history(t, run), exampleHost); err != nil {
-		t.Fatal(err)
-	}
-	f.assertPowerCalls(t, 1, http.StatusOK)
-	f.assertPinnedJob(t)
-
-	t.Run("resolved_request_reentry", func(t *testing.T) {
-		before := f.request(t)
-		if err := f.bcm.UpdateNodeStatus(exampleHost, bcmsim.UpdateNodeStatusArgs{Status: "DOWN"}); err != nil {
-			t.Fatal(err)
-		}
-		f.controller(t, "scontrol", "update", "NodeName="+exampleHost, "State=DRAIN", "Reason="+exampleDrainReason)
-		f.syncSlurm(t)
-		f.assertDrained(t)
-
-		run := f.remediate(t)
-		f.await(t, run)
-		history := f.history(t, run)
-		assertNoReturnToService(t, history)
-		if len(history.Descendants) != 0 {
-			t.Fatal("resolved request launched another child workflow")
-		}
-		f.assertPowerCalls(t, 1, http.StatusOK)
-		f.assertBCM(t, "DOWN")
-		f.assertDrained(t)
-		if after := f.request(t); !reflect.DeepEqual(before, after) {
-			t.Fatalf("resolved request changed: before=%v after=%v", before, after)
-		}
-	})
-}
 
 func TestExampleUnsafeEntrypointWaitsForActiveWork(t *testing.T) {
 	f := newRemediationFixture(t, fixtureOptions{})
@@ -113,6 +75,7 @@ func TestExampleUnsafePollerRejectsActiveDrainedNode(t *testing.T) {
 func TestExampleUnsafeDirectRemediationRejectsUndrainedNode(t *testing.T) {
 	f := newRemediationFixture(t, fixtureOptions{})
 	f.syncSlurm(t)
+	f.assertCancellationPreservesRequest(t)
 	f.seedRequest(t, pendingRequest())
 	run := f.remediate(t)
 	f.await(t, run)

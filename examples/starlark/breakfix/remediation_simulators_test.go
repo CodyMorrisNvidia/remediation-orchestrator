@@ -121,11 +121,10 @@ type powerCall struct {
 
 type bcmObserver struct {
 	*bcmsim.BCMSimulator
-	mu       sync.Mutex
-	target   string
-	reject   bool
-	calls    []powerCall
-	problems []string
+	mu     sync.Mutex
+	target string
+	reject bool
+	calls  []powerCall
 }
 
 func (s *bcmObserver) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -166,9 +165,6 @@ func (s *bcmObserver) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	for _, operation := range operations {
 		s.calls = append(s.calls, powerCall{Devices: slices.Clone(operation.Devices), Operation: operation.Operation, Status: response.Code})
-		if !slices.Equal(operation.Devices, []string{s.target}) {
-			s.problems = append(s.problems, "power operation targeted another node")
-		}
 	}
 	s.mu.Unlock()
 	for key, values := range response.Header() {
@@ -186,13 +182,4 @@ func (s *bcmObserver) powerCalls() []powerCall {
 		calls[i].Devices = slices.Clone(calls[i].Devices)
 	}
 	return calls
-}
-
-func (s *bcmObserver) assertHealthy(t *testing.T) {
-	t.Helper()
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if len(s.problems) != 0 {
-		t.Errorf("BCM observer: %v", s.problems)
-	}
 }

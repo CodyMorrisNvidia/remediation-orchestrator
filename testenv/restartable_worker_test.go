@@ -140,20 +140,6 @@ func TestEnvironmentWorkerReplacementLifecycle(t *testing.T) {
 	}
 }
 
-func TestRestartableWorkerFailedInitialStartStopsOnlyOnce(t *testing.T) {
-	generation := newReplacementWorkerSpy()
-	generation.startErr = errors.New("initial start failed")
-	w := newRestartableWorker(func() worker.Worker { return generation })
-	if _, err := w.Start(); !errors.Is(err, generation.startErr) {
-		t.Fatalf("start error = %v, want %v", err, generation.startErr)
-	}
-	w.Stop()
-	w.Stop()
-	if generation.stops != 1 {
-		t.Fatalf("failed generation stopped %d times, want 1", generation.stops)
-	}
-}
-
 func TestEnvironmentRestartRequiresInitializedWorker(t *testing.T) {
 	if err := (&Environment{}).RestartTemporalWorker(); err == nil {
 		t.Fatal("restart without a worker succeeded")

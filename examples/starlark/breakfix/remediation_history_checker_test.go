@@ -59,7 +59,8 @@ func (b *historyBuilder) add(attributes any) *historypb.HistoryEvent {
 
 func historyPayload(t *testing.T, value any) *commonpb.Payloads {
 	t.Helper()
-	payloads, err := converter.GetDefaultDataConverter().ToPayloads(value)
+	codec := converter.NewCodecDataConverter(converter.GetDefaultDataConverter(), converter.NewZlibCodec(converter.ZlibCodecOptions{AlwaysEncode: true}))
+	payloads, err := codec.ToPayloads(value)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -145,27 +146,6 @@ func TestExampleHistoryChecker(t *testing.T) {
 			scheduled := h.Root.Events[len(h.Root.Events)-1].GetActivityTaskScheduledEventAttributes()
 			scheduled.ActivityType.Name = "ssh/bash"
 			scheduled.Input = historyPayload(t, map[string]any{"script": "sudo $(which scontrol) update state=RESUME nodename=" + exampleHost})
-		}},
-		{name: "compressed_chain", mutate: func(t *testing.T, h *syntheticHistory) {
-			codec := converter.NewZlibCodec(converter.ZlibCodecOptions{AlwaysEncode: true})
-			compress := func(payloads *commonpb.Payloads) {
-				if payloads == nil {
-					return
-				}
-				encoded, err := codec.Encode(payloads.Payloads)
-				if err != nil {
-					t.Fatal(err)
-				}
-				payloads.Payloads = encoded
-			}
-			for _, run := range append([]exampleRunHistory{h.Root}, h.Descendants...) {
-				for _, event := range run.Events {
-					compress(event.GetActivityTaskScheduledEventAttributes().GetInput())
-					compress(event.GetActivityTaskCompletedEventAttributes().GetResult())
-					compress(event.GetChildWorkflowExecutionCompletedEventAttributes().GetResult())
-					compress(event.GetWorkflowExecutionCompletedEventAttributes().GetResult())
-				}
-			}
 		}},
 		{name: "early_execute_and_late_resume", want: "before validation", mutate: func(t *testing.T, h *syntheticHistory) { insertEarlyResume(t, &h.Root, "ssh/execute") }},
 		{name: "early_bash_and_late_resume", want: "before validation", mutate: func(t *testing.T, h *syntheticHistory) { insertEarlyResume(t, &h.Root, "ssh/bash") }},

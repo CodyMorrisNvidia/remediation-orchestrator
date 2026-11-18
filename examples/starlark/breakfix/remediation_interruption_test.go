@@ -14,6 +14,7 @@ import (
 	"go.temporal.io/sdk/log"
 	"go.temporal.io/sdk/temporal"
 
+	"github.com/dsx-ai-factory/remediation-orchestrator/integration/sim/bcmsim"
 	"github.com/dsx-ai-factory/remediation-orchestrator/sdk/scriptworkflow"
 	"github.com/dsx-ai-factory/remediation-orchestrator/testenv"
 )
@@ -137,24 +138,46 @@ func TestExampleRemediationRecoversAfterWorkerReplacement(t *testing.T) {
 	if !reflect.DeepEqual(request, f.request(t)) || !reflect.DeepEqual(node, f.node(t)) || !reflect.DeepEqual(powerCalls, f.bcm.powerCalls()) || f.llm.callCount() != beforeCalls {
 		t.Fatal("replay changed recorded request or external effects")
 	}
+	f.assertPinnedJob(t)
+	f.assertCancellationPreservesRequest(t)
+
+	t.Run("resolved_request_reentry", func(t *testing.T) {
+		before := f.request(t)
+		if err := f.bcm.UpdateNodeStatus(exampleHost, bcmsim.UpdateNodeStatusArgs{Status: "DOWN"}); err != nil {
+			t.Fatal(err)
+		}
+		f.controller(t, "scontrol", "update", "NodeName="+exampleHost, "State=DRAIN", "Reason="+exampleDrainReason)
+		f.syncSlurm(t)
+		f.assertDrained(t)
+
+		run := f.remediate(t)
+		f.await(t, run)
+		history := f.history(t, run)
+		assertNoReturnToService(t, history)
+		if len(history.Descendants) != 0 {
+			t.Fatal("resolved request launched another child workflow")
+		}
+		f.assertPowerCalls(t, 1, http.StatusOK)
+		f.assertBCM(t, "DOWN")
+		f.assertDrained(t)
+		if after := f.request(t); !reflect.DeepEqual(before, after) {
+			t.Fatalf("resolved request changed: before=%v after=%v", before, after)
+		}
+	})
 }
 
-func TestExampleRemediationCancellationPreservesAbsentAndResolvedRequests(t *testing.T) {
-	f := newRemediationFixture(t, fixtureOptions{})
-	for _, state := range []string{"absent", "resolved"} {
-		t.Run(state, func(t *testing.T) {
-			if state == "resolved" {
-				f.seedRequest(t, map[string]any{"hostname": exampleHost, "status": "resolved", "validated": true, "marker": "preserve"})
-			}
-			before := f.request(t)
-			_, _, err := testenv.ExecuteStarlarkFunction[any](f.env, "example_remediation.star", "remediation_cancel_handler", map[string]any{"hostname": exampleHost})
-			if err != nil {
-				t.Fatal(err)
-			}
-			if after := f.request(t); !reflect.DeepEqual(before, after) {
-				t.Fatalf("cancellation overwrote %s request: %v", state, after)
-			}
-		})
+func (f *remediationFixture) assertCancellationPreservesRequest(t *testing.T) {
+	t.Helper()
+	before := f.request(t)
+	powerCalls := f.bcm.powerCalls()
+	_, _, err := testenv.ExecuteStarlarkFunction[any](f.env, "example_remediation.star", "remediation_cancel_handler", map[string]any{"hostname": exampleHost})
+	if err != nil {
+		t.Fatal(err)
 	}
-	f.assertPowerCalls(t, 0, 0)
+	if after := f.request(t); !reflect.DeepEqual(before, after) {
+		t.Fatalf("cancellation changed request: before=%v after=%v", before, after)
+	}
+	if after := f.bcm.powerCalls(); !reflect.DeepEqual(powerCalls, after) {
+		t.Fatalf("cancellation changed BCM power calls: before=%v after=%v", powerCalls, after)
+	}
 }

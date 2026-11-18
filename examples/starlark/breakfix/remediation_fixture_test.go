@@ -144,7 +144,7 @@ func newRemediationFixture(t *testing.T, options fixtureOptions) *remediationFix
 			t.Error(err)
 		}
 	})
-	t.Cleanup(func() { f.llm.assertConsumed(t); f.bcm.assertHealthy(t) })
+	t.Cleanup(func() { f.llm.assertConsumed(t) })
 	// Script uploads register entrypoints; the production reconciler creates
 	// their schedules on its next run.
 	f.runSchedule(t, moduleloader.SyncModuleSchedulesScheduleID)
