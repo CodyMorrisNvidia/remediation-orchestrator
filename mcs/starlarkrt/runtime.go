@@ -7,10 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log/slog"
-	"os"
 	"path/filepath"
-	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -20,6 +17,8 @@ import (
 	"github.com/dsx-ai-factory/remediation-orchestrator/mcs/simcore"
 	"github.com/dsx-ai-factory/remediation-orchestrator/sdk/scriptrt"
 	"github.com/dsx-ai-factory/remediation-orchestrator/third_party/starlark-go/starlark"
+	"github.com/dsx-ai-factory/remediation-orchestrator/third_party/starlark-go/starlarkstruct"
+	"github.com/dsx-ai-factory/remediation-orchestrator/third_party/starlark-go/syntax"
 )
 
 // Options bounds callbacks so one broken renderer cannot indefinitely block its
@@ -32,14 +31,11 @@ type Options struct {
 // Runtime shares the core command parser and state machine with ordinary MCS
 // commands; a renderer can replace responses without reimplementing effects.
 type Runtime struct {
-	ctx      context.Context
-	cluster  *mcs.ClusterState
-	handler  *simcore.ClusterCommandHandler
-	options  Options
-	session  *scriptrt.Session
-	invoke   starlark.Value
-	returned starlark.Value
-	turn     chan struct{}
+	ctx     context.Context
+	cluster *mcs.ClusterState
+	handler *simcore.ClusterCommandHandler
+	options Options
+	turn    chan struct{}
 
 	mu          sync.Mutex
 	routes      map[string]map[string]*route
@@ -97,68 +93,57 @@ func (r *Runtime) Load(root, script string, config *starlark.Dict) error {
 	if err != nil {
 		return err
 	}
-	source := func(_ context.Context, name string) (*scriptrt.Script, error) {
-		if contextErr := r.ctx.Err(); contextErr != nil {
+	ctx, cancel := context.WithTimeout(r.ctx, r.options.CallbackTimeout)
+	defer cancel()
+	thread, stop := r.thread(ctx, "mcs renderer load")
+	defer stop()
+	cache := map[string]starlark.StringDict{}
+	active := map[string]bool{}
+	host := HostModule(r.ctx)
+	builtins := scriptrt.CoreStarlarkBuiltins()
+	builtins["mcs_runtime"] = &starlarkstruct.Module{Name: "mcs_runtime", Members: host}
+	thread.Load = func(thread *starlark.Thread, module string) (starlark.StringDict, error) {
+		if contextErr := ctx.Err(); contextErr != nil {
 			return nil, contextErr
 		}
-		path, resolveErr := resolveFile(root, name)
+		if module == "mcs_runtime" {
+			return host, nil
+		}
+		path, resolveErr := resolveFile(root, module)
 		if resolveErr != nil {
 			return nil, resolveErr
 		}
-		contents, readErr := os.ReadFile(path)
-		if readErr != nil {
-			return nil, readErr
+		if globals, ok := cache[path]; ok {
+			return globals, nil
 		}
-		return &scriptrt.Script{Name: name, Contents: string(contents)}, nil
+		if active[path] {
+			return nil, fmt.Errorf("cyclic renderer load: %s", module)
+		}
+		active[path] = true
+		defer delete(active, path)
+		globals, execErr := starlark.ExecFileOptions(&syntax.FileOptions{Set: true, Recursion: true}, thread, path, nil, builtins)
+		if execErr == nil {
+			globals.Freeze()
+			cache[path] = globals
+		}
+		return globals, execErr
 	}
-	entrypoint, err := source(r.ctx, script)
-	if err != nil {
-		return err
-	}
-	rt := scriptrt.NewRuntime(slog.Default())
-	rt.LoadModules(scriptrt.NewModules(scriptrt.WithModule("mcs_runtime", scriptrt.ModuleFunc(
-		"MCS renderer host capabilities.", func(*scriptrt.Session, *slog.Logger) scriptrt.StarDict {
-			capture := starlark.NewBuiltin("mcs_runtime._capture", func(_ *starlark.Thread, _ *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
-				var value starlark.Value
-				if unpackErr := starlark.UnpackArgs("mcs_runtime._capture", args, kwargs, "value", &value); unpackErr != nil {
-					return nil, unpackErr
-				}
-				r.returned = value
-				return starlark.None, nil
-			})
-			return scriptrt.StarDict{
-				"host":     scriptrt.MakeStarValue("Renderer clock, decoding and uploads.", HostModule(r.ctx)["host"]),
-				"_capture": scriptrt.MakeStarValue("Preserve native callback values without JSON conversion.", capture),
-			}
-		},
-	))))
-	r.session, err = rt.LoadScript(entrypoint, scriptrt.WithScriptSource(source))
+	globals, err := thread.Load(thread, script)
 	if err != nil {
 		return rendererError(err)
 	}
-	bridge, err := rt.LoadScript(&scriptrt.Script{Name: "mcs-callback.star", Contents: `
-def invoke(handler, arguments):
-    mcs_runtime._capture(handler(*arguments))
-`})
-	if err != nil {
-		return rendererError(err)
-	}
-	r.invoke, err = bridge.GetGlobal("invoke")
-	if err != nil {
-		return err
-	}
-	configure, err := r.session.GetGlobal("configure")
-	if err != nil {
-		return err
-	}
-	if _, ok := configure.(starlark.Callable); !ok {
+	configure, ok := globals["configure"].(starlark.Callable)
+	if !ok {
 		return errors.New("renderer must export configure(cluster, config)")
 	}
 	if config == nil {
 		config = starlark.NewDict(0)
 	}
 	r.configuring = true
-	_, err = r.call(r.ctx, "mcs configure", configure, starlark.Tuple{r, config})
+	_, err = starlark.Call(thread, configure, starlark.Tuple{r, config}, nil)
+	if err == nil {
+		err = ctx.Err()
+	}
 	r.configuring = false
 	if err != nil {
 		r.routes = map[string]map[string]*route{}
@@ -186,6 +171,19 @@ func resolveFile(root, name string) (string, error) {
 // HandleCommand preserves grouped-shell control flow and per-route selection
 // order, so callback sequence numbers agree with the state transitions they see.
 func (r *Runtime) HandleCommand(target, command string) *simcore.CommandResult {
+	return r.HandleCommandWithEnvironment(target, command, nil)
+}
+
+// NeedsCommandEnvironment preserves streaming when no renderer needs SSH inputs.
+func (r *Runtime) NeedsCommandEnvironment() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.routes) != 0
+}
+
+// HandleCommandWithEnvironment keeps renderer settings local to each request so
+// concurrent commands cannot overwrite one another's configuration.
+func (r *Runtime) HandleCommandWithEnvironment(target, command string, environment map[string]string) *simcore.CommandResult {
 	if err := r.ctx.Err(); err != nil {
 		return commandError(err)
 	}
@@ -205,39 +203,20 @@ func (r *Runtime) HandleCommand(target, command string) *simcore.CommandResult {
 		return commandError(err)
 	}
 	return r.handler.HandleCommandWithRendererSelector(target, command, func(primitive string) (mcs.RendererFunc, []string) {
-		return r.selectRenderer(target, primitive, selected.routes)
+		return r.selectRenderer(target, primitive, selected.routes, environment)
 	})
 }
 
 // selectRenderer avoids copying peers for unrelated commands in a grouped
 // script while keeping all matching handlers on one post-action snapshot.
-func (r *Runtime) selectRenderer(target, command string, candidates []invocationRoute) (mcs.RendererFunc, []string) {
-	var routes []invocationRoute
-	nodeIDs := []string{}
-	allNodes := false
-	for _, candidate := range candidates {
-		if !strings.Contains(command, candidate.substring) {
-			continue
-		}
-		routes = append(routes, candidate)
-		if candidate.route.snapshotNodeIDs == nil {
-			allNodes = true
-		} else {
-			nodeIDs = append(nodeIDs, candidate.route.snapshotNodeIDs...)
-		}
-	}
+func (r *Runtime) selectRenderer(target, command string, candidates []invocationRoute, environment map[string]string) (mcs.RendererFunc, []string) {
+	routes, nodeIDs := SelectRendererRoutes(command, candidates)
 	if len(routes) == 0 {
 		return nil, nil
 	}
-	if allNodes {
-		nodeIDs = nil
-	} else {
-		slices.Sort(nodeIDs)
-		nodeIDs = slices.Compact(nodeIDs)
-	}
 	return func(ctx mcs.RenderContext) (mcs.CommandResponse, bool, error) {
 		for _, candidate := range routes {
-			response, handled, err := r.render(candidate.route.handler, candidate.sequence, target, ctx, candidate.route.snapshotNodeIDs...)
+			response, handled, err := r.render(candidate.route.handler, candidate.sequence, target, ctx, environment, candidate.route.snapshotNodeIDs...)
 			if handled || err != nil {
 				return response, handled, err
 			}
@@ -250,21 +229,10 @@ func (r *Runtime) selectRoutes(target, command string) *invocation {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	routes := r.routes[r.nodeKey(target)]
-	var patterns []string
-	for pattern := range routes {
-		if strings.Contains(command, pattern) {
-			patterns = append(patterns, pattern)
-		}
-	}
+	patterns := MatchingRoutePatterns(command, routes)
 	if len(patterns) == 0 {
 		return nil
 	}
-	sort.Slice(patterns, func(i, j int) bool {
-		if len(patterns[i]) != len(patterns[j]) {
-			return len(patterns[i]) > len(patterns[j])
-		}
-		return patterns[i] < patterns[j]
-	})
 	selected := &invocation{done: make(chan struct{})}
 	// Reserve every candidate under one lock so overlapping invocations cannot
 	// acquire their routes in opposite orders and wait on each other.
@@ -279,16 +247,16 @@ func (r *Runtime) selectRoutes(target, command string) *invocation {
 	return selected
 }
 
-func (r *Runtime) render(handler starlark.Callable, sequence int, target string, snapshot mcs.RenderContext, snapshotNodeIDs ...string) (mcs.CommandResponse, bool, error) {
-	ctx, cancel := context.WithTimeout(r.ctx, r.options.CallbackTimeout)
-	defer cancel()
+func (r *Runtime) render(handler starlark.Callable, sequence int, target string, snapshot mcs.RenderContext, environment map[string]string, snapshotNodeIDs ...string) (mcs.CommandResponse, bool, error) {
 	select {
 	case <-r.turn:
-	case <-ctx.Done():
-		return mcs.CommandResponse{}, false, ctx.Err()
+	case <-r.ctx.Done():
+		return mcs.CommandResponse{}, false, r.ctx.Err()
 	}
 	defer func() { r.turn <- struct{}{} }()
-	call, err := CallValue(target, sequence, snapshot, snapshotNodeIDs...)
+	ctx, cancel := context.WithTimeout(r.ctx, r.options.CallbackTimeout)
+	defer cancel()
+	call, err := CallValue(target, sequence, snapshot, environment, snapshotNodeIDs...)
 	if err != nil {
 		return mcs.CommandResponse{}, false, err
 	}
@@ -316,46 +284,21 @@ func (r *Runtime) call(ctx context.Context, name string, function starlark.Value
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	modifier, cleanup := r.threadSetup(ctx, name)
-	defer cleanup()
-	bindings := &scriptrt.Args{
-		Positional: map[string]any{"handler": function, "arguments": args},
-		Types: scriptrt.ArgTypes{
-			PositionalArgsOrder: []string{"handler", "arguments"},
-			Args: map[string]scriptrt.ArgType{
-				"handler":   {Name: "handler", Type: "any", Positional: true, Position: 0},
-				"arguments": {Name: "arguments", Type: "any", Positional: true, Position: 1},
-			},
-		},
-	}
-	r.returned = nil
-	if _, err := r.session.Execute(r.invoke, bindings, modifier); err != nil {
-		return nil, err
-	}
-	if r.returned == nil {
-		return nil, errors.New("renderer invocation did not capture a result")
-	}
-	return r.returned, nil
+	thread, stop := r.thread(ctx, name)
+	defer stop()
+	return starlark.Call(thread, function, args, nil)
 }
 
-func (r *Runtime) threadSetup(ctx context.Context, name string) (scriptrt.ThreadModifier, func()) {
-	var stops []func() bool
-	modifier := func(thread *starlark.Thread) {
-		thread.Name = name
-		thread.Print = func(_ *starlark.Thread, text string) {
-			if r.options.Print != nil {
-				r.options.Print(text)
-			}
+func (r *Runtime) thread(ctx context.Context, name string) (*starlark.Thread, func()) {
+	thread := &starlark.Thread{Name: name, Print: func(_ *starlark.Thread, text string) {
+		if r.options.Print != nil {
+			r.options.Print(text)
 		}
-		thread.SetMaxExecutionSteps(10_000_000)
-		thread.SetLocal(hostContextKey, ctx)
-		stops = append(stops, context.AfterFunc(ctx, func() { thread.Cancel(ctx.Err().Error()) }))
-	}
-	return modifier, func() {
-		for _, stop := range stops {
-			stop()
-		}
-	}
+	}}
+	thread.SetMaxExecutionSteps(10_000_000)
+	thread.SetLocal(hostContextKey, ctx)
+	stop := context.AfterFunc(ctx, func() { thread.Cancel(ctx.Err().Error()) })
+	return thread, func() { stop() }
 }
 
 func rendererError(err error) error {
@@ -371,15 +314,11 @@ func commandError(err error) *simcore.CommandResult {
 }
 
 func (r *Runtime) nodeKey(target string) string {
-	if node, ok := r.cluster.ResolveNodeID(target); ok {
-		return node
-	}
-	switch target {
-	case "", "default", "unknown", simcore.ControlNode:
-		return simcore.ControlNode
-	default:
-		return target
-	}
+	return RouteTarget(r.cluster, target)
+}
+
+func (r invocationRoute) RendererScope() (string, []string) {
+	return r.substring, r.route.snapshotNodeIDs
 }
 
 func (r *Runtime) String() string        { return "<mcs renderer cluster>" }

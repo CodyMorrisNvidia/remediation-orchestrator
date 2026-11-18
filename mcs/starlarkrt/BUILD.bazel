@@ -8,6 +8,7 @@ go_library(
     name = "starlarkrt",
     srcs = [
         "host.go",
+        "routing.go",
         "runtime.go",
         "value.go",
     ],
@@ -19,6 +20,7 @@ go_library(
         "//sdk/scriptrt",
         "//third_party/starlark-go/starlark",
         "//third_party/starlark-go/starlarkstruct",
+        "//third_party/starlark-go/syntax",
     ],
 )
 

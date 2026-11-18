@@ -396,7 +396,7 @@ func TestRenderScopeMatchesPrimitive(t *testing.T) {
 		{command: "hostname"},
 	} {
 		t.Run(tc.command, func(t *testing.T) {
-			renderer, scope := cluster.selectCommandRenderer("node-1", tc.command, routes)
+			renderer, scope := cluster.selectCommandRenderer("node-1", tc.command, routes, nil)
 			if (renderer != nil) != tc.matched || !reflect.DeepEqual(scope, tc.want) {
 				t.Fatalf("renderer present = %v, snapshot scope = %#v; want %v, %#v", renderer != nil, scope, tc.matched, tc.want)
 			}

@@ -5,6 +5,9 @@ package starlarkrt
 
 import (
 	"context"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -14,6 +17,7 @@ import (
 	"github.com/dsx-ai-factory/remediation-orchestrator/mcs"
 	mcsrender "github.com/dsx-ai-factory/remediation-orchestrator/mcs/render"
 	"github.com/dsx-ai-factory/remediation-orchestrator/mcs/simcore"
+	"github.com/dsx-ai-factory/remediation-orchestrator/third_party/starlark-go/starlark"
 )
 
 func rendererFile(t *testing.T, root, name, text string) {
@@ -289,7 +293,7 @@ def configure(cluster, config):
 		{relativeOutside, "escapes root"},
 		{filepath.Join(outside, "outside.star"), "root-relative"},
 		{"import.star", "escapes root"},
-		{"cycle.star", "circular dependency detected"},
+		{"cycle.star", "cyclic renderer load"},
 		{"missing.star", "must export configure"},
 		{"failed.star", "configuration failed"},
 	} {
@@ -371,7 +375,7 @@ def configure(cluster, config):
 		{command: "scontrol ping", all: true},
 	} {
 		t.Run(test.command, func(t *testing.T) {
-			renderer, nodes := runtime.selectRenderer("node-1", test.command, selected.routes)
+			renderer, nodes := runtime.selectRenderer("node-1", test.command, selected.routes, nil)
 			if (renderer != nil) != test.render || (nodes == nil) != test.all || strings.Join(nodes, ",") != test.nodes {
 				t.Fatalf("scope = %v (nil=%v), renderer=%v", nodes, nodes == nil, renderer != nil)
 			}
@@ -518,22 +522,31 @@ def configure(cluster, config):
 }
 
 func TestBlockedCallbackDoesNotHoldClusterAndCancellationStopsIt(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	entered := make(chan struct{}, 1)
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, request *http.Request) {
+		close(entered)
+		select {
+		case <-request.Context().Done():
+		case <-release:
+		}
+	}))
+	defer server.Close()
+	defer close(release)
 	root := t.TempDir()
-	rendererFile(t, root, "renderer.star", `
+	rendererFile(t, root, "renderer.star", fmt.Sprintf(`
+load("mcs_runtime", "host")
 def configure(cluster, config):
     def render(call):
-        print("entered")
-        for _ in range(1000000000):
-            pass
+        host.post_form(%q, {}, file_field="file", file_name="result.json", body="{}")
         return {"stdout": "unexpected"}
     cluster.on_render("node-1", "probe", render)
-`)
+`, server.URL))
 	cluster := mcs.NewClusterState("node-1")
 	mcsrender.RegisterDefaults(cluster)
-	runtime := New(ctx, cluster, Options{Print: func(string) { entered <- struct{}{} }})
+	runtime := New(ctx, cluster, Options{})
 	if err := runtime.Load(root, "renderer.star", nil); err != nil {
 		t.Fatal(err)
 	}
@@ -542,7 +555,7 @@ def configure(cluster, config):
 	select {
 	case <-entered:
 	case <-time.After(5 * time.Second):
-		t.Fatal("callback did not start")
+		t.Fatal("callback did not start its HTTP request")
 	}
 	other := runtime.HandleCommand("mcs-scontrol", "scontrol ping")
 	if other.ExitCode != 0 || !strings.Contains(other.Stdout, "UP") {
@@ -587,25 +600,31 @@ def install(cluster, config):
 }
 
 func TestSDKLoaderCancelsImportedInitialization(t *testing.T) {
-	t.Skip("Existing SDK does not expose initialization thread hooks; tracked as a draft limitation")
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	entered := make(chan struct{}, 1)
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, request *http.Request) {
+		close(entered)
+		select {
+		case <-request.Context().Done():
+		case <-release:
+		}
+	}))
+	defer server.Close()
+	defer close(release)
 	root := t.TempDir()
 	rendererFile(t, root, "renderer.star", `load("sub/helper.star", "install")
 def configure(cluster, config):
     install(cluster, config)
 `)
-	rendererFile(t, root, "sub/helper.star", `
+	rendererFile(t, root, "sub/helper.star", fmt.Sprintf(`
+load("mcs_runtime", "host")
+host.post_form(%q, {}, file_field="file", file_name="result.json", body="{}")
 def install(cluster, config):
     pass
-def spin():
-    print("initializing")
-    for _ in range(1000000000):
-        pass
-spin()
-`)
-	runtime := New(ctx, mcs.NewClusterState("node-1"), Options{Print: func(string) { entered <- struct{}{} }})
+`, server.URL))
+	runtime := New(ctx, mcs.NewClusterState("node-1"), Options{})
 	finished := make(chan error, 1)
 	go func() { finished <- runtime.Load(root, "renderer.star", nil) }()
 	select {
@@ -620,19 +639,103 @@ spin()
 			t.Fatalf("initialization error=%v", err)
 		}
 	case <-time.After(5 * time.Second):
-		t.Fatal("SDK import ignored cancellation")
+		t.Fatal("imported initialization ignored cancellation")
 	}
 }
 
-func TestSDKRejectsLegacyNativeHostImport(t *testing.T) {
+func TestRendererSupportsExistingNativeHostImport(t *testing.T) {
 	root := t.TempDir()
 	rendererFile(t, root, "renderer.star", `
 load("mcs_runtime", "host")
 def configure(cluster, config):
+    cluster.on_render("node-1", "probe", lambda call: {"stdout": host.decode_base64("bmF0aXZl")})
+`)
+	runtime := New(t.Context(), mcs.NewClusterState("node-1"), Options{})
+	if err := runtime.Load(root, "renderer.star", nil); err != nil {
+		t.Fatal(err)
+	}
+	if result := runtime.HandleCommand("node-1", "probe"); result.ExitCode != 0 || result.Stdout != "native" {
+		t.Fatalf("native import renderer = %+v", result)
+	}
+}
+
+func TestRendererEnvironmentIsFrozenAndRequestScoped(t *testing.T) {
+	root := t.TempDir()
+	rendererFile(t, root, "renderer.star", `
+def configure(cluster, config):
+    def render(call):
+        if call.command == "env-probe mutate":
+            call.env["CONFIG"] = "changed"
+        return {"stdout": call.env.get("CONFIG", "<unset>")}
+    cluster.on_render("node-1", "env-probe", render)
+`)
+	runtime := New(t.Context(), mcs.NewClusterState("node-1"), Options{})
+	if runtime.NeedsCommandEnvironment() {
+		t.Fatal("an unconfigured runtime requested environment capture")
+	}
+	if err := runtime.Load(root, "renderer.star", nil); err != nil {
+		t.Fatal(err)
+	}
+	if !runtime.NeedsCommandEnvironment() {
+		t.Fatal("configured renderer did not request environment capture")
+	}
+	for _, value := range []string{"quoted '\" 日本語\n", "second request"} {
+		result := runtime.HandleCommandWithEnvironment("node-1", "env-probe", map[string]string{"CONFIG": value})
+		if result.ExitCode != 0 || result.Stdout != value {
+			t.Fatalf("renderer result = %+v, want %q", result, value)
+		}
+	}
+	result := runtime.HandleCommand("node-1", "env-probe")
+	if result.ExitCode != 0 || result.Stdout != "<unset>" {
+		t.Fatalf("environment leaked into the next request: %+v", result)
+	}
+	result = runtime.HandleCommand("node-1", "env-probe mutate")
+	if result.ExitCode == 0 || !strings.Contains(result.Stderr, "frozen") {
+		t.Fatalf("mutable environment result = %+v", result)
+	}
+}
+
+func TestRendererLoadBoundsTopLevelExecution(t *testing.T) {
+	root := t.TempDir()
+	rendererFile(t, root, "renderer.star", `
+def spin():
+    for _ in range(1000000000):
+        pass
+spin()
+def configure(cluster, config):
     pass
 `)
-	runtime := New(context.Background(), mcs.NewClusterState("node-1"), Options{})
-	if err := runtime.Load(root, "renderer.star", nil); err == nil || !strings.Contains(err.Error(), "must end with .star") {
-		t.Fatalf("legacy import error = %v", err)
+	runtime := New(t.Context(), mcs.NewClusterState("node-1"), Options{CallbackTimeout: time.Second})
+	if err := runtime.Load(root, "renderer.star", nil); err == nil || (!strings.Contains(err.Error(), "too many steps") && !strings.Contains(err.Error(), "deadline exceeded")) {
+		t.Fatalf("unbounded initialization result = %v", err)
+	}
+}
+
+func TestQueuedRendererRetainsItsExecutionBudget(t *testing.T) {
+	const budget = 200 * time.Millisecond
+	runtime := New(t.Context(), mcs.NewClusterState("node-1"), Options{CallbackTimeout: budget})
+	<-runtime.turn
+	handler := starlark.NewBuiltin("ready", func(_ *starlark.Thread, _ *starlark.Builtin, _ starlark.Tuple, _ []starlark.Tuple) (starlark.Value, error) {
+		return starlark.None, nil
+	})
+	finished := make(chan error, 1)
+	go func() {
+		_, _, err := runtime.render(handler, 1, "node-1", mcs.RenderContext{Node: mcs.NodeState{ID: "node-1"}}, nil)
+		finished <- err
+	}()
+	// A queued callback must survive another callback holding the slot beyond its budget.
+	select {
+	case err := <-finished:
+		t.Fatalf("queue wait consumed execution budget: %v", err)
+	case <-time.After(2 * budget):
+	}
+	runtime.turn <- struct{}{}
+	select {
+	case err := <-finished:
+		if err != nil {
+			t.Fatalf("queued callback = %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("queued callback did not run after the slot was released")
 	}
 }

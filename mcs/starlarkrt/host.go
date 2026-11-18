@@ -37,7 +37,7 @@ func callbackContext(thread *starlark.Thread, fallback context.Context) context.
 
 // HostModule gives trusted local renderers the same bounded I/O primitives in
 // tests and standalone runs, without teaching the simulator application protocols.
-// The configured SDK namespace exposes these capabilities as mcs_runtime.host.
+// Both native imports and mcs_runtime.host expose these capabilities.
 func HostModule(ctx context.Context) starlark.StringDict {
 	return starlark.StringDict{
 		"host": &starlarkstruct.Module{Name: "host", Members: starlark.StringDict{
@@ -45,7 +45,7 @@ func HostModule(ctx context.Context) starlark.StringDict {
 				if err := starlark.UnpackArgs("host.now", args, kwargs); err != nil {
 					return nil, err
 				}
-				return starlark.String(time.Now().UTC().Format(time.RFC3339Nano)), nil
+				return starlark.String(time.Now().UTC().Format(time.RFC3339)), nil
 			}),
 			"decode_base64": starlark.NewBuiltin("host.decode_base64", decodeBase64),
 			"post_form": starlark.NewBuiltin("host.post_form", func(thread *starlark.Thread, _ *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
@@ -117,22 +117,23 @@ func postForm(ctx context.Context, args starlark.Tuple, kwargs []starlark.Tuple)
 	escape := strings.NewReplacer("\\", "\\\\", "\"", "\\\"")
 	header.Set("Content-Disposition", fmt.Sprintf("form-data; name=\"%s\"; filename=\"%s\"", escape.Replace(fileField), escape.Replace(fileName)))
 	header.Set("Content-Type", contentType)
-	part, err := form.CreatePart(header)
-	if err != nil {
+	if _, err := form.CreatePart(header); err != nil {
 		return nil, err
 	}
-	if _, writeErr := io.WriteString(part, body); writeErr != nil {
-		return nil, writeErr
-	}
+	// Stream the existing body string to avoid retaining a second upload-sized copy.
+	prefix := bytes.Clone(encoded.Bytes())
+	encoded.Reset()
 	if closeErr := form.Close(); closeErr != nil {
 		return nil, closeErr
 	}
+	payload := io.MultiReader(bytes.NewReader(prefix), strings.NewReader(body), bytes.NewReader(encoded.Bytes()))
 	requestCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	request, err := http.NewRequestWithContext(requestCtx, http.MethodPost, address, &encoded)
+	request, err := http.NewRequestWithContext(requestCtx, http.MethodPost, address, payload)
 	if err != nil {
 		return nil, err
 	}
+	request.ContentLength = int64(len(prefix)) + int64(len(body)) + int64(encoded.Len())
 	request.Header.Set("Content-Type", form.FormDataContentType())
 	// Upload URLs carry their own authorization; never forward it to redirects.
 	client := &http.Client{CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse }}

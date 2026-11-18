@@ -1,10 +1,10 @@
 # Local renderer runtime
 
 This package connects trusted local Starlark renderers to MCS state and command
-execution. Script loading, dependency resolution and callback execution use the
-shared [`sdk/scriptrt`](../../sdk/scriptrt) runtime. MCS supplies command routing,
-snapshots and native host capabilities; application protocols stay in external
-script bundles.
+execution. It uses the SDK's [`CoreStarlarkBuiltins`](../../sdk/scriptrt) and the
+same `ExecFileOptions` / `starlark.Call` execution path as `sdk/scripttest`.
+Both hosts share response conversion, target aliases, route precedence and
+snapshot-scope selection. Application protocols stay in external script bundles.
 
 ## Entrypoint
 
@@ -35,10 +35,14 @@ The list is validated and copied during registration, so later list mutations
 do not change the scope. Control-route aliases are not snapshot node IDs.
 
 A selected handler receives a post-action `call` value with `target`, `command`,
-`sequence`, `mode`, `action`, `node`, and `nodes`, following the script test SDK's
-snapshot contract. Renderer inputs are supplied through command arguments and
-the explicit configuration dict. The runtime does not capture SSH environment
-variables or expose `call.env`.
+`sequence`, `mode`, `action`, `node`, `nodes`, and `env`, following the script test
+SDK's snapshot contract. `call.env` is a frozen dict of the current SSH request's
+environment variables, including exports from the managed command wrapper. It
+is empty when the request supplies none and never inherits the server process's
+environment. Managed exports override SSH session values. Captured environment
+names and values are limited to 1 MiB in total per request. Ordinary handlers
+without render routes keep streaming unused environment values without capture.
+Renderer configuration and explicit command arguments remain available.
 Returning `None` tries the next matching handler. If all handlers decline, the Go
 renderer uses its ordinary unfiltered, lazy live inventory and reservations;
 the snapshot scope applies only to the callback. The command action is not
@@ -49,23 +53,23 @@ changes already applied. They do not roll back those changes.
 The ordinary shell dispatcher retains gates, cleanup, and grouped execution.
 Only matching executed primitives reach the callback. State snapshots remain
 isolated while callbacks or uploads run. Each route retains submission order;
-callbacks run serially outside the MCS state lock. Context cancellation and a
-callback timeout bound handler execution. Imports and top-level initialization
-use the SDK's ordinary loader; callback cancellation and timeouts do not interrupt
-that initialization. See [the test API](../../cmd/maestroctl/SCRIPT_TESTS.md)
+callbacks run serially outside the MCS state lock. `Options.CallbackTimeout`
+bounds initialization (including imports and `configure`) and each active callback.
+All script execution also has a 10-million-step limit. Waiting for a callback's
+execution slot does not consume its execution timeout; parent cancellation still
+interrupts the queue wait. See [the test API](../../cmd/maestroctl/SCRIPT_TESTS.md)
 for the snapshot fields and command execution contract.
 
 ## Host capabilities
 
-Renderers use the SDK-configured `mcs_runtime` namespace in the entrypoint and
-imported scripts:
+Renderers import the native host in entrypoints and imported scripts:
 
 ```starlark
-host = mcs_runtime.host
+load("mcs_runtime", "host")
 ```
 
-The SDK's `load()` resolves `.star` files; `load("mcs_runtime", "host")` is not
-supported. Existing bundles using that import need the assignment above.
+The predeclared `mcs_runtime.host` namespace is also available. Existing bundles
+can keep their native import unchanged.
 
 The host provides:
 
@@ -78,12 +82,12 @@ The host provides:
   failures return status zero with an error. Cancellation propagates.
 
 HTTP calls have a 10-second timeout and a 1 MiB response limit. Redirects are
-not followed. The host exposes no subprocess, environment, or filesystem
+not followed. The host exposes no subprocess, process environment, or filesystem
 capabilities to Starlark. Imported files, including symlink targets, must stay
 within the explicit root. Cyclic imports and missing configuration entrypoints
 are errors.
 
 The caller supplies renderer settings through `config`. Application-specific
-upload configuration belongs in command arguments. Renderers can use
+upload configuration belongs in command arguments or the SSH request environment. Renderers can use
 `host.post_form` to upload results to the destination supplied by their caller;
 the loader does not configure an object-store client or credentials.

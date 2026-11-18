@@ -1,8 +1,8 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-// Package starlarkrt loads state-backed Starlark renderers for MCS SSH services
-// without application protocol dependencies.
+// Package starlarkrt shares the state-backed renderer contract between script
+// tests and long-running local simulators without application protocol dependencies.
 package starlarkrt
 
 import (
@@ -16,11 +16,11 @@ import (
 	"github.com/dsx-ai-factory/remediation-orchestrator/third_party/starlark-go/starlarkstruct"
 )
 
-// CallValue isolates renderer input from live cluster changes and gives
-// callbacks the post-action snapshot and original command text.
+// CallValue isolates renderer input from live cluster changes and gives both
+// runtimes the same post-action snapshot and original command text.
 // Optional node IDs restrict a shared capture to one route's declared scope.
 // Nil preserves the capture; an explicit empty slice exposes no peer nodes.
-func CallValue(target string, sequence int, ctx mcs.RenderContext, snapshotNodeIDs ...string) (starlark.Value, error) {
+func CallValue(target string, sequence int, ctx mcs.RenderContext, environment map[string]string, snapshotNodeIDs ...string) (starlark.Value, error) {
 	currentNode, err := nodeValue(ctx.Node)
 	if err != nil {
 		return nil, err
@@ -53,7 +53,13 @@ func CallValue(target string, sequence int, ctx mcs.RenderContext, snapshotNodeI
 			return nil, setErr
 		}
 	}
+	env, err := stringMap(environment)
+	if err != nil {
+		return nil, err
+	}
+	env.Freeze()
 	return starlarkstruct.FromStringDict(starlarkstruct.Default, starlark.StringDict{
+		"env":      env,
 		"target":   starlark.String(target),
 		"command":  starlark.String(ctx.Event.Command),
 		"sequence": starlark.MakeInt(sequence),

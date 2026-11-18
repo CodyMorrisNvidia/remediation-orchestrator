@@ -15,6 +15,7 @@ import (
 	"github.com/dsx-ai-factory/remediation-orchestrator/mcs"
 	mcsrender "github.com/dsx-ai-factory/remediation-orchestrator/mcs/render"
 	"github.com/dsx-ai-factory/remediation-orchestrator/mcs/simcore"
+	"github.com/dsx-ai-factory/remediation-orchestrator/mcs/starlarkrt"
 	"github.com/dsx-ai-factory/remediation-orchestrator/testenv"
 	"github.com/dsx-ai-factory/remediation-orchestrator/testenv/mcsenv"
 	"github.com/dsx-ai-factory/remediation-orchestrator/third_party/starlark-go/starlark"
@@ -164,6 +165,20 @@ func (c *mcsCluster) sync(thread *starlark.Thread) error {
 // HandleCommand preserves whole-command static overrides. Render routes compose
 // after each primitive's effects so scripts can use independent adapters.
 func (c *mcsCluster) HandleCommand(target, command string) *simcore.CommandResult {
+	return c.HandleCommandWithEnvironment(target, command, nil)
+}
+
+// NeedsCommandEnvironment keeps ordinary simulations on the streaming SSH path
+// so large diagnostic environments are not retained when no adapter uses them.
+func (c *mcsCluster) NeedsCommandEnvironment() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.renderers) != 0
+}
+
+// HandleCommandWithEnvironment keeps SSH input local to the invocation so
+// concurrent submissions cannot overwrite each other's adapter settings.
+func (c *mcsCluster) HandleCommandWithEnvironment(target, command string, environment map[string]string) *simcore.CommandResult {
 	result, invocation, ok := c.commandRoute(c.nodeKey(target), command)
 	if !ok {
 		return c.handler.HandleCommand(target, command)
@@ -171,16 +186,14 @@ func (c *mcsCluster) HandleCommand(target, command string) *simcore.CommandResul
 	if invocation == nil {
 		return &result
 	}
+	invocation.environment = environment
 	return c.handleRenderCommand(target, command, invocation)
 }
 
-// nodeKey names a command target by its node ID, or keeps a target that is no
-// node, such as the Slurm control row.
+// nodeKey shares target resolution so renderer bundles behave the same in
+// script tests and standalone services, including bridge control aliases.
 func (c *mcsCluster) nodeKey(target string) string {
-	if nodeID, ok := c.cluster.ResolveNodeID(target); ok {
-		return nodeID
-	}
-	return target
+	return starlarkrt.RouteTarget(c.cluster, target)
 }
 
 func (c *mcsCluster) nodeID(target string) (string, error) {
@@ -340,13 +353,11 @@ func (c *mcsCluster) onCommand(_ *starlark.Thread, _ *starlark.Builtin, args sta
 	if err := starlark.UnpackArgs("mcs.on_command", args, kwargs, "node", &target, "substring", &substring, "responses", &responses); err != nil {
 		return nil, err
 	}
-	node := target
-	if target != simcore.ControlNode {
-		nodeID, err := c.nodeID(target)
-		if err != nil {
+	node := c.nodeKey(target)
+	if node != simcore.ControlNode {
+		if _, err := c.nodeID(node); err != nil {
 			return nil, err
 		}
-		node = nodeID
 	}
 	if substring == "" || responses.Len() == 0 {
 		return nil, errors.New("mcs.on_command needs a substring and at least one response")
@@ -390,7 +401,7 @@ func commandResult(value starlark.Value) (simcore.CommandResult, error) {
 			return simcore.CommandResult{}, err
 		}
 	}
-	response, err := renderResponse(responseFields)
+	response, err := starlarkrt.Response(responseFields)
 	if err != nil {
 		return simcore.CommandResult{}, err
 	}

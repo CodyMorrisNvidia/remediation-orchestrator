@@ -69,13 +69,17 @@ func TestHostDecodeBase64AndClock(t *testing.T) {
 		t.Fatal(err)
 	}
 	text, _ := starlark.AsString(value)
-	if _, err := time.Parse(time.RFC3339Nano, text); err != nil || !strings.HasSuffix(text, "Z") {
-		t.Fatalf("clock = %q, %v", text, err)
+	timestamp, err := time.Parse(time.RFC3339, text)
+	if err != nil || timestamp.UTC().Format(time.RFC3339) != text {
+		t.Fatalf("clock = %q, %v; want UTC RFC3339 with second precision", text, err)
 	}
 }
 
 func TestHostPostFormPreservesFieldsContentTypeAndHTTPFailure(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+		if request.ContentLength <= int64(len("{\"ok\":true}")) || len(request.TransferEncoding) != 0 {
+			t.Errorf("upload framing: content length = %d, transfer encoding = %v", request.ContentLength, request.TransferEncoding)
+		}
 		if err := request.ParseMultipartForm(1 << 20); err != nil {
 			t.Error(err)
 			http.Error(w, err.Error(), http.StatusBadRequest)

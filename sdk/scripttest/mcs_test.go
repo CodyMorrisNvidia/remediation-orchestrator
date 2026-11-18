@@ -135,6 +135,17 @@ def run(cmd, node_id="", hostname=""):
     result = command.execute(node_id, cmd, hostname=hostname)
     return {"stdout": result.stdout, "exit_code": result.exit_code}
 
+def env_probe(host, variables):
+    '''Read the environment through two grouped command renderers.
+
+    Args:
+        host: string, target node.
+        variables: dict[string:string], command environment.
+    Returns:
+        string: renderer output.
+    '''
+    return ssh.bash(host, "(\\nenv-probe\\nenv-probe\\n)", env=variables).stdout
+
 def reserve(node_id, reservation):
     '''Add a node to a reservation.
 
@@ -285,6 +296,15 @@ def test_mcs():
     assert.eq(env.call("nodes.star", "run", args={"node_id": "S1", "cmd": "inline-check"}).value["stdout"], "sampled\n")
     cluster.on_render("node1", "inline-check", lambda call: {"stdout": "rendered sample\n"})
     assert.eq(env.call("nodes.star", "run", args={"node_id": "S1", "cmd": "inline-check"}).value["stdout"], "rendered sample\n")
+
+    def environment_response(call):
+        assert.fails(lambda: call.env.update({"CONFIG": "changed"}), "frozen")
+        return {"stdout": call.env.get("CONFIG", "<unset>") + "\n"}
+
+    cluster.on_render("node1", "env-probe", environment_response)
+    expected = "quoted '\" 日本語\nlast line\n"
+    assert.eq(env.call("nodes.star", "env_probe", args={"host": "node1", "variables": {"CONFIG": expected}}).value, (expected + "\n") * 2)
+    assert.eq(env.call("nodes.star", "env_probe", args={"host": "node1", "variables": {}}).value, "<unset>\n" * 2)
 
     cluster.on_command("S1", "gpu-probe", [{"disconnect": True}, {"stdout": "probe failed\n", "exit_code": 3}])
     assert.eq(env.call("nodes.star", "run", args={"node_id": "S1", "cmd": "gpu-probe --all"}).value, {"stdout": "probe failed\n", "exit_code": 3})
@@ -560,7 +580,7 @@ func TestCommandResponseParsing(t *testing.T) {
 			renderer := &commandRenderer{handler: starlark.NewBuiltin("response", func(_ *starlark.Thread, _ *starlark.Builtin, _ starlark.Tuple, _ []starlark.Tuple) (starlark.Value, error) {
 				return value, nil
 			})}
-			response, handled, err := harness.callCommandRenderer(renderer, 1, "node-1", mcs.RenderContext{Node: mcs.NodeState{ID: "node-1"}})
+			response, handled, err := harness.callCommandRenderer(renderer, 1, "node-1", mcs.RenderContext{Node: mcs.NodeState{ID: "node-1"}}, nil)
 			want := mcs.CommandResponse{Stdout: tc.want.Stdout, Stderr: tc.want.Stderr, ExitCode: tc.want.ExitCode}
 			if (err != nil) != tc.renderErr || handled != (!tc.renderErr && !tc.declined) || err == nil && response != want {
 				t.Errorf("render response = %+v, handled = %t, error = %v; want %+v, error = %t", response, handled, err, want, tc.renderErr)
@@ -785,7 +805,7 @@ def render(call):
 	// Re-rendering the same captured context also proves that mutable callback
 	// values cannot change either the captured Go state or subsequent calls.
 	for sequence := 1; sequence <= 2; sequence++ {
-		_, handled, renderErr := harness.callCommandRenderer(renderer, sequence, "node-1", snapshot)
+		_, handled, renderErr := harness.callCommandRenderer(renderer, sequence, "node-1", snapshot, nil)
 		if renderErr != nil || !handled {
 			t.Fatalf("callback %d: handled %t, error %v", sequence, handled, renderErr)
 		}
