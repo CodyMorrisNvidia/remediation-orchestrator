@@ -1,0 +1,17 @@
+load("@rules_go//go:def.bzl", "go_library")
+
+go_library(
+    name = "renderer",
+    srcs = [
+        "routing.go",
+        "value.go",
+    ],
+    importpath = "github.com/dsx-ai-factory/remediation-orchestrator/mcs/renderer",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//mcs",
+        "//mcs/simcore",
+        "//third_party/starlark-go/starlark",
+        "//third_party/starlark-go/starlarkstruct",
+    ],
+)

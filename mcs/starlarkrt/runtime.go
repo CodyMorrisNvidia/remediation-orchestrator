@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+// Package starlarkrt hosts trusted local renderer scripts so MCS services can
+// extend command responses without embedding application protocols.
 package starlarkrt
 
 import (
@@ -14,6 +16,7 @@ import (
 	"time"
 
 	"github.com/dsx-ai-factory/remediation-orchestrator/mcs"
+	mcsrenderer "github.com/dsx-ai-factory/remediation-orchestrator/mcs/renderer"
 	"github.com/dsx-ai-factory/remediation-orchestrator/mcs/simcore"
 	"github.com/dsx-ai-factory/remediation-orchestrator/sdk/scriptrt"
 	"github.com/dsx-ai-factory/remediation-orchestrator/third_party/starlark-go/starlark"
@@ -210,7 +213,7 @@ func (r *Runtime) HandleCommandWithEnvironment(target, command string, environme
 // selectRenderer avoids copying peers for unrelated commands in a grouped
 // script while keeping all matching handlers on one post-action snapshot.
 func (r *Runtime) selectRenderer(target, command string, candidates []invocationRoute, environment map[string]string) (mcs.RendererFunc, []string) {
-	routes, nodeIDs := SelectRendererRoutes(command, candidates)
+	routes, nodeIDs := mcsrenderer.SelectRendererRoutes(command, candidates)
 	if len(routes) == 0 {
 		return nil, nil
 	}
@@ -229,7 +232,7 @@ func (r *Runtime) selectRoutes(target, command string) *invocation {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	routes := r.routes[r.nodeKey(target)]
-	patterns := MatchingRoutePatterns(command, routes)
+	patterns := mcsrenderer.MatchingRoutePatterns(command, routes)
 	if len(patterns) == 0 {
 		return nil
 	}
@@ -256,7 +259,7 @@ func (r *Runtime) render(handler starlark.Callable, sequence int, target string,
 	defer func() { r.turn <- struct{}{} }()
 	ctx, cancel := context.WithTimeout(r.ctx, r.options.CallbackTimeout)
 	defer cancel()
-	call, err := CallValue(target, sequence, snapshot, environment, snapshotNodeIDs...)
+	call, err := mcsrenderer.CallValue(target, sequence, snapshot, environment, snapshotNodeIDs...)
 	if err != nil {
 		return mcs.CommandResponse{}, false, err
 	}
@@ -273,7 +276,7 @@ func (r *Runtime) render(handler starlark.Callable, sequence int, target string,
 	if _, ok := value.(*starlark.Dict); !ok {
 		return mcs.CommandResponse{}, false, fmt.Errorf("mcs.on_render: handler must return a dict or None, got %s", value.Type())
 	}
-	response, err := Response(value)
+	response, err := mcsrenderer.Response(value)
 	if err != nil {
 		err = fmt.Errorf("mcs.on_render: %w", err)
 	}
@@ -314,7 +317,7 @@ func commandError(err error) *simcore.CommandResult {
 }
 
 func (r *Runtime) nodeKey(target string) string {
-	return RouteTarget(r.cluster, target)
+	return mcsrenderer.RouteTarget(r.cluster, target)
 }
 
 func (r invocationRoute) RendererScope() (string, []string) {
@@ -348,7 +351,11 @@ func (r *Runtime) nodes(_ *starlark.Thread, _ *starlark.Builtin, args starlark.T
 		ids[i] = node.ID
 	}
 	sort.Strings(ids)
-	return stringList(ids), nil
+	values := make([]starlark.Value, len(ids))
+	for i, id := range ids {
+		values[i] = starlark.String(id)
+	}
+	return starlark.NewList(values), nil
 }
 
 func (r *Runtime) onRender(_ *starlark.Thread, _ *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {

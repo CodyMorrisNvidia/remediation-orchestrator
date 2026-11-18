@@ -3,8 +3,10 @@
 This package connects trusted local Starlark renderers to MCS state and command
 execution. It uses the SDK's [`CoreStarlarkBuiltins`](../../sdk/scriptrt) and the
 same `ExecFileOptions` / `starlark.Call` execution path as `sdk/scripttest`.
-Both hosts share response conversion, target aliases, route precedence and
-snapshot-scope selection. Application protocols stay in external script bundles.
+Both hosts use [`mcs/renderer`](../renderer) for response conversion, target
+aliases, route precedence and snapshot-scope selection. That shared package
+has no dependency on either script executor; `sdk/scripttest` retains its own
+execution lifecycle. Application protocols stay in external script bundles.
 
 ## Entrypoint
 

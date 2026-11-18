@@ -8,8 +8,8 @@ import (
 	"fmt"
 
 	"github.com/dsx-ai-factory/remediation-orchestrator/mcs"
+	mcsrenderer "github.com/dsx-ai-factory/remediation-orchestrator/mcs/renderer"
 	"github.com/dsx-ai-factory/remediation-orchestrator/mcs/simcore"
-	"github.com/dsx-ai-factory/remediation-orchestrator/mcs/starlarkrt"
 	"github.com/dsx-ai-factory/remediation-orchestrator/third_party/starlark-go/starlark"
 )
 
@@ -65,7 +65,7 @@ func (c *mcsCluster) handleRenderCommand(target, command string, invocation *com
 // selectCommandRenderer bounds copying to adapters for this primitive. A later
 // command's whole-cluster report must not enlarge a node-only probe's snapshot.
 func (c *mcsCluster) selectCommandRenderer(target, command string, candidates []commandRenderRoute, environment map[string]string) (mcs.RendererFunc, []string) {
-	routes, nodeIDs := starlarkrt.SelectRendererRoutes(command, candidates)
+	routes, nodeIDs := mcsrenderer.SelectRendererRoutes(command, candidates)
 	if len(routes) == 0 {
 		return nil, nil
 	}
@@ -83,13 +83,13 @@ func (c *mcsCluster) selectCommandRenderer(target, command string, candidates []
 func (c *mcsCluster) commandRoute(node, command string) (simcore.CommandResult, *commandRenderInvocation, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	substrings := starlarkrt.MatchingRoutePatterns(command, c.renderers[node])
-	static := starlarkrt.MatchingRoutePatterns(command, c.commands[node])
+	substrings := mcsrenderer.MatchingRoutePatterns(command, c.renderers[node])
+	static := mcsrenderer.MatchingRoutePatterns(command, c.commands[node])
 	if len(substrings) == 0 && len(static) == 0 {
 		return simcore.CommandResult{}, nil, false
 	}
 	// Static responses model failures before state changes and win exact ties.
-	if len(static) > 0 && (len(substrings) == 0 || starlarkrt.CompareRoutePatterns(static[0], substrings[0]) <= 0) {
+	if len(static) > 0 && (len(substrings) == 0 || mcsrenderer.CompareRoutePatterns(static[0], substrings[0]) <= 0) {
 		responses := c.commands[node][static[0]]
 		result := responses.results[responses.next]
 		if responses.next < len(responses.results)-1 {
@@ -130,7 +130,7 @@ func (c *mcsCluster) callCommandRenderer(renderer *commandRenderer, sequence int
 
 func (c *mcsCluster) renderCommand(thread *starlark.Thread, renderer *commandRenderer, sequence int, target string, ctx mcs.RenderContext, environment map[string]string) (mcs.CommandResponse, bool, error) {
 	thread.SetLocal(renderCallbackLocal, true)
-	call, err := starlarkrt.CallValue(target, sequence, ctx, environment, renderer.snapshotNodeIDs...)
+	call, err := mcsrenderer.CallValue(target, sequence, ctx, environment, renderer.snapshotNodeIDs...)
 	if err != nil {
 		return mcs.CommandResponse{}, false, err
 	}
@@ -144,7 +144,7 @@ func (c *mcsCluster) renderCommand(thread *starlark.Thread, renderer *commandRen
 	if _, ok := value.(*starlark.Dict); !ok {
 		return mcs.CommandResponse{}, false, fmt.Errorf("handler must return a dict or None, got %s", value.Type())
 	}
-	response, err := starlarkrt.Response(value)
+	response, err := mcsrenderer.Response(value)
 	return response, err == nil, err
 }
 

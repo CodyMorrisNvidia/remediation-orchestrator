@@ -1,9 +1,9 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-// Package starlarkrt shares the state-backed renderer contract between script
-// tests and long-running local simulators without application protocol dependencies.
-package starlarkrt
+// Package renderer keeps the command contract consistent across test and service
+// hosts without depending on either host's script execution runtime.
+package renderer
 
 import (
 	"fmt"

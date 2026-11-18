@@ -8,14 +8,13 @@ go_library(
     name = "starlarkrt",
     srcs = [
         "host.go",
-        "routing.go",
         "runtime.go",
-        "value.go",
     ],
     importpath = "github.com/dsx-ai-factory/remediation-orchestrator/mcs/starlarkrt",
     visibility = ["//visibility:public"],
     deps = [
         "//mcs",
+        "//mcs/renderer",
         "//mcs/simcore",
         "//sdk/scriptrt",
         "//third_party/starlark-go/starlark",

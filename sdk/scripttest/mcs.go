@@ -14,8 +14,8 @@ import (
 
 	"github.com/dsx-ai-factory/remediation-orchestrator/mcs"
 	mcsrender "github.com/dsx-ai-factory/remediation-orchestrator/mcs/render"
+	mcsrenderer "github.com/dsx-ai-factory/remediation-orchestrator/mcs/renderer"
 	"github.com/dsx-ai-factory/remediation-orchestrator/mcs/simcore"
-	"github.com/dsx-ai-factory/remediation-orchestrator/mcs/starlarkrt"
 	"github.com/dsx-ai-factory/remediation-orchestrator/testenv"
 	"github.com/dsx-ai-factory/remediation-orchestrator/testenv/mcsenv"
 	"github.com/dsx-ai-factory/remediation-orchestrator/third_party/starlark-go/starlark"
@@ -193,7 +193,7 @@ func (c *mcsCluster) HandleCommandWithEnvironment(target, command string, enviro
 // nodeKey shares target resolution so renderer bundles behave the same in
 // script tests and standalone services, including bridge control aliases.
 func (c *mcsCluster) nodeKey(target string) string {
-	return starlarkrt.RouteTarget(c.cluster, target)
+	return mcsrenderer.RouteTarget(c.cluster, target)
 }
 
 func (c *mcsCluster) nodeID(target string) (string, error) {
@@ -401,7 +401,7 @@ func commandResult(value starlark.Value) (simcore.CommandResult, error) {
 			return simcore.CommandResult{}, err
 		}
 	}
-	response, err := starlarkrt.Response(responseFields)
+	response, err := mcsrenderer.Response(responseFields)
 	if err != nil {
 		return simcore.CommandResult{}, err
 	}
