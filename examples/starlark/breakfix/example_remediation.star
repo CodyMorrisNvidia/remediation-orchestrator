@@ -101,7 +101,7 @@ def _get_request(hostname):
 def _prepare_node(hostname):
     request = _get_request(hostname)
     if request.get("status") == "resolved":
-        return RemediationStates.COMPLETE
+        return request
     if request.get("status") not in ["pending", "remediating", "failed", "needs_attention"]:
         fail("remediation request has unsupported status for node " + hostname)
 

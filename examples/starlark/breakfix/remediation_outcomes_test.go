@@ -6,6 +6,7 @@ package breakfix
 import (
 	"fmt"
 	"net/http"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -27,6 +28,31 @@ func TestExampleRemediationSuccess(t *testing.T) {
 	}
 	f.assertPowerCalls(t, 1, http.StatusOK)
 	f.assertPinnedJob(t)
+
+	t.Run("resolved_request_reentry", func(t *testing.T) {
+		before := f.request(t)
+		if err := f.bcm.UpdateNodeStatus(exampleHost, bcmsim.UpdateNodeStatusArgs{Status: "DOWN"}); err != nil {
+			t.Fatal(err)
+		}
+		f.controller(t, "scontrol", "update", "NodeName="+exampleHost, "State=DRAIN", "Reason="+exampleDrainReason)
+		f.syncSlurm(t)
+		f.assertDrained(t)
+
+		run := f.remediate(t)
+		f.await(t, run)
+		history := f.history(t, run)
+		assertNoResume(t, history)
+		assertNoResolution(t, history)
+		if len(history.Descendants) != 0 {
+			t.Fatal("resolved request launched another child workflow")
+		}
+		f.assertPowerCalls(t, 1, http.StatusOK)
+		f.assertBCM(t, "DOWN")
+		f.assertDrained(t)
+		if after := f.request(t); !reflect.DeepEqual(before, after) {
+			t.Fatalf("resolved request changed: before=%v after=%v", before, after)
+		}
+	})
 }
 
 func TestExampleUnsafeEntrypointWaitsForActiveWork(t *testing.T) {
