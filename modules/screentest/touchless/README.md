@@ -165,8 +165,8 @@ loads.
   relocating it to the next phase's placement); the
   terminal `to_role` graduates the node (see Pipeline shape). A terminal
   phase may also declare
-  `"fitness_policy": {"policy_id": ..., "policy_version": ...}` (see Fitness
-  decisions).
+  `"fitness_policy": {"policy_id": ..., "policy_version": ..., "delay_seconds": ...}`
+  (see Fitness decisions).
 - `on_fail`: `node` is the one admitted level; `to_role` names the failure
   destination (see Roles).
 
@@ -192,7 +192,34 @@ happens once the whole domain has left. A spec naming a policy refuses at
 `begin_tick` unless the screentest module has a `shared_result_store_publisher`
 configured, so a missing store stops the tick instead of losing every decision.
 The store keeps a record per request, so a request retried after its answer
-was lost keeps a second decision, and the outcome holds the last. The policy
+was lost keeps a second decision, and the outcome holds the last.
+
+When the screentest module's `shared_result_store_publisher` uses the
+`envelope` format, its posting URL is a publication destination rather than
+the store, so the pipeline publishes the request instead of asking for a
+decision (`DecideFitness`, sharedresultstore/fitness.go). The document has
+kind `fitness_request` and this payload:
+
+```json
+{
+  "schema_version": "fitness-request/1",
+  "message_id": "<UUIDv5 of the workflow run, the send time and the subject>",
+  "correlation_id": "<UUIDv5 of the workflow run>",
+  "sent_at": "2026-11-05T09:00:00Z",
+  "decide_after": "2026-11-05T09:30:00Z",
+  "fitness_policy_schema_policy_id": "domain.snst",
+  "fitness_policy_schema_policy_version": "v1",
+  "subject": {"target": {...}, "members": [...]}
+}
+```
+
+`decide_after` is `sent_at` plus the policy's `delay_seconds` (default 0),
+which gives the domain's results time to reach the store. A reader of the
+destination sends `policy_ref` and `subject` to the store's fitness decisions
+endpoint once `decide_after` has passed. The outcome's `fitness_decisions`
+then names the domain's `message_id` in place of a record and verdict. The
+store validates `subject` against the target definition of the policy's own
+schema version, so the request carries no schema of its own. The policy
 must judge a `DOMAIN`; loading refuses the key on a phase that is not terminal,
 not domain-grouped, or finishes in place, since nothing moves out of one.
 

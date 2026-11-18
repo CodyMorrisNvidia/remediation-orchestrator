@@ -7,8 +7,11 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"os"
+	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"go.temporal.io/sdk/workflow"
 
@@ -28,13 +31,20 @@ var testDomainSubject = FitnessSubject{
 	}}},
 }
 
+// directConfig posts to the store itself, so a decision is made when asked
+func directConfig() Config {
+	config := validConfig()
+	config.Format = "raw"
+	return config
+}
+
 func decideTest(t *testing.T, config *Config, client *fakeFilePoster) (FitnessDecision, error) {
 	t.Helper()
 	publisher, env := newTestPublisher(t, config, client)
 	var decision FitnessDecision
 	env.ExecuteWorkflow(func(ctx workflow.Context) error {
 		var err error
-		decision, err = publisher.DecideFitness(ctx, "domain.screen", "v1", testDomainSubject)
+		decision, err = publisher.DecideFitness(ctx, "domain.screen", "v1", testDomainSubject, 0)
 		return err
 	})
 	return decision, env.GetWorkflowError()
@@ -43,7 +53,7 @@ func decideTest(t *testing.T, config *Config, client *fakeFilePoster) (FitnessDe
 // The store gathers the evidence itself, so the request carries only the
 // policy reference and the subject
 func TestDecideFitnessPostsThePolicyAndSubject(t *testing.T) {
-	config := validConfig()
+	config := directConfig()
 	client := &fakeFilePoster{responses: []httpmodule.Response{{StatusCode: http.StatusCreated, Body: `{"record_id":"fdr-1","fitness_verdict":"NOT_FIT"}`}}}
 	decision, err := decideTest(t, &config, client)
 	if err != nil {
@@ -97,7 +107,7 @@ func TestConfiguredReadsTheRecordedConfiguration(t *testing.T) {
 // An error lands in workflow history, so a refusal carries the store's own
 // reason and never the response body, which can be a proxy's HTML page
 func TestDecideFitnessFailsWithoutAKeptDecision(t *testing.T) {
-	config := validConfig()
+	config := directConfig()
 	answering := func(status int, body string) *fakeFilePoster {
 		return &fakeFilePoster{responses: []httpmodule.Response{{StatusCode: status, Body: body}}}
 	}
@@ -131,14 +141,175 @@ func TestDecideFitnessFailsWithoutAKeptDecision(t *testing.T) {
 // A worker replaying a history that recorded the store as enabled may have no
 // HTTP module; the decision then fails before any request
 func TestDecideFitnessWithoutTheHTTPModule(t *testing.T) {
-	config := validConfig()
+	config := directConfig()
 	publisher, env := newTestPublisher(t, &config, &fakeFilePoster{})
 	publisher.client = nil
 	env.ExecuteWorkflow(func(ctx workflow.Context) error {
-		_, err := publisher.DecideFitness(ctx, "domain.screen", "v1", testDomainSubject)
+		_, err := publisher.DecideFitness(ctx, "domain.screen", "v1", testDomainSubject, 0)
 		return err
 	})
 	if err := env.GetWorkflowError(); err == nil || !strings.Contains(err.Error(), "require the HTTP module") {
 		t.Errorf("DecideFitness without the HTTP module = %v, want a refusal naming it", err)
+	}
+}
+
+const requestTestRunID = "0193a3c2-7d4e-7b3a-9c1f-5e6d7c8b9a01"
+
+// requestTest asks for a decision through an envelope destination and returns
+// the published envelope's fields and its decoded payload
+func requestTest(t *testing.T, client *fakeFilePoster, delay time.Duration) (FitnessDecision, map[string]any, FitnessRequest, error) {
+	t.Helper()
+	config := validConfig()
+	client.readFileBodies = true
+	publisher, env := newTestPublisher(t, &config, client)
+	env.SetStartTime(time.Date(2026, 11, 5, 9, 0, 0, 0, time.UTC))
+	var decision FitnessDecision
+	env.ExecuteWorkflow(func(ctx workflow.Context) error {
+		workflow.GetInfo(ctx).WorkflowExecution.RunID = requestTestRunID
+		var err error
+		decision, err = publisher.DecideFitness(ctx, "domain.screen", "v1", testDomainSubject, delay)
+		return err
+	})
+	if err := env.GetWorkflowError(); err != nil || len(client.bodies) == 0 {
+		return decision, nil, FitnessRequest{}, err
+	}
+	var envelope map[string]any
+	if err := json.Unmarshal([]byte(client.bodies[len(client.bodies)-1]), &envelope); err != nil {
+		t.Fatalf("envelope: %v", err)
+	}
+	var request FitnessRequest
+	if err := json.Unmarshal([]byte(envelope["ni_payload"].(string)), &request); err != nil {
+		t.Fatalf("payload: %v", err)
+	}
+	return decision, envelope, request, nil
+}
+
+// An envelope destination is not the store, so the request is published there
+// for a reader to decide once the delay has passed, and nothing is decided now
+func TestDecideFitnessPublishesARequestToAnEnvelopeDestination(t *testing.T) {
+	client := &fakeFilePoster{responses: []httpmodule.Response{acceptedResponse()}}
+	decision, envelope, request, err := requestTest(t, client, 30*time.Minute)
+	if err != nil {
+		t.Fatalf("DecideFitness: %v", err)
+	}
+	if len(client.calls) != 1 || client.calls[0].endpoint != validConfig().BaseURL {
+		t.Fatalf("POSTs = %+v, want one to the posting URL as configured", client.calls)
+	}
+	if decision.RecordID != "" || decision.Verdict != "" || decision.MessageID != request.MessageID {
+		t.Errorf("decision = %+v, want only the request's message id %s", decision, request.MessageID)
+	}
+	want := FitnessRequest{
+		SchemaVersion: FitnessRequestSchemaVersion,
+		MessageID:     request.MessageID,
+		CorrelationID: request.CorrelationID,
+		SentAt:        "2026-11-05T09:00:00Z",
+		DecideAfter:   "2026-11-05T09:30:00Z",
+		PolicyID:      "domain.screen",
+		PolicyVersion: "v1",
+		Subject:       testDomainSubject,
+	}
+	if !reflect.DeepEqual(request, want) {
+		t.Errorf("request = %+v, want %+v", request, want)
+	}
+	if request.MessageID == "" || request.CorrelationID == "" || request.MessageID == request.CorrelationID {
+		t.Errorf("ids = %q, %q; want two distinct ids", request.MessageID, request.CorrelationID)
+	}
+	for field, value := range map[string]string{
+		"s_document_kind":  FitnessRequestKind,
+		"s_document_id":    request.MessageID,
+		"s_correlation_id": request.CorrelationID,
+		"s_schema_version": FitnessRequestSchemaVersion,
+	} {
+		if envelope[field] != value {
+			t.Errorf("envelope %s = %v, want %s", field, envelope[field], value)
+		}
+	}
+}
+
+// A publication retried after a failed answer carries the same request, so a
+// reader never sees two ids for one ask
+func TestFitnessRequestKeepsItsIDAcrossRetries(t *testing.T) {
+	client := &fakeFilePoster{responses: []httpmodule.Response{{StatusCode: http.StatusServiceUnavailable}, acceptedResponse()}}
+	_, _, _, err := requestTest(t, client, 0)
+	if err != nil {
+		t.Fatalf("DecideFitness: %v", err)
+	}
+	if len(client.bodies) != 2 {
+		t.Fatalf("POSTs = %d, want a retry", len(client.bodies))
+	}
+	ids := make([]any, 0, 2)
+	for _, body := range client.bodies {
+		var envelope map[string]any
+		if err := json.Unmarshal([]byte(body), &envelope); err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, envelope["s_document_id"])
+	}
+	if ids[0] != ids[1] {
+		t.Errorf("ids = %v, want the same id on retry", ids)
+	}
+}
+
+// Two domains asked about at the same moment get their own requests
+func TestFitnessRequestIDsDifferBySubject(t *testing.T) {
+	config := validConfig()
+	client := &fakeFilePoster{responses: []httpmodule.Response{acceptedResponse(), acceptedResponse()}}
+	publisher, env := newTestPublisher(t, &config, client)
+	other := testDomainSubject
+	other.Target = v3.Target{
+		TargetIdentifiers: []v3.TargetIdentifier{{TargetID: "domain-b", TargetIDType: v3.TargetIDTypeName}},
+		TargetType:        v3.TargetTypeDomain,
+	}
+	var first, second FitnessDecision
+	env.ExecuteWorkflow(func(ctx workflow.Context) error {
+		workflow.GetInfo(ctx).WorkflowExecution.RunID = requestTestRunID
+		var err error
+		if first, err = publisher.DecideFitness(ctx, "domain.screen", "v1", testDomainSubject, 0); err != nil {
+			return err
+		}
+		second, err = publisher.DecideFitness(ctx, "domain.screen", "v1", other, 0)
+		return err
+	})
+	if err := env.GetWorkflowError(); err != nil {
+		t.Fatalf("DecideFitness: %v", err)
+	}
+	if first.MessageID == "" || first.MessageID == second.MessageID {
+		t.Errorf("message ids = %q, %q; want one per subject", first.MessageID, second.MessageID)
+	}
+}
+
+func TestFitnessRequestRefusesANegativeDelay(t *testing.T) {
+	client := &fakeFilePoster{}
+	if _, _, _, err := requestTest(t, client, -time.Second); err == nil || !strings.Contains(err.Error(), "negative") {
+		t.Errorf("DecideFitness = %v, want a refusal of the negative delay", err)
+	}
+	if len(client.calls) != 0 {
+		t.Errorf("POSTs = %d, want none", len(client.calls))
+	}
+}
+
+// The payload has exactly the fields of the example its reader is tested against
+func TestFitnessRequestMatchesTheReadersExample(t *testing.T) {
+	data, err := os.ReadFile("testdata/fitness_request.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var example FitnessRequest
+	if err = json.Unmarshal(data, &example); err != nil {
+		t.Fatal(err)
+	}
+	encoded, err := json.Marshal(example)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fromExample, fromStruct map[string]any
+	if err = json.Unmarshal(data, &fromExample); err != nil {
+		t.Fatal(err)
+	}
+	if err = json.Unmarshal(encoded, &fromStruct); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(fromExample, fromStruct) {
+		t.Errorf("example round trip = %v, want %v: the payload and the example disagree", fromStruct, fromExample)
 	}
 }
