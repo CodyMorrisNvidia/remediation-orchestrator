@@ -178,8 +178,19 @@ func (m *Module) waitForVPC(ctx workflow.Context, id string) (*Response, error) 
 	lastProgressAt := workflow.Now(ctx)
 	var previous *Response
 	for {
-		value, err := m.execute(ctx, operationArgs{Operation: "get_vpc", ID: id}).Get(ctx)
+		remaining := vpcReadyInactivityTimeout - workflow.Now(ctx).Sub(lastProgressAt)
+		if remaining <= 0 {
+			return nil, fmt.Errorf("VPC %q made no observable progress for %s", id, vpcReadyInactivityTimeout)
+		}
+		// Queueing and retries must not outlive the inactivity deadline.
+		value, err := m.execute(ctx, operationArgs{Operation: "get_vpc", ID: id}, func(options *workflow.ActivityOptions) {
+			options.ScheduleToCloseTimeout = min(options.ScheduleToCloseTimeout, remaining)
+			options.StartToCloseTimeout = min(options.StartToCloseTimeout, options.ScheduleToCloseTimeout)
+		}).Get(ctx)
 		if err != nil {
+			if workflow.Now(ctx).Sub(lastProgressAt) >= vpcReadyInactivityTimeout && !temporal.IsCanceledError(err) {
+				return nil, fmt.Errorf("VPC %q made no observable progress for %s: %w", id, vpcReadyInactivityTimeout, err)
+			}
 			return nil, err
 		}
 		if value == nil || value.ID != id {
@@ -199,7 +210,8 @@ func (m *Module) waitForVPC(ctx workflow.Context, id string) (*Response, error) 
 			return nil, fmt.Errorf("VPC %q made no observable progress for %s (last status %q)", id, vpcReadyInactivityTimeout, value.Status)
 		}
 		previous = value
-		if err := workflow.Sleep(ctx, vpcReadyPollInterval); err != nil {
+		remaining = vpcReadyInactivityTimeout - workflow.Now(ctx).Sub(lastProgressAt)
+		if err := workflow.Sleep(ctx, min(vpcReadyPollInterval, remaining)); err != nil {
 			return nil, err
 		}
 	}

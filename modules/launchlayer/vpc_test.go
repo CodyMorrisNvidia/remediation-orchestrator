@@ -94,19 +94,23 @@ func TestTenantOperationsVPCUsesStableSiteName(t *testing.T) {
 }
 
 func TestVPCReadinessProgressAndInactivity(t *testing.T) {
-	for _, mode := range []string{"status-progress", "timestamp-progress", "stalled", "terminal", "wrong-id", "canceled"} {
+	for _, mode := range []string{"status-progress", "timestamp-progress", "stalled", "outage", "terminal", "wrong-id", "canceled"} {
 		t.Run(mode, func(t *testing.T) {
 			var suite testsuite.WorkflowTestSuite
 			env := suite.NewTestWorkflowEnvironment()
 			calls := 0
 			start := time.Time{}
 			cfg := ModuleConfig{VPCURL: "https://api.example.test/vpc", ComputeURL: "https://api.example.test/compute", OrgID: "org-a", SSATokenURL: "https://auth.example.test/token", ClientID: "client", ClientSecretPath: "/not-read", Scope: "compute"}
+			cfg.RequestTimeout = "5m"
 			m, err := NewModule(&cfg, worker.NewMockWorker())
 			if err != nil {
 				t.Fatal(err)
 			}
 			env.RegisterActivityWithOptions(func(context.Context, operationArgs) (*Response, error) {
 				calls++
+				if mode == "outage" && calls >= 59 {
+					return nil, &apiError{status: http.StatusServiceUnavailable}
+				}
 				value := &Response{ID: "vpc-1", Status: "PENDING"}
 				if mode == "status-progress" && calls > 40 {
 					value.Status = "PROVISIONING"
@@ -131,8 +135,13 @@ func TestVPCReadinessProgressAndInactivity(t *testing.T) {
 			env.ExecuteWorkflow(func(ctx workflow.Context) error {
 				start = workflow.Now(ctx)
 				_, err := m.waitForVPC(ctx, "vpc-1")
-				if mode == "stalled" && workflow.Now(ctx).Sub(start) != vpcReadyInactivityTimeout {
+				elapsed := workflow.Now(ctx).Sub(start)
+				if mode == "stalled" && elapsed != vpcReadyInactivityTimeout {
 					return fmt.Errorf("incorrect inactivity duration: %s", workflow.Now(ctx).Sub(start))
+				}
+				// Temporal may exhaust the retry budget just before the deadline.
+				if mode == "outage" && (elapsed < 29*time.Minute || elapsed > vpcReadyInactivityTimeout) {
+					return fmt.Errorf("outage exceeded inactivity budget: %s", elapsed)
 				}
 				return err
 			})
@@ -142,8 +151,10 @@ func TestVPCReadinessProgressAndInactivity(t *testing.T) {
 				}
 			} else if env.GetWorkflowError() == nil {
 				t.Fatal("expected readiness failure")
-			} else if mode == "stalled" && (!strings.Contains(env.GetWorkflowError().Error(), "no observable progress") || calls != 61) {
+			} else if mode == "stalled" && (!strings.Contains(env.GetWorkflowError().Error(), "no observable progress") || calls != 60) {
 				t.Fatalf("incorrect inactivity handling: calls=%d error=%v", calls, env.GetWorkflowError())
+			} else if mode == "outage" && (!strings.Contains(env.GetWorkflowError().Error(), "HTTP 503") || calls <= 59) {
+				t.Fatalf("incorrect outage handling: calls=%d error=%v", calls, env.GetWorkflowError())
 			}
 		})
 	}
