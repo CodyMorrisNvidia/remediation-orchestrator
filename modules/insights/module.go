@@ -78,7 +78,9 @@ func NewModule(mc *ModuleConfig, pool *pgxpool.Pool, slurmModule *slurm.Module, 
 	}
 	mod.registerActivities(temporalWorker)
 
-	mod.defineMetrics()
+	if err := mod.defineMetrics(); err != nil {
+		return nil, fmt.Errorf("define insights metrics: %w", err)
+	}
 
 	// Register workflows (schedules are created by the moduleloader via ScheduleSpecs)
 	temporalWorker.RegisterWorkflow(RecordHostDeterminationWorkflowName, mod.produceInsightsWF)

@@ -37,10 +37,10 @@ const (
 	MetricNVLDomains = "maestro_available_nvl_domains"
 )
 
-func (mod *Module) defineMetrics() {
+func (mod *Module) defineMetrics() error {
 	if mod.metricsModule == nil {
 		// Some tests do not instantiate the metrics module
-		return
+		return nil
 	}
 
 	// Common bucket boundaries for time-based histogram metrics (in seconds)
@@ -97,7 +97,11 @@ func (mod *Module) defineMetrics() {
 
 	mod.metricsModule.DefineIntGauge(MetricDeterminationHosts, "Number of hosts in each determination and subdetermination")
 	mod.metricsModule.DefineIntGauge(MetricDeterminationOfflineDuration, "Duration of time hosts have spent offline in each determination and subdetermination")
-	mod.metricsModule.DefineIntGauge(MetricRecidivousHostFailures, "Number of repeat failures per recidivious host")
+	if mod.recidivismModule != nil {
+		if err := mod.metricsModule.DefineIntGaugeSnapshot(MetricRecidivousHostFailures, "Number of repeat failures per recidivious host"); err != nil {
+			return err
+		}
+	}
 	mod.metricsModule.DefineIntGauge(MetricIrregularHosts, "Number of hosts in each irregularity")
 
 	mod.metricsModule.DefineIntGauge(MetricSlurmReservationHosts, "Number of hosts in each Slurm reservation")
@@ -115,4 +119,5 @@ func (mod *Module) defineMetrics() {
 	mod.metricsModule.DefineIntCounter(MetricNodesRoutedCorrectlyTotal, "Total number of node routed correctly events")
 
 	mod.metricsModule.DefineIntGauge(MetricNVLDomains, "Number of available NVL domains per domain size")
+	return nil
 }

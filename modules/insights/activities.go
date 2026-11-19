@@ -13,6 +13,7 @@ import (
 	"github.com/dsx-ai-factory/remediation-orchestrator/modules/history"
 	"github.com/dsx-ai-factory/remediation-orchestrator/modules/metrics"
 	"github.com/dsx-ai-factory/remediation-orchestrator/modules/slurm"
+	"github.com/dsx-ai-factory/remediation-orchestrator/sdk/telemetry"
 	"github.com/dsx-ai-factory/remediation-orchestrator/sdk/temporalutil"
 	"github.com/dsx-ai-factory/remediation-orchestrator/sdk/worker"
 )
@@ -149,25 +150,33 @@ func (mod *Module) activityRecidivism(ctx context.Context, args recidivismInputA
 		return &recidivismOutputArgs{}, nil
 	}
 
-	recidivists, err := mod.recidivismModule.GetRecidivists(ctx, args.Now)
+	recidivists, err := mod.recidivismModule.ListRecidivists(ctx, args.Now)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get recidivists: %w", err)
 	}
 
-	for hostname, recidivist := range recidivists {
+	observations := make([]telemetry.IntGaugeObservation, 0, len(recidivists))
+	for _, entry := range recidivists {
+		recidivist := entry.Status
 		failureMode := "total_failures"
 		if recidivist.RepeatClass != "" {
 			failureMode = recidivist.RepeatClass
 		}
-		mod.metricsModule.SetIntGauge(ctx, metrics.SetIntGaugeArgs{
-			GaugeName:  MetricRecidivousHostFailures,
-			GaugeValue: int64(len(recidivist.FailureHistory)),
+		observations = append(observations, telemetry.IntGaugeObservation{
+			Value: int64(len(recidivist.FailureHistory)),
 			AttributeValues: map[string]string{
-				"cluster_id": recidivist.ClusterID,
-				"hostname":   hostname,
-				"mode":       failureMode,
+				"cluster_id":    recidivist.ClusterID,
+				"hostname":      entry.Hostname,
+				"mode":          failureMode,
+				"recidivist_id": entry.Identity,
 			},
 		})
+	}
+	if err := mod.metricsModule.ReplaceIntGaugeSnapshot(ctx, metrics.ReplaceIntGaugeSnapshotArgs{
+		GaugeName: MetricRecidivousHostFailures, Observations: observations,
+		EvaluatedAt: args.Now, MaxAge: 3 * time.Duration(mod.cfg.IntervalSecs) * time.Second,
+	}); err != nil {
+		return nil, fmt.Errorf("failed to publish recidivist snapshot: %w", err)
 	}
 	return &recidivismOutputArgs{}, nil
 }

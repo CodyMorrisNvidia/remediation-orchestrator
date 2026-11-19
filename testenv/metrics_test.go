@@ -6,11 +6,13 @@ package testenv
 import (
 	"context"
 	"net/http"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/neilotoole/slogt"
+	"go.opentelemetry.io/otel/metric/noop"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	"go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/workflow"
@@ -138,5 +140,30 @@ func TestDynamicMetricsKeepEnvironmentProvider(t *testing.T) {
 				t.Errorf("environment %s has %s = %v, want %v", env.Config.TestName, name, seen[name], env == first)
 			}
 		}
+	}
+}
+
+func TestRecidivismMetadataWithoutSnapshotExporter(t *testing.T) {
+	const config = `
+[modules.metrics]
+[modules.history]
+[modules.noderegistry]
+[modules.recidivism]
+repeat_failures = 3
+[modules.insights]
+`
+	opts := []moduleloader.DynamicDefinitionOption{moduleloader.WithDynamicMeterProvider(noop.NewMeterProvider())}
+	_, features, err := moduleloader.ConstructDocsRuntimeFromTOML(slogt.New(t), config, opts...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if features["insights"].Module == nil {
+		t.Fatal("insights metadata was not loaded")
+	}
+	infra := moduleloader.NoopModuleInfra()
+	infra.MetadataOnly = false
+	_, err = moduleloader.BuildHTTPMuxFromTOML(slogt.New(t), config, infra, opts...)
+	if err == nil || !strings.Contains(err.Error(), "metric snapshot producer is not configured") {
+		t.Fatalf("runtime construction accepted an unwired provider: %v", err)
 	}
 }

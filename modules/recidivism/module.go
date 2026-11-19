@@ -293,9 +293,29 @@ func (m *Module) ToStarDict(s *scriptrt.Session, logger *slog.Logger) scriptrt.S
 	}
 }
 
+// Recidivist preserves the history grouping identity before hostname projection.
+type Recidivist struct {
+	Identity string
+	Hostname string
+	Status   RecidivistStatus
+}
+
 // GetRecidivists returns a map of recidivists that are already exceeding the threshold of repeat failures or same class failures.
 func (m *Module) GetRecidivists(ctx context.Context, now time.Time) (map[string]RecidivistStatus, error) {
-	recidivists := make(map[string]RecidivistStatus, 0) // key is hostname, value is the recidivist status
+	entries, err := m.ListRecidivists(ctx, now)
+	if err != nil {
+		return nil, err
+	}
+	recidivists := make(map[string]RecidivistStatus, len(entries))
+	for _, entry := range entries {
+		recidivists[entry.Hostname] = entry.Status
+	}
+	return recidivists, nil
+}
+
+// ListRecidivists retains distinct qualifying identities even when hostnames match.
+func (m *Module) ListRecidivists(ctx context.Context, now time.Time) ([]Recidivist, error) {
+	var recidivists []Recidivist
 
 	// parse the time window duration
 	timeWindowDuration, timeErr := time.ParseDuration(m.cfg.TimeWindow)
@@ -399,7 +419,7 @@ func (m *Module) GetRecidivists(ctx context.Context, now time.Time) (map[string]
 				SameClassCountThreshold: m.cfg.SameClassFailureThreshold,
 				RepeatClass:             triageClass,
 			}
-			recidivists[hostname] = recidivistStatus
+			recidivists = append(recidivists, Recidivist{Identity: key, Hostname: hostname, Status: recidivistStatus})
 		}
 	}
 
