@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/prometheus/otlptranslator"
 	"go.opentelemetry.io/otel/attribute"
@@ -166,6 +167,9 @@ func prometheusAttributes(attrs attribute.Set) (attribute.Set, error) {
 		if err != nil {
 			return attribute.Set{}, fmt.Errorf("translating snapshot label %q: %w", kv.Key, err)
 		}
+		if strings.HasPrefix(key, "__") {
+			return attribute.Set{}, fmt.Errorf("snapshot label %q uses the reserved Prometheus prefix", kv.Key)
+		}
 		switch key {
 		case otlptranslator.ScopeNameLabelKey, otlptranslator.ScopeVersionLabelKey, "otel_scope_schema_url":
 			return attribute.Set{}, fmt.Errorf("snapshot label %q is reserved by the Prometheus exporter", kv.Key)
@@ -173,8 +177,12 @@ func prometheusAttributes(attrs attribute.Set) (attribute.Set, error) {
 		if seen[key] {
 			return attribute.Set{}, fmt.Errorf("ambiguous snapshot label %q", key)
 		}
+		value := kv.Value.String()
+		if !utf8.ValidString(value) {
+			return attribute.Set{}, fmt.Errorf("snapshot label %q has an invalid UTF-8 value", kv.Key)
+		}
 		seen[key] = true
-		translated = append(translated, attribute.String(key, kv.Value.String()))
+		translated = append(translated, attribute.String(key, value))
 	}
 	return attribute.NewSet(translated...), nil
 }
