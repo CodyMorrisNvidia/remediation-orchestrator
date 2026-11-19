@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -122,6 +123,58 @@ func TestPeeringRejectsDifferentTenantBeforeMutation(t *testing.T) {
 	_, err := c.execute(t.Context(), operationArgs{Operation: "ensure_vpc_peering", ID: "vpc-a", PeerVPCID: "vpc-b"})
 	if err == nil || posts != 0 {
 		t.Fatalf("error=%v posts=%d", err, posts)
+	}
+}
+
+func TestConcurrentPeeringCreationReconcilesConflict(t *testing.T) {
+	var mu sync.Mutex
+	posts := 0
+	bothSubmitted := make(chan struct{})
+	c := testClient(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			mu.Lock()
+			posts++
+			winner := posts == 1
+			if posts == 2 {
+				close(bothSubmitted)
+			}
+			mu.Unlock()
+			select {
+			case <-bothSubmitted:
+			case <-r.Context().Done():
+				return
+			}
+			if !winner {
+				w.WriteHeader(http.StatusConflict)
+				return
+			}
+			fmt.Fprint(w, `{"peering_id":"peer-1","vpc1_id":"vpc-a","vpc2_id":"vpc-b","status":"PENDING"}`)
+			return
+		}
+		id := strings.TrimPrefix(r.URL.Path, "/vpc/v1/vpcs/")
+		mu.Lock()
+		created := posts == 2
+		mu.Unlock()
+		peers := "[]"
+		if created && id == "vpc-a" {
+			peers = `[{"peering_id":"peer-1","vpc_id":"vpc-b","status":"PENDING"}]`
+		}
+		fmt.Fprintf(w, `{"id":%q,"org_id":"org-a","status":"READY","peered_with":%s}`, id, peers)
+	})
+	var wg sync.WaitGroup
+	for range 2 {
+		wg.Go(func() {
+			result, err := c.execute(t.Context(), operationArgs{Operation: "ensure_vpc_peering", ID: "vpc-a", PeerVPCID: "vpc-b"})
+			if err != nil {
+				t.Error(err)
+			} else if result.ID != "peer-1" {
+				t.Errorf("peering ID = %q, want peer-1", result.ID)
+			}
+		})
+	}
+	wg.Wait()
+	if posts != 2 {
+		t.Fatalf("POST count = %d, want 2 without resubmission", posts)
 	}
 }
 
@@ -246,9 +299,9 @@ func TestActivityTimeoutsCoverTokenAndAPISequence(t *testing.T) {
 		attempt time.Duration
 		total   time.Duration
 	}{
-		{"short", time.Second, 11 * time.Second, 5 * time.Minute},
-		{"default", 30 * time.Second, 185 * time.Second, 555 * time.Second},
-		{"maximum", 5 * time.Minute, 30*time.Minute + 5*time.Second, 90*time.Minute + 15*time.Second},
+		{"short", time.Second, 13 * time.Second, 5 * time.Minute},
+		{"default", 30 * time.Second, 245 * time.Second, 735 * time.Second},
+		{"maximum", 5 * time.Minute, 40*time.Minute + 5*time.Second, 120*time.Minute + 15*time.Second},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got := activityTimeouts(tc.request)

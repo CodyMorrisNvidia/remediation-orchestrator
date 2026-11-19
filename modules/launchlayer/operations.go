@@ -132,6 +132,19 @@ func (c *apiClient) vpcPeering(ctx context.Context, args operationArgs) (*Respon
 		Status string `json:"status"`
 	}
 	if err := c.request(ctx, c.cfg.VPCURL, http.MethodPost, "/v1/vpc-peerings", nil, input, &value); err != nil {
+		var apiErr *apiError
+		if errors.As(err, &apiErr) && apiErr.status == http.StatusConflict {
+			// Another creator may have won after our initial read; never repeat the POST here.
+			current, lookupErr := c.getVPC(ctx, first.ID)
+			if lookupErr != nil {
+				return nil, lookupErr
+			}
+			for _, peer := range current.PeeredWith {
+				if peer.VPCID == second.ID && peer.ID != "" && (peer.Status == "PENDING" || peer.Status == "READY") {
+					return response(peer, peer.ID, peer.Status)
+				}
+			}
+		}
 		return nil, err
 	}
 	if value.ID == "" || ((value.VPC1ID != first.ID || value.VPC2ID != second.ID) && (value.VPC1ID != second.ID || value.VPC2ID != first.ID)) {

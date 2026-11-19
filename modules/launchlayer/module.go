@@ -71,11 +71,11 @@ func NewModule(cfg *ModuleConfig, w worker.Worker) (*Module, error) {
 
 func activityTimeouts(requestTimeout time.Duration) temporalutil.Timeout {
 	const (
-		maxRequestsPerActivity  = 6
+		maxRequestsPerActivity  = 8
 		activityTimeoutOverhead = 5 * time.Second
 		minimumScheduleToClose  = 5 * time.Minute
 	)
-	// The longest operation makes three API calls, including conflict readback.
+	// Peering creation makes four API calls when a conflict requires readback.
 	// Each call can require a fresh token, so cached credentials cannot reduce the budget.
 	attempt := maxRequestsPerActivity*requestTimeout + activityTimeoutOverhead
 	return temporalutil.Timeout{
