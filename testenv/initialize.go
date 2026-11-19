@@ -34,6 +34,7 @@ import (
 	"github.com/dsx-ai-factory/remediation-orchestrator/sdk/store"
 	"github.com/dsx-ai-factory/remediation-orchestrator/sdk/store/mockstore"
 	"github.com/dsx-ai-factory/remediation-orchestrator/sdk/store/pgxstore"
+	"github.com/dsx-ai-factory/remediation-orchestrator/sdk/telemetry"
 	"github.com/dsx-ai-factory/remediation-orchestrator/sdk/temporaltest"
 	"github.com/dsx-ai-factory/remediation-orchestrator/sdk/temporalutil"
 	"github.com/dsx-ai-factory/remediation-orchestrator/sdk/tenant"
@@ -50,11 +51,13 @@ func (env *Environment) initialize(clusterID, datacenterID string) error {
 	// Set up in-memory metrics exporter for testing.
 	// The MeterProvider is created here but set as the global later (right
 	// before module loading) under meterProviderMu — see the comment there.
-	env.MetricReader = sdkmetric.NewManualReader()
+	snapshots := telemetry.NewIntGaugeSnapshotProducer(nil)
+	env.MetricReader = sdkmetric.NewManualReader(sdkmetric.WithProducer(snapshots))
 	meterProvider := sdkmetric.NewMeterProvider(
 		sdkmetric.WithReader(env.MetricReader),
 	)
 	env.cleanups = append(env.cleanups, func() error { return meterProvider.Shutdown(context.Background()) })
+	provider := telemetry.WithGaugeSnapshots(meterProvider, snapshots)
 
 	// Generate module configuration
 	moduleConfigToml, err := env.generateModuleConfig()
@@ -237,7 +240,7 @@ func (env *Environment) initialize(clusterID, datacenterID string) error {
 	// environments don't race on the global provider. Modules capture the
 	// provider at construction time, so they must see *this* env's provider.
 	meterProviderMu.Lock()
-	otel.SetMeterProvider(meterProvider)
+	otel.SetMeterProvider(provider)
 	staticModuleLoadResult, err := func() (*moduleloader.ModuleLoadResult, error) {
 		defer meterProviderMu.Unlock()
 		// Agent tool code runs in its own session, which needs the call recorder too.
@@ -252,6 +255,9 @@ func (env *Environment) initialize(clusterID, datacenterID string) error {
 	env.LoadedModules = staticModuleLoadResult.Modules
 	env.Runtime.LoadModules(scriptrt.NewModules(env.Config.AdditionalModules...))
 
+	// Dynamic modules may be constructed after another environment changes
+	// the global provider. Pin all of our delayed builders to this provider.
+	env.Config.DynamicDefinitionOptions = append(slices.Clone(env.Config.DynamicDefinitionOptions), moduleloader.WithDynamicMeterProvider(provider))
 	dynamicDefinitionOptions := env.Config.DynamicDefinitionOptions
 
 	var dynamicInfra moduleloader.ModuleInfra

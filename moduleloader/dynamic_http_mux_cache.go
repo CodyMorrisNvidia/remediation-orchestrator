@@ -40,6 +40,7 @@ func NewTenantMuxResolver(builder DynamicHTTPMuxBuilder) router.TenantMuxResolve
 func NewCachedDynamicHTTPMuxBuilder(logger *slog.Logger, getter DynamicConfigGetter, infra ModuleInfra, opts ...DynamicDefinitionOption) (DynamicHTTPMuxBuilder, DynamicMaintenanceModeSetterLookup) {
 	cache := newConfigRefCache[*dynamicMuxCacheEntry]()
 	parsedOpts := parseDynamicDefinitionOptions(opts...)
+	infra = parsedOpts.withMeterProvider(infra)
 	skips := parsedOpts.skipReporterOrDefault(logger)
 
 	build := func(ctx context.Context, tenantID string) (*dynamicMuxCacheEntry, error) {

@@ -96,6 +96,7 @@ type Module struct {
 	// registration, with no scheduling decisions; revisit if that changes.
 	instrumentsLock sync.Mutex
 
+	snapshots  *telemetry.IntGaugeSnapshotProducer
 	meter      metric.Meter
 	datacenter string
 	logger     *slog.Logger
@@ -124,8 +125,8 @@ func tenantAttrFromWorkflow(ctx workflow.Context) attribute.KeyValue {
 // NewModule creates a new metrics module
 func NewModule(w worker.Worker, mp metric.MeterProvider, datacenter string, logger *slog.Logger) *Module {
 	meter := mp.Meter(
-		"maestro-metrics",
-		metric.WithInstrumentationVersion("1.0.0"),
+		telemetry.MetricsScopeName,
+		metric.WithInstrumentationVersion(telemetry.MetricsScopeVersion),
 	)
 
 	m := &Module{
@@ -136,6 +137,7 @@ func NewModule(w worker.Worker, mp metric.MeterProvider, datacenter string, logg
 		intCounters:            map[string]metric.Int64Counter{},
 		floatHistograms:        map[string]metric.Float64Histogram{},
 		meter:                  meter,
+		snapshots:              telemetry.GaugeSnapshots(mp),
 		datacenter:             datacenter,
 		logger:                 logger.With("module", "metrics"),
 	}
@@ -363,8 +365,9 @@ func (m *Module) SetIntGauge(ctx context.Context, args SetIntGaugeArgs) (*SetInt
 // ensureIntGauge returns a registered OTEL gauge for this module instance,
 // creating it on demand. description is used only on first registration.
 // If description is empty, falls back to the module's defined map (covering
-// in-process direct callers that don't pass a description). Errors are not
-// fatal to the caller — see SetIntGauge.
+// in-process direct callers that don't pass a description). Errors are
+// returned to direct and activity callers. Workflow bypass callers log them
+// without changing workflow results, since registration state is worker-local.
 func (m *Module) ensureIntGauge(name, description string) (*telemetry.TimestampedIntGauge, error) {
 	m.instrumentsLock.Lock()
 	defer m.instrumentsLock.Unlock()
@@ -379,6 +382,11 @@ func (m *Module) ensureIntGauge(name, description string) (*telemetry.Timestampe
 			return nil, fmt.Errorf("metric %q not defined", name)
 		}
 		description = def.description
+	}
+	if m.snapshots != nil {
+		if err := m.snapshots.ReserveSynchronous(name, telemetry.TimestampMetricName(name)); err != nil {
+			return nil, err
+		}
 	}
 	g, err := telemetry.NewTimestampedIntGauge(m.meter, telemetry.TimestampedIntGaugeConfig{
 		GaugeName:        name,
@@ -412,8 +420,8 @@ func (m *Module) shouldBypassActivityScheduling(ctx workflow.Context) bool {
 // the time.Now call inside the default Record path that workflowcheck would
 // otherwise flag.
 //
-// Lookup failure is logged-and-skipped rather than errored, because
-// m.intGauges state depends on worker process state (not workflow history)
+// Registration failure, including snapshot ownership conflicts, is logged
+// and skipped, because the registry depends on worker state (not history)
 // and could legitimately differ between original execution and replay. The
 // IsReplaying check is inside this helper so the workflow function returns
 // the same Result and error in both runs regardless of when emission is
@@ -421,7 +429,7 @@ func (m *Module) shouldBypassActivityScheduling(ctx workflow.Context) bool {
 func (m *Module) setIntGaugeBypass(ctx workflow.Context, args SetIntGaugeArgs) (*SetIntGaugeResult, error) {
 	gauge, err := m.ensureIntGauge(args.GaugeName, "")
 	if err != nil {
-		workflow.GetLogger(ctx).Error("metric not defined, skipping bypass emission", "name", args.GaugeName, "error", err)
+		workflow.GetLogger(ctx).Error("metric registration failed, skipping bypass emission", "name", args.GaugeName, "error", err)
 		return &SetIntGaugeResult{Count: args.GaugeValue}, nil
 	}
 	if workflow.IsReplaying(ctx) {
@@ -532,6 +540,11 @@ func (m *Module) ensureIntCounter(name, description string) (metric.Int64Counter
 		}
 		description = def.description
 	}
+	if m.snapshots != nil {
+		if err := m.snapshots.ReserveSynchronous(name); err != nil {
+			return nil, err
+		}
+	}
 	c, err := m.meter.Int64Counter(name, metric.WithDescription(description))
 	if err != nil {
 		return nil, fmt.Errorf("failed to register int counter %q: %w", name, err)
@@ -547,7 +560,8 @@ func (m *Module) ensureIntCounter(name, description string) (metric.Int64Counter
 // workflow.DeterministicKeys gives sorted iteration that workflowcheck accepts.
 //
 // The negative-value check runs first so the error outcome depends only on
-// args (deterministic across replays). Lookup failure is logged-and-skipped
+// args (deterministic across replays). Registration failure (including a
+// snapshot ownership conflict) is logged-and-skipped
 // rather than errored, because instrument state depends on worker process
 // state (not workflow history) and could legitimately differ between original
 // execution and replay. The IsReplaying check is inside this helper so the
@@ -559,7 +573,7 @@ func (m *Module) incrementIntCounterBypass(ctx workflow.Context, args IncrementI
 	}
 	counter, err := m.ensureIntCounter(args.CounterName, "")
 	if err != nil {
-		workflow.GetLogger(ctx).Error("counter not defined, skipping bypass emission", "name", args.CounterName, "error", err)
+		workflow.GetLogger(ctx).Error("counter registration failed, skipping bypass emission", "name", args.CounterName, "error", err)
 		return &IncrementIntCounterResult{Count: args.IncrementValue}, nil
 	}
 	if workflow.IsReplaying(ctx) {
@@ -680,6 +694,11 @@ func (m *Module) ensureFloatHistogram(name, description string, boundaries []flo
 			boundaries = def.boundaries
 		}
 	}
+	if m.snapshots != nil {
+		if err := m.snapshots.ReserveSynchronous(name); err != nil {
+			return nil, err
+		}
+	}
 	h, err := m.meter.Float64Histogram(
 		name,
 		metric.WithDescription(description),
@@ -700,15 +719,16 @@ func (m *Module) ensureFloatHistogram(name, description string, boundaries []flo
 // the instrument cache. workflow.DeterministicKeys gives sorted iteration that
 // workflowcheck accepts.
 //
-// Lookup failure is logged-and-skipped rather than errored, because instrument
+// Registration failure is logged-and-skipped rather than errored, because instrument
 // state depends on worker process state (not workflow history) and could
-// legitimately differ between original execution and replay. The IsReplaying
-// check is inside this helper so the workflow function returns the same Result
+// legitimately differ between original execution and replay, including
+// snapshot ownership. The IsReplaying check is inside this helper so the
+// workflow function returns the same Result
 // and error in both runs regardless of when emission is suppressed.
 func (m *Module) recordFloatHistogramBypass(ctx workflow.Context, args RecordFloatHistogramArgs) (*RecordFloatHistogramResult, error) {
 	histogram, err := m.ensureFloatHistogram(args.HistogramName, "", nil)
 	if err != nil {
-		workflow.GetLogger(ctx).Error("histogram not defined, skipping bypass emission", "name", args.HistogramName, "error", err)
+		workflow.GetLogger(ctx).Error("histogram registration failed, skipping bypass emission", "name", args.HistogramName, "error", err)
 		return &RecordFloatHistogramResult{Value: args.Value}, nil
 	}
 	if workflow.IsReplaying(ctx) {

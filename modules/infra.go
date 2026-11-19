@@ -10,6 +10,7 @@ import (
 	"log/slog"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+	"go.opentelemetry.io/otel/metric"
 
 	"github.com/dsx-ai-factory/remediation-orchestrator/sdk/core"
 	"github.com/dsx-ai-factory/remediation-orchestrator/sdk/scriptrt"
@@ -28,6 +29,9 @@ type Infra struct {
 	Logger  *slog.Logger
 	Store   store.Store
 	Runtime *scriptrt.Runtime
+	// MeterProvider belongs to this process or test environment. Carry it
+	// through tenant reloads instead of looking up mutable global state.
+	MeterProvider metric.MeterProvider
 	// TenantWorkflowExecutor resolves the tenant a workflow runs as. Nil is a
 	// wiring bug: workflowexec.MustTenantExecutor panics on it, since a silent
 	// single-tenant default would leave a multitenant process unscoped.

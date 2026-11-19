@@ -75,16 +75,17 @@ func SetupOTelSDK(ctx context.Context, cfg OTelConfig) (shutdown func(context.Co
 	otel.SetTracerProvider(tracerProvider)
 
 	// Set up meter provider.
-	meterProvider, err := newMeterProvider(ctx, cfg.MetricsEndpoint, res)
+	snapshots := NewIntGaugeSnapshotProducer(nil)
+	meterProvider, err := newMeterProvider(ctx, cfg.MetricsEndpoint, res, snapshots)
 	if err != nil {
 		handleErr(err)
 		return shutdown, h, err
 	}
 	shutdownFuncs = append(shutdownFuncs, meterProvider.Shutdown)
 	if cfg.ContextAttributes != nil {
-		otel.SetMeterProvider(WithContextAttributes(meterProvider, cfg.ContextAttributes))
+		otel.SetMeterProvider(WithGaugeSnapshots(WithContextAttributes(meterProvider, cfg.ContextAttributes), snapshots))
 	} else {
-		otel.SetMeterProvider(meterProvider)
+		otel.SetMeterProvider(WithGaugeSnapshots(meterProvider, snapshots))
 	}
 
 	// Start runtime metrics collection
@@ -125,19 +126,19 @@ func newTraceProvider(ctx context.Context, endpoint string, res *resource.Resour
 	return traceProvider, nil
 }
 
-func newMeterProvider(ctx context.Context, endpoint string, res *resource.Resource) (*metric.MeterProvider, error) {
+func newMeterProvider(ctx context.Context, endpoint string, res *resource.Resource, snapshots *IntGaugeSnapshotProducer) (*metric.MeterProvider, error) {
 	metricExporter, err := otlpmetrichttp.New(ctx, otlpmetrichttp.WithEndpoint(endpoint), otlpmetrichttp.WithInsecure())
 	if err != nil {
 		return nil, err
 	}
 
-	prometheusExporter, err := prometheus.New()
+	prometheusExporter, err := prometheus.New(prometheus.WithProducer(snapshots))
 	if err != nil {
 		return nil, fmt.Errorf("creating prometheus exporter: %w", err)
 	}
 
 	meterProvider := metric.NewMeterProvider(
-		metric.WithReader(metric.NewPeriodicReader(metricExporter, metric.WithInterval(10*time.Second))),
+		metric.WithReader(metric.NewPeriodicReader(metricExporter, metric.WithInterval(10*time.Second), metric.WithProducer(snapshots))),
 		metric.WithReader(prometheusExporter),
 		metric.WithResource(res),
 	)

@@ -5,17 +5,27 @@ package metrics
 
 import (
 	"encoding/json"
-
-	"go.opentelemetry.io/otel"
+	"fmt"
 
 	"github.com/dsx-ai-factory/remediation-orchestrator/modules"
 	"github.com/dsx-ai-factory/remediation-orchestrator/sdk/scriptrt"
+	"github.com/dsx-ai-factory/remediation-orchestrator/sdk/telemetry"
 	"github.com/dsx-ai-factory/remediation-orchestrator/sdk/worker"
 )
 
 func init() {
 	modules.RegisterConstruct("metrics", func(_ *ModuleConfig, _ *modules.Loader, infra modules.Infra, w worker.Worker) (scriptrt.Module, error) {
-		return NewModule(w, otel.GetMeterProvider(), infra.Config.Datacenter, infra.Logger), nil
+		if infra.MeterProvider == nil {
+			return nil, fmt.Errorf("metrics meter provider is not configured")
+		}
+		provider := infra.MeterProvider
+		if infra.MetadataOnly && telemetry.GaugeSnapshots(provider) == nil {
+			// Offline metadata builds need snapshot definitions without export.
+			// Keep the underlying meter for ordinary workflow bypass metrics;
+			// activity construction still requires a fully wired provider.
+			provider = telemetry.WithGaugeSnapshots(provider, telemetry.NewIntGaugeSnapshotProducer(nil))
+		}
+		return NewModule(w, provider, infra.Config.Datacenter, infra.Logger), nil
 	})
 	modules.RegisterModuleDescriptor("metrics", modules.ModuleRegistration{
 		ParseConfig: func(raw json.RawMessage) (modules.ModuleConfig, error) {

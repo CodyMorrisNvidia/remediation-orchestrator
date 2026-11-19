@@ -83,9 +83,26 @@ type DynamicDefinitionOption func(*dynamicDefinitionOptions)
 
 type dynamicDefinitionOptions struct {
 	additionalSpecs []ModuleSpecConstructor
+	meterProvider   metric.MeterProvider
 	// skipReporter replaces the reporter of configured modules a tenant build
 	// skipped, so a test can read what was reported.
 	skipReporter *skipReporter
+}
+
+// WithDynamicMeterProvider keeps delayed module construction on its owner's
+// provider, even when another test environment replaces the global provider.
+func WithDynamicMeterProvider(provider metric.MeterProvider) DynamicDefinitionOption {
+	return func(o *dynamicDefinitionOptions) { o.meterProvider = provider }
+}
+
+func (o dynamicDefinitionOptions) withMeterProvider(infra ModuleInfra) ModuleInfra {
+	if o.meterProvider != nil {
+		infra.MeterProvider = o.meterProvider
+	}
+	if infra.MeterProvider == nil {
+		infra.MeterProvider = otel.GetMeterProvider()
+	}
+	return infra
 }
 
 func withSkipReporter(r *skipReporter) DynamicDefinitionOption {
@@ -354,7 +371,7 @@ func ConstructRuntimeFromTOML(logger *slog.Logger, configTOML string, tenantWork
 	}
 
 	parsedOpts := parseDynamicDefinitionOptions(opts...)
-	infra := NoopModuleInfra()
+	infra := parsedOpts.withMeterProvider(NoopModuleInfra())
 	infra.TenantWorkflowExecutor = tenantWorkflowExecutor
 	rt, _, err := constructRuntimeFromParsedTOML(logger, parsed, infra, parsedOpts.additionalSpecs...)
 	if err != nil {
@@ -373,7 +390,7 @@ func ConstructDocsRuntimeFromTOML(logger *slog.Logger, configTOML string, opts .
 	}
 
 	parsedOpts := parseDynamicDefinitionOptions(opts...)
-	rt, featuresByName, err := constructRuntimeFromParsedTOML(logger, parsed, NoopModuleInfra(), parsedOpts.additionalSpecs...)
+	rt, featuresByName, err := constructRuntimeFromParsedTOML(logger, parsed, parsedOpts.withMeterProvider(NoopModuleInfra()), parsedOpts.additionalSpecs...)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -403,6 +420,7 @@ func BuildHTTPMuxFromTOML(logger *slog.Logger, configTOML string, infra ModuleIn
 	}
 
 	parsedOpts := parseDynamicDefinitionOptions(opts...)
+	infra = parsedOpts.withMeterProvider(infra)
 	tenantRuntime, err := constructTenantRuntime(logger, parsed, infra, parsedOpts.additionalSpecs...)
 	if err != nil {
 		return nil, err
@@ -507,7 +525,7 @@ func BuildUIRegistryFromTOML(configTOML string, opts ...DynamicDefinitionOption)
 	}
 
 	parsedOpts := parseDynamicDefinitionOptions(opts...)
-	l := modules.NewLoader(moduleSpecs(parsed, NoopModuleInfra(), parsedOpts.additionalSpecs...)...)
+	l := modules.NewLoader(moduleSpecs(parsed, parsedOpts.withMeterProvider(NoopModuleInfra()), parsedOpts.additionalSpecs...)...)
 	loaded, err := l.LoadAll()
 	if err != nil {
 		return nil, err
@@ -576,6 +594,7 @@ func DynamicActivityDefinition(
 ) func(context.Context, converter.EncodedValues) (any, error) {
 	infra = activityDispatchInfra(infra)
 	parsedOpts := parseDynamicDefinitionOptions(opts...)
+	infra = parsedOpts.withMeterProvider(infra)
 	tenantWorkflowExecutor := workflowexec.MustTenantExecutor(infra.TenantWorkflowExecutor)
 	cache := newConfigRefCache[*dynamicActivityBuild]()
 
@@ -803,6 +822,7 @@ func DynamicConfigActivity(dcg DynamicConfigGetter) func(context.Context, dynami
 // the worker under DynamicConfigActivityName.
 func DynamicWorkflowDefinition(infra ModuleInfra, opts ...DynamicDefinitionOption) func(workflow.Context, converter.EncodedValues) (any, error) {
 	parsedOpts := parseDynamicDefinitionOptions(opts...)
+	infra = parsedOpts.withMeterProvider(infra)
 	legacyNames := legacyWorkflowNames(modules.RegisteredConstructs())
 	tenantWorkflowExecutor := workflowexec.MustTenantExecutor(infra.TenantWorkflowExecutor)
 

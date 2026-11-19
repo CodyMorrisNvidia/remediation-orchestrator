@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+	"go.opentelemetry.io/otel"
 	"go.temporal.io/sdk/client"
 
 	"github.com/dsx-ai-factory/remediation-orchestrator/modules"
@@ -209,6 +210,7 @@ func NewModulesFromParsedTOMLConfig(
 			Logger:                 logger,
 			Store:                  m.Store,
 			Runtime:                m.Runtime,
+			MeterProvider:          otel.GetMeterProvider(),
 			TenantWorkflowExecutor: m.TenantWorkflowExecutor,
 			Config:                 c,
 			Core:                   m,
