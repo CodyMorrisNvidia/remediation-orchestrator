@@ -931,6 +931,7 @@ type Module struct {
 
 	// pipeline store activities
 	getOrCreatePipelineRunFn                    temporalutil.ExecuteActivityFunc[pipeline.GetOrCreatePipelineRunActivityArgs, pipeline.GetOrCreatePipelineRunResult]
+	registerPipelineFn                          temporalutil.ExecuteActivityFunc[pipeline.RegisterPipelineArgs, pipeline.RegisterPipelineResult]
 	appendPipelineEligibleNodesFilterFn         temporalutil.ExecuteActivityFunc[pipeline.AppendPipelineEligibleNodesFilterArgs, pipeline.AppendPipelineEligibleNodesFilterResult]
 	setPipelineEligibleNodesFilterFn            temporalutil.ExecuteActivityFunc[pipeline.SetPipelineEligibleNodesFilterArgs, pipeline.SetPipelineEligibleNodesFilterResult]
 	getPipelineEligibleNodesFilterFn            temporalutil.ExecuteActivityFunc[pipeline.GetPipelineEligibleNodesFilterArgs, pipeline.GetPipelineEligibleNodesFilterResult]
@@ -1632,6 +1633,8 @@ func NewModule(
 	// register pipeline store activities
 	hm.getOrCreatePipelineRunFn = temporalutil.RegisterActivity(w, "screentest", "get_or_create_pipeline_run",
 		pipelineActivities.GetOrCreatePipelineRun, temporalutil.DefaultFastTimeout)
+	hm.registerPipelineFn = temporalutil.RegisterActivity(w, "screentest", "register_pipeline",
+		pipelineActivities.RegisterPipeline, temporalutil.DefaultFastTimeout)
 	hm.appendPipelineEligibleNodesFilterFn = temporalutil.RegisterActivity(w, "screentest", "append_pipeline_eligible_nodes_filter",
 		ha.appendPipelineEligibleNodesFilter, temporalutil.DefaultFastTimeout)
 	hm.setPipelineEligibleNodesFilterFn = temporalutil.RegisterActivity(w, "screentest", "set_pipeline_eligible_nodes_filter",
@@ -2610,7 +2613,7 @@ func (m *Module) ToStarDict(s *scriptrt.Session, l *slog.Logger) scriptrt.StarDi
 			[]scriptrt.Param{
 				{Name: "node_id_filter", Doc: "Non-empty Slurm node-list filter to append, e.g. node[001-018]."},
 				{Name: "reason", Doc: "Optional reason for the append.", Optional: true, Default: ""},
-				{Name: "pipeline_entrypoint_name", Doc: `Pipeline entrypoint to target. Omit for prod E2E. Use "pipeline_main_v3_canary" for the v3 canary.`, Optional: true, Default: ""},
+				{Name: "pipeline_entrypoint_name", Doc: `Pipeline entrypoint to target. Omit for prod E2E.`, Optional: true, Default: ""},
 			},
 			[]scriptrt.Return{
 				{Name: "result", Doc: "Append result with previous/current filters, warnings, created_by, created_at, and reason."},
@@ -2636,7 +2639,7 @@ func (m *Module) ToStarDict(s *scriptrt.Session, l *slog.Logger) scriptrt.StarDi
 			[]scriptrt.Param{
 				{Name: "node_id_filter", Doc: `Slurm node-list filter to store exactly. Empty clears to no eligible nodes; "*" screens all observed nodes.`},
 				{Name: "reason", Doc: "Optional reason for the set.", Optional: true, Default: ""},
-				{Name: "pipeline_entrypoint_name", Doc: `Pipeline entrypoint to target. Omit for prod E2E. Use "pipeline_main_v3_canary" for the v3 canary.`, Optional: true, Default: ""},
+				{Name: "pipeline_entrypoint_name", Doc: `Pipeline entrypoint to target. Omit for prod E2E.`, Optional: true, Default: ""},
 			},
 			[]scriptrt.Return{
 				{Name: "result", Doc: "Set result with previous/current filters, warnings, created_by, created_at, and reason."},
@@ -2660,7 +2663,7 @@ func (m *Module) ToStarDict(s *scriptrt.Session, l *slog.Logger) scriptrt.StarDi
 		"get_e2e_eligible_nodes_filter": scriptrt.MakeStarFn(
 			"Read the active eligible-node filter for the E2E touchless pipeline.",
 			[]scriptrt.Param{
-				{Name: "pipeline_entrypoint_name", Doc: `Pipeline entrypoint to target. Omit for prod E2E. Use "pipeline_main_v3_canary" for the v3 canary.`, Optional: true, Default: ""},
+				{Name: "pipeline_entrypoint_name", Doc: `Pipeline entrypoint to target. Omit for prod E2E.`, Optional: true, Default: ""},
 			},
 			[]scriptrt.Return{
 				{Name: "result", Doc: "Persisted eligible-node filter with node_id_filter. Empty node_id_filter means no persisted row."},
@@ -2718,7 +2721,7 @@ func (m *Module) ToStarDict(s *scriptrt.Session, l *slog.Logger) scriptrt.StarDi
 				{Name: "phases", Doc: "List of phases this threshold override applies to, e.g. [\"MNST\", \"MRST\"]."},
 				{Name: "min_nodes", Doc: "Approved minimum viable node count for the listed phases."},
 				{Name: "override_reason", Doc: "Optional audit note explaining why the reduced threshold is approved.", Optional: true, Default: ""},
-				{Name: "pipeline_entrypoint_name", Doc: `Pipeline entrypoint to target. Omit for prod e2e. Use "pipeline_main_v3_canary" for the v3 canary.`, Optional: true, Default: ""},
+				{Name: "pipeline_entrypoint_name", Doc: `Pipeline entrypoint to target. Omit for prod e2e.`, Optional: true, Default: ""},
 			},
 			[]scriptrt.Return{
 				{Name: "result", Doc: "Created override rows."},
@@ -2745,7 +2748,7 @@ func (m *Module) ToStarDict(s *scriptrt.Session, l *slog.Logger) scriptrt.StarDi
 		"get_active_e2e_domain_threshold_overrides": scriptrt.MakeStarFn(
 			"Read active E2E touchless domain-threshold overrides.",
 			[]scriptrt.Param{
-				{Name: "pipeline_entrypoint_name", Doc: `Pipeline entrypoint to target. Omit for prod E2E. Use "pipeline_main_v3_canary" for the v3 canary.`, Optional: true, Default: ""},
+				{Name: "pipeline_entrypoint_name", Doc: `Pipeline entrypoint to target. Omit for prod E2E.`, Optional: true, Default: ""},
 			},
 			[]scriptrt.Return{
 				{Name: "result", Doc: "Currently active override rows."},
@@ -2768,7 +2771,7 @@ func (m *Module) ToStarDict(s *scriptrt.Session, l *slog.Logger) scriptrt.StarDi
 			"Mark E2E touchless domain-threshold overrides as used.",
 			[]scriptrt.Param{
 				{Name: "override_ids", Doc: "Override IDs whose domains fully passed the overridden phase."},
-				{Name: "pipeline_entrypoint_name", Doc: `Pipeline entrypoint to target. Omit for prod E2E. Use "pipeline_main_v3_canary" for the v3 canary.`, Optional: true, Default: ""},
+				{Name: "pipeline_entrypoint_name", Doc: `Pipeline entrypoint to target. Omit for prod E2E.`, Optional: true, Default: ""},
 			},
 			[]scriptrt.Return{
 				{Name: "result", Doc: "Override rows marked used."},
@@ -5233,6 +5236,13 @@ func (m *Module) GetOrCreatePipelineRun(ctx workflow.Context, scope pipeline.Pip
 		return 0, fmt.Errorf("failed to get or create pipeline run: %w", err)
 	}
 	return res.PipelineRun.ID, nil
+}
+
+// RegisterPipeline records a tick's pipeline and spec in the pipeline registry
+func (m *Module) RegisterPipeline(ctx workflow.Context, args pipeline.RegisterPipelineArgs) error {
+	// the store already prefixes its errors
+	_, err := m.registerPipelineFn(ctx, args).Get(ctx)
+	return err
 }
 
 // ResetPipelineTests resets the given screen tests for the given nodes in one transaction

@@ -137,6 +137,9 @@ loads.
 }
 ```
 
+- `name`: the pipeline's identity and the one tag its runs carry (see
+  Scope), so it must be a legal phase name of at most 128 characters, the
+  run-tag length limit.
 - `suites`: each named suite is one validator test (`script_name`,
   `workflow_name`, and optionally `advisory_on_failure`, `tags`,
   `invocations`); a phase runs several validators by listing several suite
@@ -245,12 +248,17 @@ unwired platform is refused as an unknown key. The shared keys are
 `role_bindings`, `release_roles`, `role_intake_policy`,
 `notification_channel`, `max_parallel_tests`, and `check_bcm`.
 
+A release role that is a failure destination needs a `role_intake_policy`
+that hands the node to an owner, so `none` is refused there.
+
 `bindings.kubernetes` (kubernetes_bindings.go) takes `fence_taint_key`
 (required), the fence's taint key, and `tolerated_taint_keys`: the other taint
 keys the validator's pods tolerate, which never make a node foreign. The list
 defaults to none, so every other owner's NoSchedule or NoExecute taint blocks
 launch. Each bound role's value must be a distinct Kubernetes label value, a
 release role binds none, and a `quiesced` intake is refused.
+`maintenance_request` is accepted only on a release role; Slurm and NICo
+refuse it.
 
 ### Kubernetes nodes
 
@@ -274,6 +282,11 @@ release role binds none, and a `quiesced` intake is refused.
 
   A node a failed release left tainted without a label reads as `ForeignTaint`
   until the operator lifts the fence by hand with `kubernetes.bulk_remove_taint`.
+- Breakfix: a release role with the `maintenance_request` intake. Its move is a
+  full release, then one batched `CreateMaintenanceRequests` call with a request
+  per released node, named `screentest-<node>-<unix seconds>`. A failed request
+  fails the node's move and leaves it released. Returns come back unlabelled by
+  the engine's unplaced return path, which fences and labels them.
 - Classification: NotReady, NoGPU, GPUUnhealthy, ForeignTaint, Unfenced. Rack and
   domain come from the topology provider, as on nico.
 
@@ -314,11 +327,25 @@ which binds no value, so the release takes the label and the fence off.
 
 ### Scope
 
-A tick's pipeline scope is the registered pipeline whose workflow the call
-runs under (`pipeline.ResolveRunningScope`), never a name the script passes.
-`begin_tick` then mints the tick's run id (none on a dry run) and snapshots
-the tick: standing notices, threshold overrides, launch tags, run
-participation, and the nodes the routing record last sent to breakfix.
+A tick's pipeline scope is the script and workflow the call runs under
+(`pipeline.ResolveRunningScope`), never a name the script passes. Its one
+run-selection tag is the spec's `name`: every run the pipeline launches
+carries it, and its evidence reads select by it alone. A cataloged pipeline's
+name must equal its catalog entry's tag, since pages still select a cataloged
+pipeline's runs by the catalog's tag. Runs keep their tag forever, so renaming
+a pipeline resets its evidence, and a pipeline that takes a name another once
+held inherits that history; never reuse a name. Whether a tick is dry is its
+`dry_run` argument alone.
+
+A live tick first records its pipeline in `screentest_pipelines` (keyed by
+script and workflow, named by the spec's `name`, which no other pipeline of
+the tenant may hold) and its spec, as the raw dict, in
+`screentest_pipeline_specs` under the running script version
+(`pipeline.RegisterPipeline`, ../pipeline/pipeline_registry.go). A failed
+registration fails the tick; a dry tick records nothing. `begin_tick` then
+mints the tick's run id (none on a dry run) and snapshots the tick: standing
+notices, threshold overrides, launch tags, run participation, and the nodes
+the routing record last sent to breakfix.
 
 ## How a member is judged
 
@@ -395,8 +422,9 @@ is never sent.
 1. Add the constant and its entry in `knownIntakeStates` (bindings.go), and
    extend `quiesces()` if it lands the node quiesced.
 2. In every platform wrapper that can deliver it, give it a verb in the
-   wrapper's intake switch (`intakeFinal` in slurm_placement.go). A state the
-   wrapper has no verb for vetoes the move before any effect.
+   wrapper's intake switch (`intakeFinal` in slurm_placement.go, `MoveGroups`
+   in kubernetes_placement.go); a wrapper that cannot deliver it refuses it
+   at load.
 3. Add its contract check to `validateRoleContract` (bindings.go) when it
    constrains which roles may carry it.
 

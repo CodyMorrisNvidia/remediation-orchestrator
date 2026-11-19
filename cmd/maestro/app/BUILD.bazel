@@ -100,12 +100,14 @@ go_test(
     embed = [":app"],
     tags = [
         "cpu:2",
-        "no-remote",
+        "no-remote-exec",
     ],
     deps = [
         "//config",
         "//modules/all",
         "//sdk/auth",
+        "//sdk/auth/rbac",
+        "//sdk/auth/token",
         "//sdk/dbtest",
         "//sdk/scriptrt",
         "//sdk/tenant",

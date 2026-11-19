@@ -23,7 +23,6 @@ go_library(
         "//sdk/auth",
         "//sdk/auth/authz",
         "//sdk/auth/rbac",
-        "//sdk/auth/token",
         "//sdk/core",
         "//sdk/htmlutil",
         "//sdk/identity",
@@ -58,7 +57,7 @@ go_test(
     embed = [":onboarding"],
     tags = [
         "cpu:2",
-        "no-remote",
+        "no-remote-exec",
     ],
     deps = [
         "//moduleloader",
