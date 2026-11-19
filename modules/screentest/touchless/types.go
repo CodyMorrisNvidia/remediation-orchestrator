@@ -554,9 +554,8 @@ type PhaseOutcome struct {
 	Actions []PlannedAction
 	// Executions is the per-batch receipt of what actually ran
 	Executions []GroupExecution
-	// FitnessDecisions are the decisions the result store kept, or the
-	// requests published, for the domains this tick moved nodes out of, when
-	// the phase names a policy
+	// FitnessDecisions are the decisions kept, or the requests published, for
+	// the domains this tick moved nodes out of, when the phase names a policy
 	FitnessDecisions []DomainFitness
 	// Errors summarizes the tick's collected failures as script-visible data;
 	// a Go error here is reserved for producer bugs, since raising one would

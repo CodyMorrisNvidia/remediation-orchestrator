@@ -23,9 +23,8 @@ type fitnessSubject struct {
 	Members []v3.Target
 }
 
-// DomainFitness pairs a decision with the domain it judges, since the store
-// answers with only the record's id and verdict. A request published for a
-// reader to decide later carries its MessageID instead
+// DomainFitness pairs a decision with the domain it judges. A request
+// published for a reader to decide carries only its MessageID
 type DomainFitness struct {
 	Domain    string
 	RecordID  string

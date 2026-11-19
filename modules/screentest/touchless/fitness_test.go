@@ -379,8 +379,8 @@ func TestSharedStoreFitnessSendsTheSubjectInTheStoresShape(t *testing.T) {
 	}
 }
 
-// a requested decision has no record or verdict yet, so the script sees the
-// request's message id in their place
+// a requested decision shows the script its message id, with no record or
+// verdict
 func TestFitnessDecisionsByDomainShowsARequestByItsMessageID(t *testing.T) {
 	outcome := PhaseOutcome{FitnessDecisions: []DomainFitness{
 		{Domain: "dom1", RecordID: "fdr-1", Verdict: v3.FitnessVerdictFit},

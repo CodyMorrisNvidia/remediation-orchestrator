@@ -29,31 +29,29 @@ type FitnessSubject struct {
 	Members []FitnessSubject `json:"members,omitempty"`
 }
 
-// FitnessDecision is what a workflow keeps of a decision it asked for. A
-// decision the store kept directly carries the record's id and its verdict; the
-// record itself stays in the store. A decision requested through an envelope
-// publication carries only the request's MessageID, since a reader decides it
-// later.
+// FitnessDecision is what a workflow keeps of a decision it asked for: the
+// kept record's id and verdict, or only the MessageID of a request published
+// for a reader to decide.
 type FitnessDecision struct {
 	RecordID  string
 	Verdict   string
 	MessageID string
 }
 
-// FitnessRequestKind is the publication kind of a fitness request, and
-// FitnessRequestSchemaVersion the version of its payload.
+// The publication kind of a fitness request and the version of its payload.
 const (
 	FitnessRequestKind          = "fitness_request"
 	FitnessRequestSchemaVersion = "fitness-request/1"
 )
 
-// FitnessRequest asks a reader of the publication destination to decide the
-// subject's fitness under the kept policy once DecideAfter has passed, by
-// sending the policy reference and the subject to the store's fitness
-// decisions endpoint. The buffer lets the subject's results reach the store
-// before the decision reads them. The store validates the subject against the
-// target definition of the policy's own schema version, so the request has no
-// schema of its own.
+// fitnessRequestChangeID gates publishing a request, which schedules a
+// different activity than asking the store.
+const fitnessRequestChangeID = "screentest_fitness_request_publication"
+
+// FitnessRequest asks a reader of the publication destination to send the
+// policy reference and subject to the store's fitness decisions endpoint once
+// DecideAfter has passed, which gives the subject's results time to arrive.
+// The store validates the subject, so the request has no schema of its own.
 type FitnessRequest struct {
 	SchemaVersion string         `json:"schema_version"`
 	MessageID     string         `json:"message_id"`
@@ -76,17 +74,14 @@ func (p *Publisher) Configured(ctx workflow.Context) (bool, error) {
 }
 
 // DecideFitness asks for a decision on the subject's fitness under the kept
-// policy. With the envelope format, the posting URL is a publication
-// destination rather than the store, so the request is published there as a
-// fitness_request document for a reader to decide once delay has passed (see
-// requestFitness). Otherwise the store decides now: it reads the evidence
-// from the runs it holds, so only the policy reference and the subject are
-// sent, and delay does not apply. That request goes through the HTTP module's
-// own activity, which retries a failed connection; any answer but a kept
-// decision fails it. The store keeps a record per request, so a request
-// retried after its answer was lost keeps a second decision. That is
-// harmless, since each decision is a point-in-time document, and the caller
-// keeps the last.
+// policy. With the envelope format the posting URL is not the store, so the
+// request is published for a reader to decide after delay (see
+// requestFitness). Otherwise the store decides now, from the runs it holds,
+// and delay does not apply. That request goes through the HTTP module's own
+// activity, which retries a failed connection; any answer but a kept decision
+// fails it. A request retried after its answer was lost keeps a second
+// decision, which is harmless: each is a point-in-time document, and the
+// caller keeps the last.
 func (p *Publisher) DecideFitness(ctx workflow.Context, policyID, policyVersion string, subject FitnessSubject, delay time.Duration) (FitnessDecision, error) {
 	config, err := p.configuration(ctx)
 	if err != nil {
@@ -98,7 +93,9 @@ func (p *Publisher) DecideFitness(ctx workflow.Context, policyID, policyVersion 
 	if p.client == nil {
 		return FitnessDecision{}, errors.New("shared result-store fitness decisions require the HTTP module")
 	}
-	if config.Config.publicationFormat() == "envelope" {
+	// An execution that recorded the direct request keeps it on replay.
+	if config.Config.publicationFormat() == "envelope" &&
+		workflow.GetVersion(ctx, fitnessRequestChangeID, workflow.DefaultVersion, 1) != workflow.DefaultVersion {
 		return p.requestFitness(ctx, config, policyID, policyVersion, subject, delay)
 	}
 	endpoint, err := url.JoinPath(config.Config.BaseURL, routes.FitnessDecisionsPath)
@@ -147,9 +144,8 @@ func (p *Publisher) DecideFitness(ctx workflow.Context, policyID, policyVersion 
 }
 
 // requestFitness publishes a fitness_request document. Its message_id derives
-// from the workflow run, the time it was sent and the subject's identifiers,
-// all fixed on replay, so a retried publication repeats the same message_id
-// while each subject a run asks about, at each time, gets its own. The
+// from the run, the send time, the policy and the subject, all fixed on
+// replay, so a retry repeats it and every other request gets its own. The
 // correlation_id groups the requests of one run.
 func (p *Publisher) requestFitness(ctx workflow.Context, config workflowConfig, policyID, policyVersion string, subject FitnessSubject, delay time.Duration) (FitnessDecision, error) {
 	if delay < 0 {
@@ -160,13 +156,14 @@ func (p *Publisher) requestFitness(ctx workflow.Context, config workflowConfig, 
 		return FitnessDecision{}, errors.New("a fitness request requires a nonzero workflow run UUID")
 	}
 	sentAt := workflow.Now(ctx).UTC()
-	sent := sentAt.Format(time.RFC3339Nano)
+	// The id keeps the full send time; the document's times are whole seconds.
+	idKey := sentAt.Format(time.RFC3339Nano) + "/" + policyID + "@" + policyVersion + "/" + subjectKey(subject.Target)
 	request := FitnessRequest{
 		SchemaVersion: FitnessRequestSchemaVersion,
-		MessageID:     uuid.NewSHA1(runNamespace, []byte("maestro/fitness-request/"+sent+"/"+subjectKey(subject.Target))).String(),
+		MessageID:     uuid.NewSHA1(runNamespace, []byte("maestro/fitness-request/"+idKey)).String(),
 		CorrelationID: uuid.NewSHA1(runNamespace, []byte("maestro/fitness-request")).String(),
-		SentAt:        sent,
-		DecideAfter:   sentAt.Add(delay).Format(time.RFC3339Nano),
+		SentAt:        sentAt.Format(time.RFC3339),
+		DecideAfter:   sentAt.Add(delay).Format(time.RFC3339),
 		PolicyID:      policyID,
 		PolicyVersion: policyVersion,
 		Subject:       subject,
@@ -183,7 +180,7 @@ func (p *Publisher) requestFitness(ctx workflow.Context, config workflowConfig, 
 	return FitnessDecision{MessageID: request.MessageID}, nil
 }
 
-// subjectKey names a target by its type and every identifier it carries, in order.
+// subjectKey names a target by its type and identifiers, in order.
 func subjectKey(target v3.Target) string {
 	key := target.TargetType
 	for _, identifier := range target.TargetIdentifiers {

@@ -573,8 +573,6 @@ func parseFitnessPolicy(onPass map[string]any, phase pipeline.PhaseType) (*fitne
 	if ref.PolicyID == "" || ref.PolicyVersion == "" {
 		return nil, fmt.Errorf("phase %q: on_pass fitness_policy needs a policy_id and a policy_version", phase)
 	}
-	// how long a published request waits for the domain's results to reach
-	// the store before a reader decides it
 	delaySeconds, err := intOr(raw, "delay_seconds", 0, phase)
 	if err != nil {
 		return nil, err

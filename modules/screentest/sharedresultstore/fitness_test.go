@@ -162,7 +162,8 @@ func requestTest(t *testing.T, client *fakeFilePoster, delay time.Duration) (Fit
 	config := validConfig()
 	client.readFileBodies = true
 	publisher, env := newTestPublisher(t, &config, client)
-	env.SetStartTime(time.Date(2026, 11, 5, 9, 0, 0, 0, time.UTC))
+	// the fraction of a second must not reach the document's times
+	env.SetStartTime(time.Date(2026, 11, 5, 9, 0, 0, 123456789, time.UTC))
 	var decision FitnessDecision
 	env.ExecuteWorkflow(func(ctx workflow.Context) error {
 		workflow.GetInfo(ctx).WorkflowExecution.RunID = requestTestRunID
@@ -184,8 +185,8 @@ func requestTest(t *testing.T, client *fakeFilePoster, delay time.Duration) (Fit
 	return decision, envelope, request, nil
 }
 
-// An envelope destination is not the store, so the request is published there
-// for a reader to decide once the delay has passed, and nothing is decided now
+// An envelope destination is not the store, so the request is published
+// there and nothing is decided now
 func TestDecideFitnessPublishesARequestToAnEnvelopeDestination(t *testing.T) {
 	client := &fakeFilePoster{responses: []httpmodule.Response{acceptedResponse()}}
 	decision, envelope, request, err := requestTest(t, client, 30*time.Minute)
@@ -226,8 +227,7 @@ func TestDecideFitnessPublishesARequestToAnEnvelopeDestination(t *testing.T) {
 	}
 }
 
-// A publication retried after a failed answer carries the same request, so a
-// reader never sees two ids for one ask
+// A retried publication carries the same message id
 func TestFitnessRequestKeepsItsIDAcrossRetries(t *testing.T) {
 	client := &fakeFilePoster{responses: []httpmodule.Response{{StatusCode: http.StatusServiceUnavailable}, acceptedResponse()}}
 	_, _, _, err := requestTest(t, client, 0)
@@ -275,6 +275,29 @@ func TestFitnessRequestIDsDifferBySubject(t *testing.T) {
 	}
 	if first.MessageID == "" || first.MessageID == second.MessageID {
 		t.Errorf("message ids = %q, %q; want one per subject", first.MessageID, second.MessageID)
+	}
+}
+
+// One domain asked about under two policies gets a request for each
+func TestFitnessRequestIDsDifferByPolicy(t *testing.T) {
+	config := validConfig()
+	client := &fakeFilePoster{responses: []httpmodule.Response{acceptedResponse(), acceptedResponse()}}
+	publisher, env := newTestPublisher(t, &config, client)
+	var first, second FitnessDecision
+	env.ExecuteWorkflow(func(ctx workflow.Context) error {
+		workflow.GetInfo(ctx).WorkflowExecution.RunID = requestTestRunID
+		var err error
+		if first, err = publisher.DecideFitness(ctx, "domain.screen", "v1", testDomainSubject, 0); err != nil {
+			return err
+		}
+		second, err = publisher.DecideFitness(ctx, "domain.screen", "v2", testDomainSubject, 0)
+		return err
+	})
+	if err := env.GetWorkflowError(); err != nil {
+		t.Fatalf("DecideFitness: %v", err)
+	}
+	if first.MessageID == "" || first.MessageID == second.MessageID {
+		t.Errorf("message ids = %q, %q; want one per policy", first.MessageID, second.MessageID)
 	}
 }
 

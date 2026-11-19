@@ -203,7 +203,7 @@ kind `fitness_request` and this payload:
 ```json
 {
   "schema_version": "fitness-request/1",
-  "message_id": "<UUIDv5 of the workflow run, the send time and the subject>",
+  "message_id": "<UUIDv5 of the workflow run, the send time, the policy and the subject>",
   "correlation_id": "<UUIDv5 of the workflow run>",
   "sent_at": "2026-11-05T09:00:00Z",
   "decide_after": "2026-11-05T09:30:00Z",
@@ -214,14 +214,17 @@ kind `fitness_request` and this payload:
 ```
 
 `decide_after` is `sent_at` plus the policy's `delay_seconds` (default 0),
-which gives the domain's results time to reach the store. A reader of the
-destination sends `policy_ref` and `subject` to the store's fitness decisions
-endpoint once `decide_after` has passed. The outcome's `fitness_decisions`
-then names the domain's `message_id` in place of a record and verdict. The
-store validates `subject` against the target definition of the policy's own
-schema version, so the request carries no schema of its own. The policy
-must judge a `DOMAIN`; loading refuses the key on a phase that is not terminal,
-not domain-grouped, or finishes in place, since nothing moves out of one.
+which gives the domain's results time to reach the store. Once `decide_after`
+has passed, a reader of the destination sends the store's fitness decisions
+endpoint a `policy_ref`, built from the two `fitness_policy_schema_*` fields,
+and the `subject`. The outcome's `fitness_decisions` entry for the domain then
+holds only a `message_id`, with no `record_id` or `verdict` key, so a script
+checks which it got before reading a verdict. `delay_seconds` has no effect on
+a decision the store makes directly. The store validates `subject` against the
+target definition of the policy's own schema version, so the request carries
+no schema of its own. The policy must judge a `DOMAIN`; loading refuses the
+key on a phase that is not terminal, not domain-grouped, or finishes in place,
+since nothing moves out of one.
 
 ### Roles
 

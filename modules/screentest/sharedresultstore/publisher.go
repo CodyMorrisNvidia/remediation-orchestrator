@@ -123,9 +123,8 @@ type publishActivityArgs struct {
 	Document    *scriptrt.File    `json:"document"`
 	Identity    *DocumentIdentity `json:"identity,omitempty"`
 	Format      string            `json:"format,omitempty"`
-	// Inline carries a small document built in workflow code; the activity
-	// serves it from memory, since a file source registered in the workflow
-	// is not registered where the activity runs
+	// Inline is a small document built in workflow code, since a file source
+	// registered in the workflow does not reach the activity.
 	Inline string `json:"inline,omitempty"`
 }
 
