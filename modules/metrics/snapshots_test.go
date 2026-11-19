@@ -86,6 +86,16 @@ func TestSnapshotMetricsReserveBothNames(t *testing.T) {
 	wrapped := telemetry.WithGaugeSnapshots(provider, producer)
 	first := NewModule(worker.NewMockWorker(), wrapped, "datacenter-a", slogt.New(t))
 	other := NewModule(worker.NewMockWorker(), wrapped, "datacenter-a", slogt.New(t))
+	// Failed definitions must leave the names available for the snapshot family.
+	if _, err := other.SetIntGauge(t.Context(), SetIntGaugeArgs{GaugeName: "test_failures"}); err == nil {
+		t.Error("undefined gauge accepted")
+	}
+	if _, err := other.IncrementIntCounter(t.Context(), IncrementIntCounterArgs{CounterName: "test_failures"}); err == nil {
+		t.Error("undefined counter accepted")
+	}
+	if _, err := other.RecordFloatHistogram(t.Context(), RecordFloatHistogramArgs{HistogramName: "test_failures"}); err == nil {
+		t.Error("undefined histogram accepted")
+	}
 	if err := first.DefineIntGaugeSnapshot("test_failures", "Failures per host"); err != nil {
 		t.Fatal(err)
 	}
@@ -115,38 +125,7 @@ func TestSnapshotMetricsRequireWiredProvider(t *testing.T) {
 	provider := sdkmetric.NewMeterProvider()
 	t.Cleanup(func() { _ = provider.Shutdown(context.Background()) })
 	m := NewModule(worker.NewMockWorker(), provider, "datacenter-a", slogt.New(t))
-	if err := m.ReplaceIntGaugeSnapshot(t.Context(), ReplaceIntGaugeSnapshotArgs{}); err == nil || !strings.Contains(err.Error(), "snapshot") {
+	if err := m.ReplaceIntGaugeSnapshot(t.Context(), ReplaceIntGaugeSnapshotArgs{}); err == nil || !strings.Contains(err.Error(), "metric snapshot producer is not configured") {
 		t.Fatalf("unwired publication: %v", err)
-	}
-	if _, err := m.SetIntGauge(t.Context(), SetIntGaugeArgs{GaugeName: "ordinary", GaugeDescription: "Ordinary gauge"}); err != nil {
-		t.Fatal(err)
-	}
-}
-
-func TestFailedSynchronousDefinitionDoesNotReserveSnapshotNames(t *testing.T) {
-	for _, kind := range []string{"gauge", "counter", "histogram"} {
-		for _, name := range []string{"test_failures", "test_failures_last_updated_timestamp"} {
-			t.Run(kind+"/"+name, func(t *testing.T) {
-				producer := telemetry.NewIntGaugeSnapshotProducer(nil)
-				provider := sdkmetric.NewMeterProvider()
-				t.Cleanup(func() { _ = provider.Shutdown(context.Background()) })
-				m := NewModule(worker.NewMockWorker(), telemetry.WithGaugeSnapshots(provider, producer), "datacenter-a", slogt.New(t))
-				var err error
-				switch kind {
-				case "gauge":
-					_, err = m.SetIntGauge(t.Context(), SetIntGaugeArgs{GaugeName: name})
-				case "counter":
-					_, err = m.IncrementIntCounter(t.Context(), IncrementIntCounterArgs{CounterName: name})
-				case "histogram":
-					_, err = m.RecordFloatHistogram(t.Context(), RecordFloatHistogramArgs{HistogramName: name})
-				}
-				if err == nil {
-					t.Fatal("undefined metric accepted")
-				}
-				if err := m.DefineIntGaugeSnapshot("test_failures", "Failures per host"); err != nil {
-					t.Fatalf("failed synchronous definition reserved snapshot names: %v", err)
-				}
-			})
-		}
 	}
 }

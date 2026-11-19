@@ -48,13 +48,21 @@ func TestIntGaugeSnapshotsBothExportPaths(t *testing.T) {
 	for i := range observations {
 		observations[i] = IntGaugeObservation{Value: 3, AttributeValues: map[string]string{"hostname": fmt.Sprintf("node-%d", i)}}
 	}
-	for _, count := range []int{len(observations), 0} {
-		now = now.Add(time.Minute)
-		if err := producer.Replace(t.Context(), IntGaugeSnapshot{
-			GaugeName: "test_failures", Scope: attribute.NewSet(attribute.String("tenant", "tenant-a")),
-			Observations: observations[:count], EvaluatedAt: now, MaxAge: time.Minute,
-		}); err != nil {
-			t.Fatal(err)
+	assertExports := func(count, timestamps int) {
+		t.Helper()
+		checkLabels := func(tenant, hostname string, timestamp bool) int {
+			t.Helper()
+			if tenant != "tenant-a" || (hostname == "" && !timestamp) {
+				t.Errorf("invalid snapshot labels: tenant=%q hostname=%q timestamp=%v", tenant, hostname, timestamp)
+			}
+			if timestamp && hostname == "" {
+				return 1
+			}
+			return 0
+		}
+		wantMarkers := 0
+		if timestamps > 0 {
+			wantMarkers = 1
 		}
 		for range 2 {
 			if err := periodic.ForceFlush(t.Context()); err != nil {
@@ -62,33 +70,80 @@ func TestIntGaugeSnapshotsBothExportPaths(t *testing.T) {
 			}
 			exporter.mu.Lock()
 			counts := make(map[string]int)
+			var markers int
 			for _, scope := range exporter.data.ScopeMetrics {
 				for _, m := range scope.Metrics {
 					switch gauge := m.Data.(type) {
 					case metricdata.Gauge[int64]:
 						counts[m.Name] += len(gauge.DataPoints)
+						if m.Name == "test_failures" {
+							for _, point := range gauge.DataPoints {
+								tenant, _ := point.Attributes.Value("tenant")
+								hostname, _ := point.Attributes.Value("hostname")
+								checkLabels(tenant.AsString(), hostname.AsString(), false)
+							}
+						}
 					case metricdata.Gauge[float64]:
 						counts[m.Name] += len(gauge.DataPoints)
+						for _, point := range gauge.DataPoints {
+							tenant, _ := point.Attributes.Value("tenant")
+							hostname, _ := point.Attributes.Value("hostname")
+							markers += checkLabels(tenant.AsString(), hostname.AsString(), true)
+						}
 					}
 				}
 			}
 			exporter.mu.Unlock()
-			if counts["test_failures"] != count || counts["test_failures_last_updated_timestamp"] != count+1 || counts["ordinary"] != 2 {
-				t.Fatalf("periodic reader point counts = %v, want %d hosts, %d timestamps, 2 ordinary", counts, count, count+1)
+			if counts["test_failures"] != count || counts["test_failures_last_updated_timestamp"] != timestamps || counts["ordinary"] != 2 {
+				t.Fatalf("periodic reader point counts = %v, want %d hosts, %d timestamps, 2 ordinary", counts, count, timestamps)
+			}
+			if markers != wantMarkers {
+				t.Errorf("periodic reader scope markers = %d, want %d", markers, wantMarkers)
 			}
 			families, err := registry.Gather()
 			if err != nil {
 				t.Fatal(err)
 			}
 			promCounts := make(map[string]int)
+			var promMarkers int
 			for _, family := range families {
 				promCounts[family.GetName()] = len(family.Metric)
+				if family.GetName() != "test_failures" && family.GetName() != "test_failures_last_updated_timestamp_seconds" {
+					continue
+				}
+				for _, point := range family.Metric {
+					var tenant, hostname string
+					for _, label := range point.Label {
+						switch label.GetName() {
+						case "tenant":
+							tenant = label.GetValue()
+						case "hostname":
+							hostname = label.GetValue()
+						}
+					}
+					promMarkers += checkLabels(tenant, hostname, family.GetName() != "test_failures")
+				}
 			}
-			if promCounts["test_failures"] != count || promCounts["test_failures_last_updated_timestamp_seconds"] != count+1 || promCounts["ordinary"] != 2 {
-				t.Fatalf("Prometheus point counts = %v, want %d hosts, %d timestamps, 2 ordinary", promCounts, count, count+1)
+			if promCounts["test_failures"] != count || promCounts["test_failures_last_updated_timestamp_seconds"] != timestamps || promCounts["ordinary"] != 2 {
+				t.Fatalf("Prometheus point counts = %v, want %d hosts, %d timestamps, 2 ordinary", promCounts, count, timestamps)
+			}
+			if promMarkers != wantMarkers {
+				t.Errorf("Prometheus scope markers = %d, want %d", promMarkers, wantMarkers)
 			}
 		}
 	}
+	for _, count := range []int{len(observations), 0} {
+		now = now.Add(time.Minute)
+		if err := producer.Replace(t.Context(), IntGaugeSnapshot{
+			GaugeName: "test_failures", Scope: attribute.NewSet(attribute.String("tenant", "tenant-a")),
+			Observations: observations[:count], EvaluatedAt: now, MaxAge: 15 * time.Minute,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		assertExports(count, count+1)
+	}
+	now = now.Add(15 * time.Minute)
+	assertExports(0, 0)
 }
 
 type snapshotCaptureExporter struct {

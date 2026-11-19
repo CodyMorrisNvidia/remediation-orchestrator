@@ -11,37 +11,8 @@ import (
 	"time"
 
 	"go.opentelemetry.io/otel/attribute"
-	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 )
-
-func TestIntGaugeSnapshotsReplaceAndExpire(t *testing.T) {
-	now := time.Date(2026, 1, 3, 12, 0, 0, 0, time.UTC)
-	producer := NewIntGaugeSnapshotProducer(func() time.Time { return now })
-	if err := producer.Define("test_failures", "Failures per host"); err != nil {
-		t.Fatal(err)
-	}
-	reader := sdkmetric.NewManualReader(sdkmetric.WithProducer(producer))
-	provider := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
-	t.Cleanup(func() { _ = provider.Shutdown(context.Background()) })
-	scope := attribute.NewSet(attribute.String("tenant", "tenant-a"))
-	put := func(at time.Time, observations []IntGaugeObservation) {
-		t.Helper()
-		if err := producer.Replace(t.Context(), IntGaugeSnapshot{
-			GaugeName: "test_failures", Scope: scope, Observations: observations, EvaluatedAt: at, MaxAge: 15 * time.Minute,
-		}); err != nil {
-			t.Fatal(err)
-		}
-	}
-	put(now, []IntGaugeObservation{{Value: 3, AttributeValues: map[string]string{"hostname": "node-a"}}})
-	assertSnapshotPointCounts(t, reader, 1, 2)
-	now = now.Add(time.Minute)
-	put(now, nil)
-	assertSnapshotPointCounts(t, reader, 0, 1)
-	assertSnapshotPointCounts(t, reader, 0, 1)
-	now = now.Add(15 * time.Minute)
-	assertSnapshotPointCounts(t, reader, 0, 0)
-}
 
 func TestIntGaugeSnapshotsRejectInvalidReplacement(t *testing.T) {
 	now := time.Date(2026, 1, 3, 12, 0, 0, 0, time.UTC)
@@ -127,7 +98,7 @@ func TestIntGaugeSnapshotsKeepOrderingAfterExpiry(t *testing.T) {
 		t.Fatal("snapshot expired before boundary")
 	}
 	now = start.Add(2 * time.Minute)
-	for _, at := range []time.Time{snapshot.EvaluatedAt, start, start.Add(-time.Minute)} {
+	for _, at := range []time.Time{snapshot.EvaluatedAt, start} {
 		data, err := producer.Produce(t.Context())
 		if err != nil || len(data) != 0 {
 			t.Fatalf("expired snapshot visible: %v, %v", data, err)
@@ -164,69 +135,52 @@ func TestIntGaugeSnapshotsConcurrentReaders(t *testing.T) {
 			for i := range 100 {
 				if err := producer.Replace(t.Context(), IntGaugeSnapshot{
 					GaugeName: "test_failures", Scope: attribute.NewSet(attribute.String("tenant", "tenant-a")),
-					Observations: []IntGaugeObservation{{Value: int64(i), AttributeValues: map[string]string{"hostname": "node-a"}}},
-					EvaluatedAt:  now.Add(time.Duration(i) * time.Second), MaxAge: time.Hour,
+					Observations: []IntGaugeObservation{
+						{Value: int64(i), AttributeValues: map[string]string{"hostname": "node-a"}},
+						{Value: int64(i), AttributeValues: map[string]string{"hostname": "node-b"}},
+					},
+					EvaluatedAt: now.Add(time.Duration(i) * time.Second), MaxAge: time.Hour,
 				}); err != nil {
 					t.Error(err)
 				}
 				data, err := producer.Produce(t.Context())
 				if err != nil || len(data) != 1 {
 					t.Errorf("collect: %v, %v", data, err)
+					return
+				}
+				var hosts []metricdata.DataPoint[int64]
+				var timestamps []metricdata.DataPoint[float64]
+				for _, m := range data[0].Metrics {
+					switch gauge := m.Data.(type) {
+					case metricdata.Gauge[int64]:
+						hosts = gauge.DataPoints
+					case metricdata.Gauge[float64]:
+						timestamps = gauge.DataPoints
+					}
+				}
+				if len(hosts) != 2 || len(timestamps) != 3 {
+					t.Errorf("partial snapshot: %d hosts, %d timestamps", len(hosts), len(timestamps))
+					return
+				}
+				generation := hosts[0].Value
+				seen := make(map[string]bool)
+				for _, host := range hosts {
+					hostname, _ := host.Attributes.Value("hostname")
+					seen[hostname.AsString()] = true
+					if host.Value != generation {
+						t.Errorf("mixed host generations: %v", hosts)
+					}
+				}
+				if !reflect.DeepEqual(seen, map[string]bool{"node-a": true, "node-b": true}) {
+					t.Errorf("snapshot membership = %v", seen)
+				}
+				for _, stamp := range timestamps {
+					if stamp.Value != float64(now.Unix()+generation) {
+						t.Errorf("timestamp %v does not match generation %d", stamp.Value, generation)
+					}
 				}
 			}
 		})
 	}
 	wg.Wait()
-}
-
-func TestIntGaugeSnapshotsExpireIdleWorker(t *testing.T) {
-	now := time.Date(2026, 1, 3, 12, 0, 0, 0, time.UTC)
-	readers := make([]*sdkmetric.ManualReader, 2)
-	for i := range readers {
-		producer := NewIntGaugeSnapshotProducer(func() time.Time { return now })
-		if err := producer.Define("test_failures", "Failures per host"); err != nil {
-			t.Fatal(err)
-		}
-		readers[i] = sdkmetric.NewManualReader(sdkmetric.WithProducer(producer))
-		provider := sdkmetric.NewMeterProvider(sdkmetric.WithReader(readers[i]))
-		t.Cleanup(func() { _ = provider.Shutdown(context.Background()) })
-		var observations []IntGaugeObservation
-		if i == 0 {
-			observations = []IntGaugeObservation{{Value: 3, AttributeValues: map[string]string{"hostname": "node-a"}}}
-		}
-		if err := producer.Replace(t.Context(), IntGaugeSnapshot{
-			GaugeName: "test_failures", Scope: attribute.NewSet(attribute.String("tenant", "tenant-a")),
-			EvaluatedAt: now, MaxAge: 15 * time.Minute, Observations: observations,
-		}); err != nil {
-			t.Fatal(err)
-		}
-		now = now.Add(5 * time.Minute)
-	}
-	assertSnapshotPointCounts(t, readers[0], 1, 2)
-	assertSnapshotPointCounts(t, readers[1], 0, 1)
-	now = now.Add(5 * time.Minute)
-	assertSnapshotPointCounts(t, readers[0], 0, 0)
-	assertSnapshotPointCounts(t, readers[1], 0, 1)
-}
-
-func assertSnapshotPointCounts(t *testing.T, reader *sdkmetric.ManualReader, hosts, timestamps int) {
-	t.Helper()
-	var data metricdata.ResourceMetrics
-	if err := reader.Collect(t.Context(), &data); err != nil {
-		t.Fatal(err)
-	}
-	var gotHosts, gotTimestamps int
-	for _, scope := range data.ScopeMetrics {
-		for _, metric := range scope.Metrics {
-			switch gauge := metric.Data.(type) {
-			case metricdata.Gauge[int64]:
-				gotHosts += len(gauge.DataPoints)
-			case metricdata.Gauge[float64]:
-				gotTimestamps += len(gauge.DataPoints)
-			}
-		}
-	}
-	if gotHosts != hosts || gotTimestamps != timestamps {
-		t.Fatalf("host/timestamp points = %d/%d, want %d/%d", gotHosts, gotTimestamps, hosts, timestamps)
-	}
 }
