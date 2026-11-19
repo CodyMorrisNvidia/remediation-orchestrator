@@ -11,7 +11,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -21,7 +20,6 @@ import (
 	"github.com/dsx-ai-factory/remediation-orchestrator/mcs/simcore"
 	"github.com/dsx-ai-factory/remediation-orchestrator/sdk/scriptrt"
 	"github.com/dsx-ai-factory/remediation-orchestrator/third_party/starlark-go/starlark"
-	"github.com/dsx-ai-factory/remediation-orchestrator/third_party/starlark-go/starlarkstruct"
 	"github.com/dsx-ai-factory/remediation-orchestrator/third_party/starlark-go/syntax"
 )
 
@@ -42,28 +40,9 @@ type Runtime struct {
 	turn    chan struct{}
 
 	mu          sync.Mutex
-	routes      map[string]map[string]*route
+	routes      *mcsrenderer.Table
 	configuring bool
 	loaded      bool
-}
-
-type route struct {
-	handler         starlark.Callable
-	snapshotNodeIDs []string
-	sequence        int
-	tail            chan struct{}
-}
-
-type invocationRoute struct {
-	route     *route
-	substring string
-	sequence  int
-	after     <-chan struct{}
-}
-
-type invocation struct {
-	routes []invocationRoute
-	done   chan struct{}
 }
 
 // New keeps renderers optional so ordinary MCS behavior remains available
@@ -74,7 +53,7 @@ func New(ctx context.Context, cluster *mcs.ClusterState, options Options) *Runti
 	}
 	runtime := &Runtime{
 		ctx: ctx, cluster: cluster, handler: simcore.NewClusterCommandHandler(cluster), options: options,
-		turn: make(chan struct{}, 1), routes: map[string]map[string]*route{},
+		turn: make(chan struct{}, 1), routes: mcsrenderer.NewTable(cluster),
 	}
 	runtime.turn <- struct{}{}
 	return runtime
@@ -105,7 +84,6 @@ func (r *Runtime) Load(root, script string, config *starlark.Dict) error {
 	active := map[string]bool{}
 	host := HostModule(r.ctx)
 	builtins := scriptrt.CoreStarlarkBuiltins()
-	builtins["mcs_runtime"] = &starlarkstruct.Module{Name: "mcs_runtime", Members: host}
 	thread.Load = func(thread *starlark.Thread, module string) (starlark.StringDict, error) {
 		if contextErr := ctx.Err(); contextErr != nil {
 			return nil, contextErr
@@ -150,7 +128,7 @@ func (r *Runtime) Load(root, script string, config *starlark.Dict) error {
 	}
 	r.configuring = false
 	if err != nil {
-		r.routes = map[string]map[string]*route{}
+		r.routes = mcsrenderer.NewTable(r.cluster)
 		return rendererError(err)
 	}
 	r.loaded = true
@@ -189,115 +167,37 @@ func (r *Runtime) HandleCommand(target, command string) *simcore.CommandResult {
 func (r *Runtime) NeedsCommandEnvironment() bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return len(r.routes) != 0
+	return r.routes.HasRoutes()
 }
 
 // HandleCommandWithEnvironment keeps renderer settings local to each request so
 // concurrent commands cannot overwrite one another's configuration.
 func (r *Runtime) HandleCommandWithEnvironment(target, command string, environment map[string]string) *simcore.CommandResult {
-	if err := r.ctx.Err(); err != nil {
-		return commandError(err)
-	}
-	selected := r.selectRoutes(target, command)
-	if selected == nil {
-		return r.handler.HandleCommand(target, command)
-	}
-	defer close(selected.done)
-	for _, candidate := range selected.routes {
-		select {
-		case <-candidate.after:
-		case <-r.ctx.Done():
-			return commandError(r.ctx.Err())
-		}
-	}
-	if err := r.ctx.Err(); err != nil {
-		return commandError(err)
-	}
-	return r.handler.HandleCommandWithRendererSelector(target, command, func(primitive string) (mcs.RendererFunc, []string) {
-		return r.selectRenderer(target, primitive, selected.routes, environment)
-	})
-}
-
-// selectRenderer avoids copying peers for unrelated commands in a grouped
-// script while keeping all matching handlers on one post-action snapshot.
-func (r *Runtime) selectRenderer(target, command string, candidates []invocationRoute, environment map[string]string) (mcs.RendererFunc, []string) {
-	routes, nodeIDs := mcsrenderer.SelectRendererRoutes(command, candidates)
-	if len(routes) == 0 {
-		return nil, nil
-	}
-	return func(ctx mcs.RenderContext) (mcs.CommandResponse, bool, error) {
-		for _, candidate := range routes {
-			response, handled, err := r.render(candidate.route.handler, candidate.sequence, target, ctx, environment, candidate.route.snapshotNodeIDs...)
-			if handled || err != nil {
-				return response, handled, err
-			}
-		}
-		return mcs.CommandResponse{}, false, nil
-	}, nodeIDs
-}
-
-func (r *Runtime) selectRoutes(target, command string) *invocation {
 	r.mu.Lock()
-	defer r.mu.Unlock()
-	routes := r.routes[r.nodeKey(target)]
-	patterns := mcsrenderer.MatchingRoutePatterns(command, routes)
-	if len(patterns) == 0 {
-		return nil
-	}
-	selected := &invocation{done: make(chan struct{})}
-	// Reserve every candidate under one lock so overlapping invocations cannot
-	// acquire their routes in opposite orders and wait on each other.
-	for _, pattern := range patterns {
-		candidate := routes[pattern]
-		candidate.sequence++
-		selected.routes = append(selected.routes, invocationRoute{
-			route: candidate, substring: pattern, sequence: candidate.sequence, after: candidate.tail,
-		})
-		candidate.tail = selected.done
-	}
-	return selected
+	selected := r.routes.Reserve(target, command, "")
+	r.mu.Unlock()
+	return selected.Handle(r.ctx, r.handler, target, command, environment, r.runRenderer)
 }
 
-func (r *Runtime) render(handler starlark.Callable, sequence int, target string, snapshot mcs.RenderContext, environment map[string]string, snapshotNodeIDs ...string) (mcs.CommandResponse, bool, error) {
+func (r *Runtime) runRenderer(name string, call func(*starlark.Thread) error) error {
 	select {
 	case <-r.turn:
 	case <-r.ctx.Done():
-		return mcs.CommandResponse{}, false, r.ctx.Err()
+		return r.ctx.Err()
 	}
 	defer func() { r.turn <- struct{}{} }()
 	ctx, cancel := context.WithTimeout(r.ctx, r.options.CallbackTimeout)
 	defer cancel()
-	call, err := mcsrenderer.CallValue(target, sequence, snapshot, environment, snapshotNodeIDs...)
-	if err != nil {
-		return mcs.CommandResponse{}, false, err
-	}
-	value, err := r.call(ctx, "mcs.on_render "+target, handler, starlark.Tuple{call})
-	if err != nil {
-		return mcs.CommandResponse{}, false, rendererError(err)
-	}
-	if contextErr := ctx.Err(); contextErr != nil {
-		return mcs.CommandResponse{}, false, contextErr
-	}
-	if value == starlark.None {
-		return mcs.CommandResponse{}, false, nil
-	}
-	if _, ok := value.(*starlark.Dict); !ok {
-		return mcs.CommandResponse{}, false, fmt.Errorf("mcs.on_render: handler must return a dict or None, got %s", value.Type())
-	}
-	response, err := mcsrenderer.Response(value)
-	if err != nil {
-		err = fmt.Errorf("mcs.on_render: %w", err)
-	}
-	return response, err == nil, err
-}
-
-func (r *Runtime) call(ctx context.Context, name string, function starlark.Value, args starlark.Tuple) (starlark.Value, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return err
 	}
 	thread, stop := r.thread(ctx, name)
 	defer stop()
-	return starlark.Call(thread, function, args, nil)
+	err := call(thread)
+	if contextErr := ctx.Err(); contextErr != nil {
+		return contextErr
+	}
+	return err
 }
 
 func (r *Runtime) thread(ctx context.Context, name string) (*starlark.Thread, func()) {
@@ -320,28 +220,14 @@ func rendererError(err error) error {
 	return err
 }
 
-func commandError(err error) *simcore.CommandResult {
-	return &simcore.CommandResult{Stderr: err.Error() + "\n", ExitCode: 1}
-}
-
-func (r *Runtime) nodeKey(target string) string {
-	return mcsrenderer.RouteTarget(r.cluster, target)
-}
-
-func (r invocationRoute) RendererScope() (string, []string) {
-	return r.substring, r.route.snapshotNodeIDs
-}
-
 func (r *Runtime) String() string        { return "<mcs renderer cluster>" }
 func (r *Runtime) Type() string          { return "mcs" }
 func (r *Runtime) Freeze()               {}
 func (r *Runtime) Truth() starlark.Bool  { return starlark.True }
 func (r *Runtime) Hash() (uint32, error) { return 0, errors.New("unhashable type: mcs") }
-func (r *Runtime) AttrNames() []string   { return []string{"nodes", "on_render"} }
+func (r *Runtime) AttrNames() []string   { return []string{"on_render"} }
 func (r *Runtime) Attr(name string) (starlark.Value, error) {
 	switch name {
-	case "nodes":
-		return starlark.NewBuiltin("mcs.nodes", r.nodes), nil
 	case "on_render":
 		return starlark.NewBuiltin("mcs.on_render", r.onRender), nil
 	default:
@@ -349,74 +235,11 @@ func (r *Runtime) Attr(name string) (starlark.Value, error) {
 	}
 }
 
-func (r *Runtime) nodes(_ *starlark.Thread, _ *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
-	if err := starlark.UnpackArgs("mcs.nodes", args, kwargs); err != nil {
-		return nil, err
-	}
-	nodes := r.cluster.ListNodes()
-	ids := make([]string, len(nodes))
-	for i, node := range nodes {
-		ids[i] = node.ID
-	}
-	sort.Strings(ids)
-	values := make([]starlark.Value, len(ids))
-	for i, id := range ids {
-		values[i] = starlark.String(id)
-	}
-	return starlark.NewList(values), nil
-}
-
-func (r *Runtime) onRender(_ *starlark.Thread, _ *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
+func (r *Runtime) onRender(thread *starlark.Thread, builtin *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
 	// Registration belongs to configure; allowing it in a callback would reorder
 	// already selected commands and mutate routes during concurrent execution.
 	if !r.configuring {
 		return nil, errors.New("mcs.on_render is only available inside configure")
 	}
-	var target, substring string
-	var handler starlark.Callable
-	var nodes starlark.Value = starlark.None
-	if err := starlark.UnpackArgs("mcs.on_render", args, kwargs, "node", &target, "substring", &substring, "handler", &handler, "nodes?", &nodes); err != nil {
-		return nil, err
-	}
-	node := r.nodeKey(target)
-	if node != simcore.ControlNode {
-		if _, ok := r.cluster.ResolveNodeID(node); !ok {
-			return nil, fmt.Errorf("MCS node %q not found", target)
-		}
-	}
-	if substring == "" {
-		return nil, errors.New("mcs.on_render needs a non-empty substring")
-	}
-	var snapshotNodeIDs []string
-	if nodes != starlark.None {
-		list, ok := nodes.(*starlark.List)
-		if !ok {
-			return nil, fmt.Errorf("mcs.on_render: nodes must be a list or None, got %s", nodes.Type())
-		}
-		// Retain an explicit empty scope and detach it from caller mutations so
-		// later commands observe the selection registered during configure.
-		snapshotNodeIDs = make([]string, 0, list.Len())
-		seen := make(map[string]bool, list.Len())
-		for i := range list.Len() {
-			target, ok := starlark.AsString(list.Index(i))
-			if !ok {
-				return nil, fmt.Errorf("mcs.on_render: nodes[%d] must be a string, got %s", i, list.Index(i).Type())
-			}
-			nodeID, ok := r.cluster.ResolveNodeID(target)
-			if !ok {
-				return nil, fmt.Errorf("mcs.on_render: nodes[%d]: MCS node %q not found", i, target)
-			}
-			if !seen[nodeID] {
-				snapshotNodeIDs = append(snapshotNodeIDs, nodeID)
-				seen[nodeID] = true
-			}
-		}
-	}
-	if r.routes[node] == nil {
-		r.routes[node] = map[string]*route{}
-	}
-	ready := make(chan struct{})
-	close(ready)
-	r.routes[node][substring] = &route{handler: handler, snapshotNodeIDs: snapshotNodeIDs, tail: ready}
-	return starlark.None, nil
+	return r.routes.OnRender(thread, builtin, args, kwargs)
 }

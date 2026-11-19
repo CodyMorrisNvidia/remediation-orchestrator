@@ -166,6 +166,23 @@ func Response(value starlark.Value) (mcs.CommandResponse, error) {
 	return response, nil
 }
 
+// Call keeps None fall-through and response validation identical regardless of
+// which host supplies the Starlark thread.
+func Call(thread *starlark.Thread, handler starlark.Callable, call starlark.Value) (mcs.CommandResponse, bool, error) {
+	value, err := starlark.Call(thread, handler, starlark.Tuple{call}, nil)
+	if err != nil {
+		return mcs.CommandResponse{}, false, err
+	}
+	if value == starlark.None {
+		return mcs.CommandResponse{}, false, nil
+	}
+	if _, ok := value.(*starlark.Dict); !ok {
+		return mcs.CommandResponse{}, false, fmt.Errorf("handler must return a dict or None, got %s", value.Type())
+	}
+	response, err := Response(value)
+	return response, err == nil, err
+}
+
 func stringList(values []string) *starlark.List {
 	list := make([]starlark.Value, len(values))
 	for i, value := range values {

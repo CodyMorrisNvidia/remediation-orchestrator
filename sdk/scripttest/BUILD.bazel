@@ -28,6 +28,7 @@ go_test(
     deps = [
         "//mcs",
         "//mcs/render",
+        "//mcs/renderer",
         "//mcs/simcore",
         "//mcs/starlarkrt",
         "//moduleloader",

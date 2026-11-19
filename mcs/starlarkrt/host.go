@@ -37,7 +37,7 @@ func callbackContext(thread *starlark.Thread, fallback context.Context) context.
 
 // HostModule gives trusted local renderers the same bounded I/O primitives in
 // tests and standalone runs, without teaching the simulator application protocols.
-// Both native imports and mcs_runtime.host expose these capabilities.
+// Renderer modules import these capabilities with load("mcs_runtime", "host").
 func HostModule(ctx context.Context) starlark.StringDict {
 	return starlark.StringDict{
 		"host": &starlarkstruct.Module{Name: "host", Members: starlark.StringDict{

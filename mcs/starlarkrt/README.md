@@ -3,8 +3,8 @@
 This package connects trusted local Starlark renderers to MCS state and command
 execution. It uses the SDK's [`CoreStarlarkBuiltins`](../../sdk/scriptrt) and the
 same `ExecFileOptions` / `starlark.Call` execution path as `sdk/scripttest`.
-Both hosts use [`mcs/renderer`](../renderer) for response conversion, target
-aliases, route precedence and snapshot-scope selection. That shared package
+Both hosts use [`mcs/renderer`](../renderer) for registration, queue reservation,
+primitive dispatch, cancellation and response validation. That shared package
 has no dependency on either script executor; `sdk/scripttest` retains its own
 execution lifecycle. Application protocols stay in external script bundles.
 
@@ -22,8 +22,8 @@ def configure(cluster, config):
     cluster.on_render("node-01", "example-probe", render)
 ```
 
-`cluster.nodes()` lists the simulated node IDs. `cluster.on_render(node,
-substring, handler, nodes=None)` tries matching substrings for each executed primitive, longest first.
+Renderer node selections come from the explicit configuration dict.
+`cluster.on_render(node, substring, handler, nodes=None)` tries matching substrings for each executed primitive, longest first.
 Equal-length matches use lexical order. The control target is `mcs-scontrol`.
 The default bridge aliases (`""`, `"default"`, and `"unknown"`) use that control
 route when they do not name an actual simulated node. Other unknown targets do
@@ -69,9 +69,6 @@ Renderers import the native host in entrypoints and imported scripts:
 ```starlark
 load("mcs_runtime", "host")
 ```
-
-The predeclared `mcs_runtime.host` namespace is also available. Existing bundles
-can keep their native import unchanged.
 
 The host provides:
 

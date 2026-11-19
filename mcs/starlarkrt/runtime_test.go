@@ -64,8 +64,7 @@ def configure(cluster, config):
         if call.command == "repair-probe":
             return None
         return {"stdout": "%s|%s|%s|%s" % (call.sequence, call.node.state, call.nodes["node-1"].attempts["repair"], len(call.node.failing_checks))}
-    for node in cluster.nodes():
-        cluster.on_render(node, "repair-probe", render)
+    cluster.on_render("node-1", "repair-probe", render)
 `)
 	runtime := New(context.Background(), cluster, Options{})
 	if err := runtime.Load(root, "renderer.star", nil); err != nil {
@@ -178,7 +177,7 @@ def configure(cluster, config):
 			if err := runtime.Load(root, "renderer.star", nil); err == nil || !strings.Contains(err.Error(), test.want) {
 				t.Fatalf("Load error = %v, want %q", err, test.want)
 			}
-			if len(runtime.routes) != 0 {
+			if runtime.routes.HasRoutes() {
 				t.Fatal("invalid snapshot selection installed a route")
 			}
 		})
@@ -303,7 +302,7 @@ def configure(cluster, config):
 			if err := runtime.Load(root, test.script, nil); err == nil || !strings.Contains(err.Error(), test.want) {
 				t.Fatalf("Load error = %v, want %q", err, test.want)
 			}
-			if len(runtime.routes) != 0 {
+			if runtime.routes.HasRoutes() {
 				t.Fatal("failed load left active routes")
 			}
 		})
@@ -363,80 +362,6 @@ def configure(cluster, config):
 	result := runtime.HandleCommand("node-1", "probe")
 	if result.ExitCode != 0 || result.Stdout != "internal symlinks" {
 		t.Fatalf("symlink renderer response = %+v", result)
-	}
-}
-
-func TestRendererSelectionPreservesFIFOAndLongestSubstring(t *testing.T) {
-	root := t.TempDir()
-	rendererFile(t, root, "renderer.star", `
-def configure(cluster, config):
-    cluster.on_render("node-1", "probe", lambda call: {"stdout": "short"})
-    cluster.on_render("node-1", "specific-probe", lambda call: {"stdout": str(call.sequence)})
-`)
-	runtime := New(context.Background(), mcs.NewClusterState("node-1"), Options{})
-	if err := runtime.Load(root, "renderer.star", nil); err != nil {
-		t.Fatal(err)
-	}
-	first := runtime.selectRoutes("node-1", "specific-probe")
-	if first == nil || len(first.routes) != 2 || first.routes[0].substring != "specific-probe" || first.routes[1].substring != "probe" {
-		t.Fatalf("first invocation = %+v", first)
-	}
-	for _, candidate := range first.routes {
-		if candidate.sequence != 1 {
-			t.Fatalf("first candidate sequence = %d", candidate.sequence)
-		}
-		select {
-		case <-candidate.after:
-		default:
-			t.Fatal("first route was not ready")
-		}
-	}
-	second := runtime.selectRoutes("node-1", "probe")
-	if second == nil || len(second.routes) != 1 || second.routes[0].sequence != 2 || second.routes[0].after != first.done {
-		t.Fatal("second invocation did not depend on the first")
-	}
-	select {
-	case <-second.routes[0].after:
-		t.Fatal("second route ran ahead of predecessor")
-	default:
-	}
-	close(first.done)
-	<-second.routes[0].after
-	close(second.done)
-}
-
-func TestRendererSnapshotScopeExcludesUnrelatedPrimitives(t *testing.T) {
-	root := t.TempDir()
-	rendererFile(t, root, "renderer.star", `
-def configure(cluster, config):
-    cluster.on_render("node-1", "probe-local", lambda call: None, nodes=[])
-    cluster.on_render("node-1", "probe-peers", lambda call: None, nodes=["node-2"])
-    cluster.on_render("node-1", "peers", lambda call: None, nodes=["node-1", "node-2"])
-    cluster.on_render("node-1", "report", lambda call: None)
-`)
-	runtime := New(t.Context(), mcs.NewClusterState("node-1", "node-2"), Options{})
-	if err := runtime.Load(root, "renderer.star", nil); err != nil {
-		t.Fatal(err)
-	}
-	selected := runtime.selectRoutes("node-1", "(\nprobe-local\nprobe-peers\nreport\n)")
-	defer close(selected.done)
-	for _, test := range []struct {
-		command string
-		nodes   string
-		all     bool
-		render  bool
-	}{
-		{command: "probe-local", render: true},
-		{command: "probe-peers", nodes: "node-1,node-2", render: true},
-		{command: "report", all: true, render: true},
-		{command: "scontrol ping", all: true},
-	} {
-		t.Run(test.command, func(t *testing.T) {
-			renderer, nodes := runtime.selectRenderer("node-1", test.command, selected.routes, nil)
-			if (renderer != nil) != test.render || (nodes == nil) != test.all || strings.Join(nodes, ",") != test.nodes {
-				t.Fatalf("scope = %v (nil=%v), renderer=%v", nodes, nodes == nil, renderer != nil)
-			}
-		})
 	}
 }
 
@@ -629,14 +554,14 @@ def configure(cluster, config):
 	}
 }
 
-func TestSDKConfiguredHostIsAvailableInImportedRenderer(t *testing.T) {
+func TestNativeHostIsAvailableInImportedRenderer(t *testing.T) {
 	root := t.TempDir()
 	rendererFile(t, root, "renderer.star", `load("sub/helper.star", "install")
 def configure(cluster, config):
     install(cluster, config)
 `)
 	rendererFile(t, root, "sub/helper.star", `
-host = mcs_runtime.host
+load("mcs_runtime", "host")
 def install(cluster, config):
     seen = {"count": 0}
     def render(call):
@@ -651,7 +576,7 @@ def install(cluster, config):
 	for _, want := range []string{"1|native|node-1", "2|native|node-1"} {
 		result := runtime.HandleCommand("node-1", "probe")
 		if result.ExitCode != 0 || result.Stdout != want {
-			t.Fatalf("SDK callback=%+v, want %q", result, want)
+			t.Fatalf("callback=%+v, want %q", result, want)
 		}
 	}
 }
@@ -772,12 +697,9 @@ func TestQueuedRendererRetainsItsExecutionBudget(t *testing.T) {
 	const budget = 200 * time.Millisecond
 	runtime := New(t.Context(), mcs.NewClusterState("node-1"), Options{CallbackTimeout: budget})
 	<-runtime.turn
-	handler := starlark.NewBuiltin("ready", func(_ *starlark.Thread, _ *starlark.Builtin, _ starlark.Tuple, _ []starlark.Tuple) (starlark.Value, error) {
-		return starlark.None, nil
-	})
 	finished := make(chan error, 1)
 	go func() {
-		_, _, err := runtime.render(handler, 1, "node-1", mcs.RenderContext{Node: mcs.NodeState{ID: "node-1"}}, nil)
+		err := runtime.runRenderer("mcs.on_render node-1", func(*starlark.Thread) error { return nil })
 		finished <- err
 	}()
 	// A queued callback must survive another callback holding the slot beyond its budget.
