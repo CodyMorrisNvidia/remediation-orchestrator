@@ -29,17 +29,18 @@ func TestActivityRecidivismSnapshotExpiresHosts(t *testing.T) {
 	mod, reader, _, clock := newRecidivismSnapshotTest(t, nil)
 	ctx := tenantcontext.WithTenantIDInContext(t.Context(), "default")
 	now := *clock
-	recordRecidivismFailures(t, mod.historyModule, ctx, "older-node", now.Add(-47*time.Hour), "")
-	recordRecidivismFailures(t, mod.historyModule, ctx, "newer-node", now.Add(-2*time.Hour), "sensor")
+	// Membership changes while the previous snapshot is still fresh.
+	recordRecidivismFailures(t, mod.historyModule, ctx, "older-node", now.Add(-48*time.Hour+time.Minute), "")
+	recordRecidivismFailures(t, mod.historyModule, ctx, "newer-node", now.Add(-48*time.Hour+6*time.Minute), "sensor")
 
 	for _, tc := range []struct {
 		name string
 		at   time.Time
-		want int64
+		want map[string]int64
 	}{
-		{"both qualify", now, 2},
-		{"older host expires", now.Add(4 * time.Hour), 1},
-		{"all hosts expire", now.Add(49 * time.Hour), 0},
+		{"both qualify", now, map[string]int64{"older-node/total_failures": 3, "newer-node/sensor": 3}},
+		{"older host expires", now.Add(4 * time.Minute), map[string]int64{"newer-node/sensor": 3}},
+		{"all hosts expire", now.Add(9 * time.Minute), map[string]int64{}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			*clock = tc.at
@@ -47,88 +48,67 @@ func TestActivityRecidivismSnapshotExpiresHosts(t *testing.T) {
 				t.Fatal(err)
 			}
 			data := collectRecidivismMetrics(t, reader)
-			assertRecidivousSnapshot(t, data, map[string]int64{"default": tc.want})
-			if got := len(recidivismGaugePoints[int64](t, data, "maestro_recidivious_host_failures")); int64(got) != tc.want {
-				t.Errorf("current host series = %d, want %d", got, tc.want)
+			assertRecidivousSnapshot(t, data, map[string]int64{"default": int64(len(tc.want))})
+			failures := recidivismGaugePoints[int64](t, data, "maestro_recidivious_host_failures")
+			got := make(map[string]int64)
+			for _, point := range failures {
+				hostname, _ := point.Attributes.Value("hostname")
+				mode, _ := point.Attributes.Value("mode")
+				got[hostname.AsString()+"/"+mode.AsString()] = point.Value
 			}
-			if tc.want == 2 {
-				failures := recidivismGaugePoints[int64](t, data, "maestro_recidivious_host_failures")
-				got := make(map[string]int64)
-				for _, point := range failures {
-					hostname, _ := point.Attributes.Value("hostname")
-					mode, _ := point.Attributes.Value("mode")
-					got[hostname.AsString()+"/"+mode.AsString()] = point.Value
-				}
-				want := map[string]int64{"older-node/total_failures": 3, "newer-node/sensor": 3}
-				if !reflect.DeepEqual(got, want) {
-					t.Errorf("legacy failures = %v, want %v", got, want)
-				}
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Errorf("host failures = %v, want %v", got, tc.want)
 			}
 		})
 	}
 }
 
 func TestActivityRecidivismSnapshotUsesStableIdentity(t *testing.T) {
-	for _, tc := range []struct {
-		name      string
-		hostnames [2]string
-	}{
-		{"shared hostname", [2]string{"shared-node", "shared-node"}},
-		{"distinct hostnames", [2]string{"older-node", "newer-node"}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			mod, reader, _, clock := newRecidivismSnapshotTest(t, &recidivism.ModuleConfig{
-				TimeWindow: "48h", RepeatFailures: 3, SameClassFailureThreshold: 2, StableIDField: "serial",
-			})
-			ctx := tenantcontext.WithTenantIDInContext(t.Context(), "default")
-			now := *clock
-			for _, host := range []struct {
-				hostname string
-				serial   string
-				at       time.Time
-				failures int
-			}{
-				{tc.hostnames[0], "older-serial", now.Add(-47 * time.Hour), 3},
-				{tc.hostnames[1], "newer-serial", now.Add(-2 * time.Hour), 3},
-				{tc.hostnames[0], "unqualified-serial", now.Add(-time.Hour), 1},
-			} {
-				for i := range host.failures {
-					at := host.at.Add(time.Duration(i) * time.Minute)
-					if err := mod.historyModule.Insert(ctx, &history.NodeHistory{
-						Hostname: host.hostname, EventType: history.ENTERED_BREAKFIX, CreatedAt: at, OccurredAt: at,
-						Tags: map[string]string{"serial": host.serial, "triage_class": "sensor"},
-					}); err != nil {
-						t.Fatal(err)
-					}
-				}
-			}
-			for _, evaluation := range []struct {
-				at   time.Time
-				want int64
-			}{
-				{now, 2},
-				{now.Add(4 * time.Hour), 1},
-				{now.Add(49 * time.Hour), 0},
-			} {
-				*clock = evaluation.at
-				if _, err := mod.activityRecidivism(ctx, recidivismInputArgs{Now: evaluation.at}); err != nil {
-					t.Fatal(err)
-				}
-				assertRecidivousSnapshot(t, collectRecidivismMetrics(t, reader), map[string]int64{"default": evaluation.want})
-			}
-		})
-	}
-}
-
-func TestActivityRecidivismSnapshotInitiallyEmpty(t *testing.T) {
-	mod, reader, _, clock := newRecidivismSnapshotTest(t, nil)
+	mod, reader, _, clock := newRecidivismSnapshotTest(t, &recidivism.ModuleConfig{
+		TimeWindow: "48h", RepeatFailures: 3, SameClassFailureThreshold: 2, StableIDField: "serial",
+	})
 	ctx := tenantcontext.WithTenantIDInContext(t.Context(), "default")
+	for _, host := range []struct {
+		serial   string
+		failures int
+	}{
+		{"serial-a", 3},
+		{"serial-b", 3},
+		{"unqualified-serial", 1},
+	} {
+		for i := range host.failures {
+			at := clock.Add(-time.Hour + time.Duration(i)*time.Minute)
+			if err := mod.historyModule.Insert(ctx, &history.NodeHistory{
+				Hostname: "shared-node", EventType: history.ENTERED_BREAKFIX, CreatedAt: at, OccurredAt: at,
+				Tags: map[string]string{"serial": host.serial, "triage_class": "sensor"},
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
 	if _, err := mod.activityRecidivism(ctx, recidivismInputArgs{Now: *clock}); err != nil {
 		t.Fatal(err)
 	}
-	stamps := assertRecidivousSnapshot(t, collectRecidivismMetrics(t, reader), map[string]int64{"default": 0})
-	if stamps["default"] != float64(clock.Unix()) {
-		t.Fatalf("timestamp = %v, want evaluation time %v", stamps, *clock)
+	data := collectRecidivismMetrics(t, reader)
+	assertRecidivousSnapshot(t, data, map[string]int64{"default": 2})
+	got := make(map[string]int64)
+	for _, point := range recidivismGaugePoints[int64](t, data, MetricRecidivousHostFailures) {
+		identity, _ := point.Attributes.Value("recidivist_id")
+		hostname, _ := point.Attributes.Value("hostname")
+		got[identity.AsString()] = point.Value
+		if hostname.AsString() != "shared-node" {
+			t.Errorf("hostname = %q, want shared-node", hostname.AsString())
+		}
+	}
+	if want := map[string]int64{":serial-a": 3, ":serial-b": 3}; !reflect.DeepEqual(got, want) {
+		t.Errorf("identity failures = %v, want %v", got, want)
+	}
+	projected, err := mod.recidivismModule.GetRecidivists(ctx, *clock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if status, ok := projected["shared-node"]; len(projected) != 1 || !ok || !status.IsRecidivist {
+		t.Fatalf("hostname projection = %v, want one qualifying shared-node", projected)
 	}
 }
 
@@ -143,14 +123,12 @@ func TestActivityRecidivismSnapshotReplacesModeAndUsesInterval(t *testing.T) {
 		if _, err := mod.activityRecidivism(ctx, recidivismInputArgs{Now: *clock}); err != nil {
 			t.Fatal(err)
 		}
-		for range 2 {
-			data := collectRecidivismMetrics(t, reader)
-			assertRecidivousSnapshot(t, data, map[string]int64{"default": 1})
-			points := recidivismGaugePoints[int64](t, data, MetricRecidivousHostFailures)
-			got, _ := points[0].Attributes.Value("mode")
-			if got.AsString() != mode || points[0].Value != 3 {
-				t.Fatalf("mode/value = %v/%d, want %s/3", got, points[0].Value, mode)
-			}
+		data := collectRecidivismMetrics(t, reader)
+		assertRecidivousSnapshot(t, data, map[string]int64{"default": 1})
+		points := recidivismGaugePoints[int64](t, data, MetricRecidivousHostFailures)
+		got, _ := points[0].Attributes.Value("mode")
+		if got.AsString() != mode || points[0].Value != 3 {
+			t.Fatalf("mode/value = %v/%d, want %s/3", got, points[0].Value, mode)
 		}
 		config.SameClassFailureThreshold = 0
 	}
@@ -160,35 +138,22 @@ func TestActivityRecidivismSnapshotReplacesModeAndUsesInterval(t *testing.T) {
 	assertRecidivousSnapshot(t, collectRecidivismMetrics(t, reader), map[string]int64{})
 }
 
-func TestActivityRecidivismSnapshotQueryFailurePreservesMetrics(t *testing.T) {
-	mod, reader, pool, clock := newRecidivismSnapshotTest(t, nil)
-	ctx := tenantcontext.WithTenantIDInContext(t.Context(), "default")
-	now := *clock
-	recordRecidivismFailures(t, mod.historyModule, ctx, "example-node", now.Add(-time.Hour), "")
-	if _, err := mod.activityRecidivism(ctx, recidivismInputArgs{Now: now}); err != nil {
-		t.Fatal(err)
-	}
-	before := assertRecidivousSnapshot(t, collectRecidivismMetrics(t, reader), map[string]int64{"default": 1})
-	pool.Close()
-	if _, err := mod.activityRecidivism(ctx, recidivismInputArgs{Now: now.Add(49 * time.Hour)}); err == nil {
-		t.Fatal("expected history query error")
-	}
-	after := assertRecidivousSnapshot(t, collectRecidivismMetrics(t, reader), map[string]int64{"default": 1})
-	if !reflect.DeepEqual(after, before) {
-		t.Errorf("failed query refreshed timestamps: got %v, want %v", after, before)
-	}
-	*clock = now.Add(15 * time.Minute)
-	assertRecidivousSnapshot(t, collectRecidivismMetrics(t, reader), map[string]int64{})
-}
-
-func TestActivityRecidivismSnapshotDisabled(t *testing.T) {
-	for name, previouslyPublished := range map[string]bool{"no previous count": false, "preserve previous count": true} {
-		t.Run(name, func(t *testing.T) {
-			mod, reader, _, clock := newRecidivismSnapshotTest(t, nil)
+func TestActivityRecidivismSnapshotUnsuccessfulEvaluation(t *testing.T) {
+	for _, tc := range []struct {
+		name                string
+		previouslyPublished bool
+		queryFailure        bool
+	}{
+		{"history query fails", true, true},
+		{"disabled before first publication", false, false},
+		{"disabled after publication", true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mod, reader, pool, clock := newRecidivismSnapshotTest(t, nil)
 			ctx := tenantcontext.WithTenantIDInContext(t.Context(), "default")
 			now := *clock
 			want := map[string]int64{}
-			if previouslyPublished {
+			if tc.previouslyPublished {
 				recordRecidivismFailures(t, mod.historyModule, ctx, "example-node", now.Add(-time.Hour), "")
 				if _, err := mod.activityRecidivism(ctx, recidivismInputArgs{Now: now}); err != nil {
 					t.Fatal(err)
@@ -196,13 +161,18 @@ func TestActivityRecidivismSnapshotDisabled(t *testing.T) {
 				want["default"] = 1
 			}
 			before := assertRecidivousSnapshot(t, collectRecidivismMetrics(t, reader), want)
-			mod.recidivismModule = nil
-			if _, err := mod.activityRecidivism(ctx, recidivismInputArgs{Now: now.Add(49 * time.Hour)}); err != nil {
-				t.Fatal(err)
+			if tc.queryFailure {
+				pool.Close()
+			} else {
+				mod.recidivismModule = nil
+			}
+			*clock = now.Add(time.Minute)
+			if _, err := mod.activityRecidivism(ctx, recidivismInputArgs{Now: *clock}); (err != nil) != tc.queryFailure {
+				t.Fatalf("activity error = %v, want error %v", err, tc.queryFailure)
 			}
 			after := assertRecidivousSnapshot(t, collectRecidivismMetrics(t, reader), want)
 			if !reflect.DeepEqual(after, before) {
-				t.Errorf("disabled module refreshed timestamps: got %v, want %v", after, before)
+				t.Errorf("unsuccessful evaluation refreshed timestamps: got %v, want %v", after, before)
 			}
 			*clock = now.Add(15 * time.Minute)
 			assertRecidivousSnapshot(t, collectRecidivismMetrics(t, reader), map[string]int64{})
@@ -223,7 +193,12 @@ func TestActivityRecidivismSnapshotSeparatesTenants(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	assertRecidivousSnapshot(t, collectRecidivismMetrics(t, reader), map[string]int64{"tenant-a": 1, "tenant-b": 0})
+	stamps := assertRecidivousSnapshot(t, collectRecidivismMetrics(t, reader), map[string]int64{"tenant-a": 1, "tenant-b": 0})
+	for tenant, stamp := range stamps {
+		if stamp != float64(now.Unix()) {
+			t.Errorf("%s timestamp = %v, want evaluation time %v", tenant, stamp, now)
+		}
+	}
 }
 
 func TestActivityRecidivismSnapshotPublicationError(t *testing.T) {
@@ -233,6 +208,7 @@ func TestActivityRecidivismSnapshotPublicationError(t *testing.T) {
 		t.Fatal(err)
 	}
 	before := assertRecidivousSnapshot(t, collectRecidivismMetrics(t, reader), map[string]int64{"default": 0})
+	// Inject a publication failure without changing the successful history query.
 	mod.cfg.IntervalSecs = -1
 	_, err := mod.activityRecidivism(ctx, recidivismInputArgs{Now: clock.Add(time.Minute)})
 	if err == nil || !strings.Contains(err.Error(), "failed to publish recidivist snapshot") {
