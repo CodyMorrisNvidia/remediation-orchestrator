@@ -72,7 +72,7 @@ func (p *Publisher) Configured(ctx workflow.Context) (bool, error) {
 
 // DecideFitness asks for a decision on the subject's fitness under the kept
 // policy. With the envelope format it publishes a request for a reader to
-// decide. Otherwise it asks the store, which decides now.
+// decide. Otherwise it asks the store directly.
 func (p *Publisher) DecideFitness(ctx workflow.Context, policyID, policyVersion string, subject FitnessSubject) (FitnessDecision, error) {
 	config, err := p.configuration(ctx)
 	if err != nil {
