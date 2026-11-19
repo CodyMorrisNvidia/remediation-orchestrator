@@ -27,7 +27,10 @@ go_library(
 
 go_test(
     name = "launchlayer_test",
-    srcs = ["client_test.go"],
+    srcs = [
+        "client_test.go",
+        "vpc_test.go",
+    ],
     embed = [":launchlayer"],
     deps = [
         "//sdk/worker",

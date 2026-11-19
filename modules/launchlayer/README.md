@@ -26,7 +26,7 @@ be provisioned separately. There is no onboarding form in this first version;
 configuration is operator-managed TOML, until an onboarding form is added.
 
 ```python
-network = launchlayer.ensure_vpc(name="repair-network")
+network = launchlayer.ensure_tenant_operations_vpc(site_id="site-1")
 network = launchlayer.wait_for_vpc(id=network.id)
 peer = launchlayer.ensure_vpc_peering(vpc1_id=network.id, vpc2_id=service_vpc_id)
 launchlayer.wait_for_vpc_peering(vpc1_id=network.id, vpc2_id=service_vpc_id)
@@ -51,9 +51,38 @@ instance, then `get_instance` or `wait_for_instance` to observe it. Request
 completion and instance readiness are separate states. The selected provisioning
 profile and instance type must exist in the configured tenant.
 
-`ensure_vpc` reconciles by organization and unique name before creating; concurrent
-name conflicts are read back. Peering creation is idempotent by VPC pair. Readiness
-waits use bounded Temporal timers; no activity sleeps while provisioning proceeds.
+## VPC ensure and readiness
+
+The sequence follows the NICo module's ensure, validate, wait, and peer pattern.
+`ensure_vpc(name=...)` looks up the organization's unique name before creating.
+Lookup failures stop the operation. Concurrent create conflicts trigger another
+lookup, and successful creates are fetched by their returned ID before use.
+Organization, name, type, and lifecycle are validated; duplicate matches fail.
+The current VPC list contract returns an unpaginated `vpcs` array.
+
+`ensure_tenant_operations_vpc(site_id=...)` derives the stable name
+`nro-operations-<first 32 hex characters of SHA-256(site_id)>` and uses the same
+ensure operation. Repeated and concurrent calls with the same organization/site
+key reuse the same VPC. Keep site keys stable and use their canonical spelling.
+LaunchLayer assigns the VPC ID and VNI; it enforces name uniqueness within the
+organization. Existing differently named VPCs are not automatically adopted.
+
+The site key is a logical naming boundary. LaunchLayer VPCs span site shards;
+the public VPC response has no top-level site ID. This helper does not assert
+physical site membership or validate site-specific NICo mappings. Confirm those
+through the supported shard/mapping API before site-local instance provisioning.
+
+`wait_for_vpc(id=...)` polls aggregate status every 30 seconds using durable
+Temporal timers and fails after 30 minutes without observable progress. A changed
+status or nonempty changed `updated_at` resets the inactivity timer. When the
+server omits `updated_at`, only status transitions count as progress. Continuing
+progress can extend the total wait; use a workflow deadline to cap total duration.
+Documented terminal failures and cancellation stop the wait. Call peering only
+after VPC readiness; `ensure_vpc_peering` also rejects VPCs that are not ready.
+Compute and peering waiters retain their bounded observation counts.
+
+This VPC reuse/conflict reconciliation does not provide exactly-once compute
+submission or takeover recovery.
 
 ## Retry and ownership boundary
 
