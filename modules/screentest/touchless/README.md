@@ -204,7 +204,6 @@ kind `fitness_request` and this payload:
 {
   "schema_version": "fitness-request/1",
   "message_id": "<UUIDv5 of the workflow run, the send time, the policy and the subject>",
-  "correlation_id": "<UUIDv5 of the workflow run>",
   "sent_at": "2026-11-05T09:00:00Z",
   "fitness_policy_schema_policy_id": "domain.snst",
   "fitness_policy_schema_policy_version": "v1",

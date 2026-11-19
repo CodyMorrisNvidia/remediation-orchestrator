@@ -202,7 +202,6 @@ func TestDecideFitnessPublishesARequestToAnEnvelopeDestination(t *testing.T) {
 	want := FitnessRequest{
 		SchemaVersion: FitnessRequestSchemaVersion,
 		MessageID:     request.MessageID,
-		CorrelationID: request.CorrelationID,
 		SentAt:        "2026-11-05T09:00:00Z",
 		PolicyID:      "domain.screen",
 		PolicyVersion: "v1",
@@ -211,13 +210,16 @@ func TestDecideFitnessPublishesARequestToAnEnvelopeDestination(t *testing.T) {
 	if !reflect.DeepEqual(request, want) {
 		t.Errorf("request = %+v, want %+v", request, want)
 	}
-	if request.MessageID == "" || request.CorrelationID == "" || request.MessageID == request.CorrelationID {
-		t.Errorf("ids = %q, %q; want two distinct ids", request.MessageID, request.CorrelationID)
+	if request.MessageID == "" {
+		t.Error("the request has no message id")
+	}
+	// a fitness request belongs to no run, so nothing correlates it
+	if _, present := envelope["s_correlation_id"]; present {
+		t.Errorf("envelope s_correlation_id = %v, want none", envelope["s_correlation_id"])
 	}
 	for field, value := range map[string]string{
 		"s_document_kind":  FitnessRequestKind,
 		"s_document_id":    request.MessageID,
-		"s_correlation_id": request.CorrelationID,
 		"s_schema_version": FitnessRequestSchemaVersion,
 	} {
 		if envelope[field] != value {

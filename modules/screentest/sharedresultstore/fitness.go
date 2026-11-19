@@ -54,7 +54,6 @@ const fitnessRequestChangeID = "screentest_fitness_request_publication"
 type FitnessRequest struct {
 	SchemaVersion string         `json:"schema_version"`
 	MessageID     string         `json:"message_id"`
-	CorrelationID string         `json:"correlation_id"`
 	SentAt        string         `json:"sent_at"`
 	PolicyID      string         `json:"fitness_policy_schema_policy_id"`
 	PolicyVersion string         `json:"fitness_policy_schema_policy_version"`
@@ -88,7 +87,7 @@ func (p *Publisher) DecideFitness(ctx workflow.Context, policyID, policyVersion 
 	// An execution that recorded the direct request keeps it on replay.
 	if config.Config.publicationFormat() == "envelope" &&
 		workflow.GetVersion(ctx, fitnessRequestChangeID, workflow.DefaultVersion, 1) != workflow.DefaultVersion {
-		return p.requestFitness(ctx, config, policyID, policyVersion, subject)
+		return p.requestFitnessDecisionViaEnvelope(ctx, config, policyID, policyVersion, subject)
 	}
 	endpoint, err := url.JoinPath(config.Config.BaseURL, routes.FitnessDecisionsPath)
 	if err != nil {
@@ -136,11 +135,11 @@ func (p *Publisher) DecideFitness(ctx workflow.Context, policyID, policyVersion 
 	return FitnessDecision{RecordID: kept.RecordID, Verdict: kept.Verdict}, nil
 }
 
-// requestFitness publishes a fitness_request document. Its message_id derives
+// requestFitnessDecisionViaEnvelope publishes a fitness_request document for a
+// reader of the envelope destination to decide. Its message_id derives
 // from the run, the send time, the policy and the subject, all fixed on
-// replay, so a retry repeats it and every other request gets its own. The
-// correlation_id groups the requests of one run.
-func (p *Publisher) requestFitness(ctx workflow.Context, config workflowConfig, policyID, policyVersion string, subject FitnessSubject) (FitnessDecision, error) {
+// replay, so a retry repeats it and every other request gets its own.
+func (p *Publisher) requestFitnessDecisionViaEnvelope(ctx workflow.Context, config workflowConfig, policyID, policyVersion string, subject FitnessSubject) (FitnessDecision, error) {
 	runNamespace, err := uuid.Parse(workflow.GetInfo(ctx).WorkflowExecution.RunID)
 	if err != nil || runNamespace == uuid.Nil {
 		return FitnessDecision{}, errors.New("a fitness request requires a nonzero workflow run UUID")
@@ -151,7 +150,6 @@ func (p *Publisher) requestFitness(ctx workflow.Context, config workflowConfig, 
 	request := FitnessRequest{
 		SchemaVersion: FitnessRequestSchemaVersion,
 		MessageID:     uuid.NewSHA1(runNamespace, []byte("maestro/fitness-request/"+idKey)).String(),
-		CorrelationID: uuid.NewSHA1(runNamespace, []byte("maestro/fitness-request")).String(),
 		SentAt:        sentAt.Format(time.RFC3339),
 		PolicyID:      policyID,
 		PolicyVersion: policyVersion,
