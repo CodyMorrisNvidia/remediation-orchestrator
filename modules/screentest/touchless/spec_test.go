@@ -777,7 +777,7 @@ func TestParseSuiteTags(t *testing.T) {
 // Catalog entries share one dispatch-suite identity; individual invocations
 // do not split the suite's verdict or its retry budget.
 func TestParseSuiteInvocations(t *testing.T) {
-	dispatch, err := parseSuite("e2e", "snst", map[string]any{"script_name": "st", "workflow_name": "dispatch", "invocations": []any{
+	dispatch, err := parseSuite("e2e", "snst", map[string]any{"script_name": "st", "workflow_name": "dispatch", "dispatch_framework": "veracity", "invocations": []any{
 		map[string]any{"test_entry_point": map[string]any{"reference": " fast-nccl:single_node ", "test_type": " SNST "}},
 		map[string]any{"test_entry_point": map[string]any{"reference": "dcgm:diag_r3", "test_type": "SNST"}},
 		map[string]any{"test_entry_point": map[string]any{"reference": "dcgm:diag_r3", "test_type": "SNST"}},
@@ -797,6 +797,9 @@ func TestParseSuiteInvocations(t *testing.T) {
 	}
 	if !reflect.DeepEqual(dispatch.Invocations, want) {
 		t.Errorf("invocations = %+v, want %+v", dispatch.Invocations, want)
+	}
+	if dispatch.DispatchFramework != "veracity" || plain.DispatchFramework != "" {
+		t.Errorf("dispatch framework = %q, plain framework = %q", dispatch.DispatchFramework, plain.DispatchFramework)
 	}
 	if dispatch.name() != `st/dispatch[phase="snst"]` {
 		t.Errorf("name() = %q, want the dispatch suite's scoped identity", dispatch.name())
