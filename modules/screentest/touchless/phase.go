@@ -115,13 +115,10 @@ type onFailEdge struct {
 }
 
 // fitnessPolicyRef names a fitness policy kept in the shared result store. A
-// decision cites the exact version it applied, so both halves are required.
-// Delay is how long a published request waits for the domain's results to
-// reach the store; a decision the store makes directly ignores it
+// decision cites the exact version it applied, so both halves are required
 type fitnessPolicyRef struct {
 	PolicyID      string
 	PolicyVersion string
-	Delay         time.Duration
 }
 
 // Terminal reports whether passing this phase leaves the pipeline. Failure

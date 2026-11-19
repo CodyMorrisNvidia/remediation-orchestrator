@@ -3,7 +3,6 @@
     "message_id": "6f1c3a9e-1b7d-5c2e-9a44-0d8e2f61b3c7",
     "correlation_id": "2b8e0c55-7a1f-5d93-8c0e-4f6a1d2b9e70",
     "sent_at": "2026-11-05T09:00:00Z",
-    "decide_after": "2026-11-05T09:30:00Z",
     "fitness_policy_schema_policy_id": "domain.snst",
     "fitness_policy_schema_policy_version": "v1",
     "subject": {

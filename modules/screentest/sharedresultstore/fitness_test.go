@@ -44,7 +44,7 @@ func decideTest(t *testing.T, config *Config, client *fakeFilePoster) (FitnessDe
 	var decision FitnessDecision
 	env.ExecuteWorkflow(func(ctx workflow.Context) error {
 		var err error
-		decision, err = publisher.DecideFitness(ctx, "domain.screen", "v1", testDomainSubject, 0)
+		decision, err = publisher.DecideFitness(ctx, "domain.screen", "v1", testDomainSubject)
 		return err
 	})
 	return decision, env.GetWorkflowError()
@@ -145,7 +145,7 @@ func TestDecideFitnessWithoutTheHTTPModule(t *testing.T) {
 	publisher, env := newTestPublisher(t, &config, &fakeFilePoster{})
 	publisher.client = nil
 	env.ExecuteWorkflow(func(ctx workflow.Context) error {
-		_, err := publisher.DecideFitness(ctx, "domain.screen", "v1", testDomainSubject, 0)
+		_, err := publisher.DecideFitness(ctx, "domain.screen", "v1", testDomainSubject)
 		return err
 	})
 	if err := env.GetWorkflowError(); err == nil || !strings.Contains(err.Error(), "require the HTTP module") {
@@ -157,18 +157,18 @@ const requestTestRunID = "0193a3c2-7d4e-7b3a-9c1f-5e6d7c8b9a01"
 
 // requestTest asks for a decision through an envelope destination and returns
 // the published envelope's fields and its decoded payload
-func requestTest(t *testing.T, client *fakeFilePoster, delay time.Duration) (FitnessDecision, map[string]any, FitnessRequest, error) {
+func requestTest(t *testing.T, client *fakeFilePoster) (FitnessDecision, map[string]any, FitnessRequest, error) {
 	t.Helper()
 	config := validConfig()
 	client.readFileBodies = true
 	publisher, env := newTestPublisher(t, &config, client)
-	// the fraction of a second must not reach the document's times
+	// the fraction of a second must not reach sent_at
 	env.SetStartTime(time.Date(2026, 11, 5, 9, 0, 0, 123456789, time.UTC))
 	var decision FitnessDecision
 	env.ExecuteWorkflow(func(ctx workflow.Context) error {
 		workflow.GetInfo(ctx).WorkflowExecution.RunID = requestTestRunID
 		var err error
-		decision, err = publisher.DecideFitness(ctx, "domain.screen", "v1", testDomainSubject, delay)
+		decision, err = publisher.DecideFitness(ctx, "domain.screen", "v1", testDomainSubject)
 		return err
 	})
 	if err := env.GetWorkflowError(); err != nil || len(client.bodies) == 0 {
@@ -189,7 +189,7 @@ func requestTest(t *testing.T, client *fakeFilePoster, delay time.Duration) (Fit
 // there and nothing is decided now
 func TestDecideFitnessPublishesARequestToAnEnvelopeDestination(t *testing.T) {
 	client := &fakeFilePoster{responses: []httpmodule.Response{acceptedResponse()}}
-	decision, envelope, request, err := requestTest(t, client, 30*time.Minute)
+	decision, envelope, request, err := requestTest(t, client)
 	if err != nil {
 		t.Fatalf("DecideFitness: %v", err)
 	}
@@ -204,7 +204,6 @@ func TestDecideFitnessPublishesARequestToAnEnvelopeDestination(t *testing.T) {
 		MessageID:     request.MessageID,
 		CorrelationID: request.CorrelationID,
 		SentAt:        "2026-11-05T09:00:00Z",
-		DecideAfter:   "2026-11-05T09:30:00Z",
 		PolicyID:      "domain.screen",
 		PolicyVersion: "v1",
 		Subject:       testDomainSubject,
@@ -230,7 +229,7 @@ func TestDecideFitnessPublishesARequestToAnEnvelopeDestination(t *testing.T) {
 // A retried publication carries the same message id
 func TestFitnessRequestKeepsItsIDAcrossRetries(t *testing.T) {
 	client := &fakeFilePoster{responses: []httpmodule.Response{{StatusCode: http.StatusServiceUnavailable}, acceptedResponse()}}
-	_, _, _, err := requestTest(t, client, 0)
+	_, _, _, err := requestTest(t, client)
 	if err != nil {
 		t.Fatalf("DecideFitness: %v", err)
 	}
@@ -264,10 +263,10 @@ func TestFitnessRequestIDsDifferBySubject(t *testing.T) {
 	env.ExecuteWorkflow(func(ctx workflow.Context) error {
 		workflow.GetInfo(ctx).WorkflowExecution.RunID = requestTestRunID
 		var err error
-		if first, err = publisher.DecideFitness(ctx, "domain.screen", "v1", testDomainSubject, 0); err != nil {
+		if first, err = publisher.DecideFitness(ctx, "domain.screen", "v1", testDomainSubject); err != nil {
 			return err
 		}
-		second, err = publisher.DecideFitness(ctx, "domain.screen", "v1", other, 0)
+		second, err = publisher.DecideFitness(ctx, "domain.screen", "v1", other)
 		return err
 	})
 	if err := env.GetWorkflowError(); err != nil {
@@ -287,10 +286,10 @@ func TestFitnessRequestIDsDifferByPolicy(t *testing.T) {
 	env.ExecuteWorkflow(func(ctx workflow.Context) error {
 		workflow.GetInfo(ctx).WorkflowExecution.RunID = requestTestRunID
 		var err error
-		if first, err = publisher.DecideFitness(ctx, "domain.screen", "v1", testDomainSubject, 0); err != nil {
+		if first, err = publisher.DecideFitness(ctx, "domain.screen", "v1", testDomainSubject); err != nil {
 			return err
 		}
-		second, err = publisher.DecideFitness(ctx, "domain.screen", "v2", testDomainSubject, 0)
+		second, err = publisher.DecideFitness(ctx, "domain.screen", "v2", testDomainSubject)
 		return err
 	})
 	if err := env.GetWorkflowError(); err != nil {
@@ -298,16 +297,6 @@ func TestFitnessRequestIDsDifferByPolicy(t *testing.T) {
 	}
 	if first.MessageID == "" || first.MessageID == second.MessageID {
 		t.Errorf("message ids = %q, %q; want one per policy", first.MessageID, second.MessageID)
-	}
-}
-
-func TestFitnessRequestRefusesANegativeDelay(t *testing.T) {
-	client := &fakeFilePoster{}
-	if _, _, _, err := requestTest(t, client, -time.Second); err == nil || !strings.Contains(err.Error(), "negative") {
-		t.Errorf("DecideFitness = %v, want a refusal of the negative delay", err)
-	}
-	if len(client.calls) != 0 {
-		t.Errorf("POSTs = %d, want none", len(client.calls))
 	}
 }
 

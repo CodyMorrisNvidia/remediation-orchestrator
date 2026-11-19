@@ -8,7 +8,6 @@ import (
 	"slices"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/dsx-ai-factory/remediation-orchestrator/modules/screentest/pipeline"
 	"github.com/dsx-ai-factory/remediation-orchestrator/modules/screentest/sharedresultstore"
@@ -117,7 +116,7 @@ func TestDomainFitnessSubjectRefusesAProducerBug(t *testing.T) {
 func TestParsePipelineSpecReadsTheFitnessPolicy(t *testing.T) {
 	root := fitnessRootDict()
 	root["phases"].([]any)[0].(map[string]any)["on_pass"].(map[string]any)["fitness_policy"] = map[string]any{
-		"policy_id": " domain.screen ", "policy_version": "v1", "delay_seconds": 1800,
+		"policy_id": " domain.screen ", "policy_version": "v1",
 	}
 	spec, err := parsePipelineSpec(root, PlatformSlurm)
 	if err != nil {
@@ -127,9 +126,8 @@ func TestParsePipelineSpecReadsTheFitnessPolicy(t *testing.T) {
 	if err != nil {
 		t.Fatalf("phaseByName: %v", err)
 	}
-	want := fitnessPolicyRef{PolicyID: "domain.screen", PolicyVersion: "v1", Delay: 30 * time.Minute}
-	if phase.OnPassFitnessPolicy == nil || *phase.OnPassFitnessPolicy != want {
-		t.Errorf("fitness policy = %+v, want %+v", phase.OnPassFitnessPolicy, want)
+	if phase.OnPassFitnessPolicy == nil || *phase.OnPassFitnessPolicy != (fitnessPolicyRef{PolicyID: "domain.screen", PolicyVersion: "v1"}) {
+		t.Errorf("fitness policy = %+v, want domain.screen v1", phase.OnPassFitnessPolicy)
 	}
 }
 
@@ -163,12 +161,6 @@ func TestParsePhaseSpecRefusesAMisplacedFitnessPolicy(t *testing.T) {
 			phase["grouping"], phase["min_nodes"] = map[string]any{"unit": "node"}, 1
 		}, "needs grouping unit domain"},
 		{"finish in place", func(_, onPass map[string]any) { onPass["to_role"] = "screening" }, "nothing moves"},
-		{"negative delay", func(_, onPass map[string]any) {
-			onPass["fitness_policy"].(map[string]any)["delay_seconds"] = -1
-		}, "delay_seconds must be between 0"},
-		{"unknown key", func(_, onPass map[string]any) {
-			onPass["fitness_policy"].(map[string]any)["delay"] = "30m"
-		}, "delay"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			_, _, err := parsePhaseSpec(terminal(test.edit))
@@ -363,11 +355,11 @@ func TestSharedStoreFitnessSendsTheSubjectInTheStoresShape(t *testing.T) {
 	if configured, err := fitness.FitnessStoreConfigured(nil); err != nil || !configured {
 		t.Errorf("FitnessStoreConfigured = %t, %v; want the module's answer", configured, err)
 	}
-	decision, err := fitness.DecideFitness(nil, fitnessPolicyRef{PolicyID: "domain.screen", PolicyVersion: "v1", Delay: 30 * time.Minute}, testDomainSubject("dom1", "d-n1", "d-n2"))
+	decision, err := fitness.DecideFitness(nil, fitnessPolicyRef{PolicyID: "domain.screen", PolicyVersion: "v1"}, testDomainSubject("dom1", "d-n1", "d-n2"))
 	if err != nil || decision != (DomainFitness{RecordID: "fdr-1", Verdict: v3.FitnessVerdictFit}) {
 		t.Fatalf("DecideFitness = %+v, %v; want the module's kept decision", decision, err)
 	}
-	want := fitnessRequest{policyID: "domain.screen", policyVersion: "v1", delay: 30 * time.Minute, subject: sharedresultstore.FitnessSubject{
+	want := fitnessRequest{policyID: "domain.screen", policyVersion: "v1", subject: sharedresultstore.FitnessSubject{
 		Target: testDomainSubject("dom1").Target,
 		Members: []sharedresultstore.FitnessSubject{
 			{Target: testMemberTarget("d-n1")},

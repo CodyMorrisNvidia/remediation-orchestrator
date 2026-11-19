@@ -49,15 +49,13 @@ const (
 const fitnessRequestChangeID = "screentest_fitness_request_publication"
 
 // FitnessRequest asks a reader of the publication destination to send the
-// policy reference and subject to the store's fitness decisions endpoint once
-// DecideAfter has passed, which gives the subject's results time to arrive.
+// policy reference and subject to the store's fitness decisions endpoint.
 // The store validates the subject, so the request has no schema of its own.
 type FitnessRequest struct {
 	SchemaVersion string         `json:"schema_version"`
 	MessageID     string         `json:"message_id"`
 	CorrelationID string         `json:"correlation_id"`
 	SentAt        string         `json:"sent_at"`
-	DecideAfter   string         `json:"decide_after"`
 	PolicyID      string         `json:"fitness_policy_schema_policy_id"`
 	PolicyVersion string         `json:"fitness_policy_schema_policy_version"`
 	Subject       FitnessSubject `json:"subject"`
@@ -74,15 +72,9 @@ func (p *Publisher) Configured(ctx workflow.Context) (bool, error) {
 }
 
 // DecideFitness asks for a decision on the subject's fitness under the kept
-// policy. With the envelope format the posting URL is not the store, so the
-// request is published for a reader to decide after delay (see
-// requestFitness). Otherwise the store decides now, from the runs it holds,
-// and delay does not apply. That request goes through the HTTP module's own
-// activity, which retries a failed connection; any answer but a kept decision
-// fails it. A request retried after its answer was lost keeps a second
-// decision, which is harmless: each is a point-in-time document, and the
-// caller keeps the last.
-func (p *Publisher) DecideFitness(ctx workflow.Context, policyID, policyVersion string, subject FitnessSubject, delay time.Duration) (FitnessDecision, error) {
+// policy. With the envelope format it publishes a request for a reader to
+// decide. Otherwise it asks the store, which decides now.
+func (p *Publisher) DecideFitness(ctx workflow.Context, policyID, policyVersion string, subject FitnessSubject) (FitnessDecision, error) {
 	config, err := p.configuration(ctx)
 	if err != nil {
 		return FitnessDecision{}, err
@@ -96,7 +88,7 @@ func (p *Publisher) DecideFitness(ctx workflow.Context, policyID, policyVersion 
 	// An execution that recorded the direct request keeps it on replay.
 	if config.Config.publicationFormat() == "envelope" &&
 		workflow.GetVersion(ctx, fitnessRequestChangeID, workflow.DefaultVersion, 1) != workflow.DefaultVersion {
-		return p.requestFitness(ctx, config, policyID, policyVersion, subject, delay)
+		return p.requestFitness(ctx, config, policyID, policyVersion, subject)
 	}
 	endpoint, err := url.JoinPath(config.Config.BaseURL, routes.FitnessDecisionsPath)
 	if err != nil {
@@ -114,6 +106,7 @@ func (p *Publisher) DecideFitness(ctx workflow.Context, policyID, policyVersion 
 	if err != nil {
 		return FitnessDecision{}, fmt.Errorf("encode the fitness decision request: %w", err)
 	}
+	// A retry after a lost answer keeps a second decision; the caller keeps the last.
 	response, err := p.client.Post(ctx, endpoint, string(body), nil, config.Config.AuthProfile, "application/json", true)
 	if err == nil && response == nil {
 		err = errors.New("the HTTP module returned no response")
@@ -147,23 +140,19 @@ func (p *Publisher) DecideFitness(ctx workflow.Context, policyID, policyVersion 
 // from the run, the send time, the policy and the subject, all fixed on
 // replay, so a retry repeats it and every other request gets its own. The
 // correlation_id groups the requests of one run.
-func (p *Publisher) requestFitness(ctx workflow.Context, config workflowConfig, policyID, policyVersion string, subject FitnessSubject, delay time.Duration) (FitnessDecision, error) {
-	if delay < 0 {
-		return FitnessDecision{}, fmt.Errorf("fitness request delay %s is negative", delay)
-	}
+func (p *Publisher) requestFitness(ctx workflow.Context, config workflowConfig, policyID, policyVersion string, subject FitnessSubject) (FitnessDecision, error) {
 	runNamespace, err := uuid.Parse(workflow.GetInfo(ctx).WorkflowExecution.RunID)
 	if err != nil || runNamespace == uuid.Nil {
 		return FitnessDecision{}, errors.New("a fitness request requires a nonzero workflow run UUID")
 	}
 	sentAt := workflow.Now(ctx).UTC()
-	// The id keeps the full send time; the document's times are whole seconds.
+	// The id keeps the full send time; sent_at is in whole seconds.
 	idKey := sentAt.Format(time.RFC3339Nano) + "/" + policyID + "@" + policyVersion + "/" + subjectKey(subject.Target)
 	request := FitnessRequest{
 		SchemaVersion: FitnessRequestSchemaVersion,
 		MessageID:     uuid.NewSHA1(runNamespace, []byte("maestro/fitness-request/"+idKey)).String(),
 		CorrelationID: uuid.NewSHA1(runNamespace, []byte("maestro/fitness-request")).String(),
 		SentAt:        sentAt.Format(time.RFC3339),
-		DecideAfter:   sentAt.Add(delay).Format(time.RFC3339),
 		PolicyID:      policyID,
 		PolicyVersion: policyVersion,
 		Subject:       subject,

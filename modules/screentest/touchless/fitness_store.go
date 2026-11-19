@@ -32,7 +32,7 @@ func (f sharedStoreFitness) DecideFitness(ctx workflow.Context, policy fitnessPo
 		members = append(members, sharedresultstore.FitnessSubject{Target: member})
 	}
 	decision, err := f.screentest.DecideSharedResultStoreFitness(ctx, policy.PolicyID, policy.PolicyVersion,
-		sharedresultstore.FitnessSubject{Target: subject.Target, Members: members}, policy.Delay)
+		sharedresultstore.FitnessSubject{Target: subject.Target, Members: members})
 	if err != nil {
 		return DomainFitness{}, err
 	}

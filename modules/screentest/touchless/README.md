@@ -165,8 +165,8 @@ loads.
   relocating it to the next phase's placement); the
   terminal `to_role` graduates the node (see Pipeline shape). A terminal
   phase may also declare
-  `"fitness_policy": {"policy_id": ..., "policy_version": ..., "delay_seconds": ...}`
-  (see Fitness decisions).
+  `"fitness_policy": {"policy_id": ..., "policy_version": ...}` (see Fitness
+  decisions).
 - `on_fail`: `node` is the one admitted level; `to_role` names the failure
   destination (see Roles).
 
@@ -206,25 +206,21 @@ kind `fitness_request` and this payload:
   "message_id": "<UUIDv5 of the workflow run, the send time, the policy and the subject>",
   "correlation_id": "<UUIDv5 of the workflow run>",
   "sent_at": "2026-11-05T09:00:00Z",
-  "decide_after": "2026-11-05T09:30:00Z",
   "fitness_policy_schema_policy_id": "domain.snst",
   "fitness_policy_schema_policy_version": "v1",
   "subject": {"target": {...}, "members": [...]}
 }
 ```
 
-`decide_after` is `sent_at` plus the policy's `delay_seconds` (default 0),
-which gives the domain's results time to reach the store. Once `decide_after`
-has passed, a reader of the destination sends the store's fitness decisions
-endpoint a `policy_ref`, built from the two `fitness_policy_schema_*` fields,
-and the `subject`. The outcome's `fitness_decisions` entry for the domain then
-holds only a `message_id`, with no `record_id` or `verdict` key, so a script
-checks which it got before reading a verdict. `delay_seconds` has no effect on
-a decision the store makes directly. The store validates `subject` against the
-target definition of the policy's own schema version, so the request carries
-no schema of its own. The policy must judge a `DOMAIN`; loading refuses the
-key on a phase that is not terminal, not domain-grouped, or finishes in place,
-since nothing moves out of one.
+A reader of the destination sends the store's fitness decisions endpoint a
+`policy_ref`, built from the two `fitness_policy_schema_*` fields, and the
+`subject`. The outcome's `fitness_decisions` entry for the domain then holds
+only a `message_id`, with no `record_id` or `verdict` key, so a script checks
+which it got before reading a verdict. The store validates `subject` against
+the target definition of the policy's own schema version, so the request
+carries no schema of its own. The policy must judge a `DOMAIN`; loading
+refuses the key on a phase that is not terminal, not domain-grouped, or
+finishes in place, since nothing moves out of one.
 
 ### Roles
 

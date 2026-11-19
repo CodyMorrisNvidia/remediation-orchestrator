@@ -114,15 +114,14 @@ type fakeScreentest struct {
 type fitnessRequest struct {
 	policyID, policyVersion string
 	subject                 sharedresultstore.FitnessSubject
-	delay                   time.Duration
 }
 
 func (f *fakeScreentest) SharedResultStoreConfigured(workflow.Context) (bool, error) {
 	return f.sharedStoreConfigured, nil
 }
 
-func (f *fakeScreentest) DecideSharedResultStoreFitness(_ workflow.Context, policyID, policyVersion string, subject sharedresultstore.FitnessSubject, delay time.Duration) (sharedresultstore.FitnessDecision, error) {
-	f.fitnessRequests = append(f.fitnessRequests, fitnessRequest{policyID: policyID, policyVersion: policyVersion, subject: subject, delay: delay})
+func (f *fakeScreentest) DecideSharedResultStoreFitness(_ workflow.Context, policyID, policyVersion string, subject sharedresultstore.FitnessSubject) (sharedresultstore.FitnessDecision, error) {
+	f.fitnessRequests = append(f.fitnessRequests, fitnessRequest{policyID: policyID, policyVersion: policyVersion, subject: subject})
 	if f.fitnessErr != nil {
 		return sharedresultstore.FitnessDecision{}, f.fitnessErr
 	}
