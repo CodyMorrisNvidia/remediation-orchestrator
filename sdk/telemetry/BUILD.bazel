@@ -69,6 +69,7 @@ go_test(
         "@com_github_google_uuid//:uuid",
         "@com_github_neilotoole_slogt//:slogt",
         "@com_github_prometheus_client_golang//prometheus",
+        "@com_github_prometheus_otlptranslator//:otlptranslator",
         "@io_opentelemetry_go_contrib_instrumentation_google_golang_org_grpc_otelgrpc//:otelgrpc",
         "@io_opentelemetry_go_otel//attribute",
         "@io_opentelemetry_go_otel//codes",

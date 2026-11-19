@@ -6,17 +6,107 @@ package telemetry
 import (
 	"context"
 	"fmt"
+	"reflect"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/otlptranslator"
 	"go.opentelemetry.io/otel/attribute"
 	otelprometheus "go.opentelemetry.io/otel/exporters/prometheus"
 	"go.opentelemetry.io/otel/metric"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 )
+
+func TestIntGaugeSnapshotsRejectExporterIdentities(t *testing.T) {
+	for _, name := range []string{"target_info", "target.info"} {
+		t.Run(name, func(t *testing.T) {
+			producer := NewIntGaugeSnapshotProducer(nil)
+			if err := producer.Define(name, "Host state"); err == nil {
+				t.Error("snapshot accepted exporter-owned metric name")
+			}
+			if err := producer.ReserveSynchronous(otlptranslator.Metric{Name: name, Type: otlptranslator.MetricTypeGauge}); err == nil {
+				t.Error("synchronous gauge accepted exporter-owned metric name")
+			}
+			if err := producer.Define(name+"_custom", "Custom host state"); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+	for _, label := range []string{"otel_scope_name", "otel_scope_version", "otel_scope_schema_url"} {
+		for _, key := range []string{label, strings.ReplaceAll(label, "_", ".")} {
+			for _, location := range []string{"scope", "observation"} {
+				t.Run(key+"/"+location, func(t *testing.T) {
+					now := time.Date(2026, 1, 3, 12, 0, 0, 0, time.UTC)
+					producer := NewIntGaugeSnapshotProducer(func() time.Time { return now })
+					if err := producer.Define("test_failures", "Failures per host"); err != nil {
+						t.Fatal(err)
+					}
+					registry := prometheus.NewRegistry()
+					reader, err := otelprometheus.New(otelprometheus.WithRegisterer(registry), otelprometheus.WithProducer(producer), otelprometheus.WithTranslationStrategy(prometheusTranslationStrategy))
+					if err != nil {
+						t.Fatal(err)
+					}
+					provider := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
+					t.Cleanup(func() { _ = provider.Shutdown(context.Background()) })
+					snapshot := IntGaugeSnapshot{
+						GaugeName: "test_failures", Scope: attribute.NewSet(attribute.String("tenant", "tenant-a")),
+						Observations: []IntGaugeObservation{{Value: 3, AttributeValues: map[string]string{"hostname": "node-a"}}},
+						EvaluatedAt:  now, MaxAge: time.Minute,
+					}
+					invalid := snapshot
+					invalid.EvaluatedAt = now.Add(time.Second)
+					if location == "scope" {
+						invalid.Scope = attribute.NewSet(attribute.String(key, "invalid"))
+					} else {
+						if replaceErr := producer.Replace(t.Context(), snapshot); replaceErr != nil {
+							t.Fatal(replaceErr)
+						}
+						invalid.Observations = []IntGaugeObservation{{Value: 9, AttributeValues: map[string]string{key: "invalid"}}}
+					}
+					before, err := producer.Produce(t.Context())
+					if err != nil {
+						t.Fatal(err)
+					}
+					if replaceErr := producer.Replace(t.Context(), invalid); replaceErr == nil {
+						t.Error("replacement accepted exporter-owned label")
+					}
+					after, err := producer.Produce(t.Context())
+					if err != nil || !reflect.DeepEqual(before, after) {
+						t.Fatalf("invalid replacement changed snapshot: %v, %v", after, err)
+					}
+					// A failed replacement must neither publish data nor advance its watermark.
+					snapshot.EvaluatedAt = now.Add(500 * time.Millisecond)
+					snapshot.Observations[0].Value = 4
+					if replaceErr := producer.Replace(t.Context(), snapshot); replaceErr != nil {
+						t.Fatal(replaceErr)
+					}
+					families, err := registry.Gather()
+					if err != nil {
+						t.Fatal(err)
+					}
+					var hosts int
+					for _, family := range families {
+						if family.GetName() == "test_failures" {
+							for _, point := range family.Metric {
+								hosts++
+								if point.GetGauge().GetValue() != 4 {
+									t.Errorf("rejected evaluation blocked a valid replacement: %v", point)
+								}
+							}
+						}
+					}
+					if hosts != 1 {
+						t.Fatalf("exported %d hosts, want 1", hosts)
+					}
+				})
+			}
+		}
+	}
+}
 
 func TestIntGaugeSnapshotsBothExportPaths(t *testing.T) {
 	now := time.Date(2026, 1, 3, 12, 0, 0, 0, time.UTC)

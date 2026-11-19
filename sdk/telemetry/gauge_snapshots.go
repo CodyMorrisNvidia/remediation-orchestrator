@@ -132,6 +132,9 @@ func (p *IntGaugeSnapshotProducer) reserveNames(owner string, metrics ...otlptra
 		if err != nil {
 			return fmt.Errorf("translating metric name %q: %w", m.Name, err)
 		}
+		if exported == otlptranslator.TargetInfoMetricName {
+			return fmt.Errorf("metric name %q is reserved by the Prometheus exporter", m.Name)
+		}
 		keys = append(keys, "otel:"+strings.ToLower(m.Name), "prometheus:"+exported)
 		if m.Type == otlptranslator.MetricTypeHistogram {
 			for _, suffix := range []string{"_count", "_sum", "_bucket"} {
@@ -162,6 +165,10 @@ func prometheusAttributes(attrs attribute.Set) (attribute.Set, error) {
 		key, err := namer.Build(string(kv.Key))
 		if err != nil {
 			return attribute.Set{}, fmt.Errorf("translating snapshot label %q: %w", kv.Key, err)
+		}
+		switch key {
+		case otlptranslator.ScopeNameLabelKey, otlptranslator.ScopeVersionLabelKey, "otel_scope_schema_url":
+			return attribute.Set{}, fmt.Errorf("snapshot label %q is reserved by the Prometheus exporter", kv.Key)
 		}
 		if seen[key] {
 			return attribute.Set{}, fmt.Errorf("ambiguous snapshot label %q", key)
