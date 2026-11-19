@@ -7,10 +7,12 @@ import (
 	"context"
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/prometheus/otlptranslator"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/sdk/instrumentation"
@@ -23,7 +25,10 @@ const (
 	MetricsScopeVersion = "1.0.0"
 )
 
-var snapshotMetricName = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_./-]{0,254}$`)
+var (
+	snapshotMetricName            = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_./-]{0,254}$`)
+	prometheusTranslationStrategy = otlptranslator.UnderscoreEscapingWithSuffixes
+)
 
 // IntGaugeObservation preserves a gauge's value and dimensions within a snapshot.
 type IntGaugeObservation struct {
@@ -33,6 +38,7 @@ type IntGaugeObservation struct {
 
 // IntGaugeSnapshot replaces all observations in Scope after a successful evaluation.
 // An empty Observations slice still confirms success through a scope-only timestamp.
+// Each family keeps the scope attribute keys established by its first replacement.
 type IntGaugeSnapshot struct {
 	GaugeName    string
 	Scope        attribute.Set
@@ -57,6 +63,7 @@ type gaugeSnapshot struct {
 type snapshotFamily struct {
 	name        string
 	description string
+	scopeKeys   []attribute.Key
 	snapshots   map[attribute.Distinct]*gaugeSnapshot
 }
 
@@ -95,33 +102,74 @@ func (p *IntGaugeSnapshotProducer) Define(name, description string) error {
 		}
 		return nil
 	}
-	names := []string{key, strings.ToLower(TimestampMetricName(name))}
-	for _, n := range names {
-		if _, exists := p.owners[n]; exists {
-			return fmt.Errorf("metric %q is already reserved", n)
-		}
-	}
-	for _, n := range names {
-		p.owners[n] = key
+	if err := p.reserveNames(key,
+		otlptranslator.Metric{Name: name, Type: otlptranslator.MetricTypeGauge},
+		otlptranslator.Metric{Name: TimestampMetricName(name), Unit: "s", Type: otlptranslator.MetricTypeGauge},
+	); err != nil {
+		return err
 	}
 	p.families[key] = &snapshotFamily{name: name, description: description, snapshots: make(map[attribute.Distinct]*gaugeSnapshot)}
 	return nil
 }
 
-// ReserveSynchronous prevents SDK instruments and snapshot data from emitting
-// conflicting families, including a synchronous gauge's companion timestamp.
-func (p *IntGaugeSnapshotProducer) ReserveSynchronous(names ...string) error {
+// ReserveSynchronous reserves OTel and exported Prometheus names. Units and types
+// must match the SDK instruments, including a gauge's companion timestamp.
+func (p *IntGaugeSnapshotProducer) ReserveSynchronous(metrics ...otlptranslator.Metric) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	for _, name := range names {
-		if owner := p.owners[strings.ToLower(name)]; owner != "" {
-			return fmt.Errorf("metric %q belongs to snapshot %q", name, owner)
+	return p.reserveNames("", metrics...)
+}
+
+// The caller holds mu so neither name namespace can be reserved partially.
+func (p *IntGaugeSnapshotProducer) reserveNames(owner string, metrics ...otlptranslator.Metric) error {
+	namer := otlptranslator.NewMetricNamer("", prometheusTranslationStrategy)
+	keys := make([]string, 0, 2*len(metrics))
+	for _, m := range metrics {
+		if !snapshotMetricName.MatchString(m.Name) {
+			return fmt.Errorf("invalid metric name %q", m.Name)
+		}
+		exported, err := namer.Build(m)
+		if err != nil {
+			return fmt.Errorf("translating metric name %q: %w", m.Name, err)
+		}
+		keys = append(keys, "otel:"+strings.ToLower(m.Name), "prometheus:"+exported)
+		if m.Type == otlptranslator.MetricTypeHistogram {
+			for _, suffix := range []string{"_count", "_sum", "_bucket"} {
+				keys = append(keys, "prometheus:"+exported+suffix)
+			}
 		}
 	}
-	for _, name := range names {
-		p.owners[strings.ToLower(name)] = ""
+	for _, key := range keys {
+		if previous, exists := p.owners[key]; exists && (owner != "" || previous != "") {
+			return fmt.Errorf("metric identity %q is already reserved", key)
+		}
+	}
+	for _, key := range keys {
+		p.owners[key] = owner
 	}
 	return nil
+}
+
+// Preserve OTel attributes in exports, but validate identity using the same
+// escaping and value representation as the Prometheus exporter.
+func prometheusAttributes(attrs attribute.Set) (attribute.Set, error) {
+	namer := otlptranslator.LabelNamer{UTF8Allowed: !prometheusTranslationStrategy.ShouldEscape()}
+	translated := make([]attribute.KeyValue, 0, attrs.Len())
+	seen := make(map[string]bool, attrs.Len())
+	iter := attrs.Iter()
+	for iter.Next() {
+		kv := iter.Attribute()
+		key, err := namer.Build(string(kv.Key))
+		if err != nil {
+			return attribute.Set{}, fmt.Errorf("translating snapshot label %q: %w", kv.Key, err)
+		}
+		if seen[key] {
+			return attribute.Set{}, fmt.Errorf("ambiguous snapshot label %q", key)
+		}
+		seen[key] = true
+		translated = append(translated, attribute.String(key, kv.Value.String()))
+	}
+	return attribute.NewSet(translated...), nil
 }
 
 // Replace validates the entire result before publishing. Older and equal
@@ -135,6 +183,14 @@ func (p *IntGaugeSnapshotProducer) Replace(ctx context.Context, args IntGaugeSna
 	}
 	if args.MaxAge <= 0 {
 		return fmt.Errorf("snapshot maximum age must be positive")
+	}
+	exportedScope, err := prometheusAttributes(args.Scope)
+	if err != nil {
+		return err
+	}
+	scopeKeys := make([]attribute.Key, 0, args.Scope.Len())
+	for _, kv := range args.Scope.ToSlice() {
+		scopeKeys = append(scopeKeys, kv.Key)
 	}
 	observations := make([]snapshotObservation, 0, len(args.Observations))
 	seen := make(map[attribute.Distinct]bool, len(args.Observations))
@@ -153,10 +209,14 @@ func (p *IntGaugeSnapshotProducer) Replace(ctx context.Context, args IntGaugeSna
 		if attributes.Equals(&args.Scope) {
 			return fmt.Errorf("snapshot observation collides with scope timestamp")
 		}
-		if seen[attributes.Equivalent()] {
+		exported, err := prometheusAttributes(attributes)
+		if err != nil {
+			return err
+		}
+		if seen[exported.Equivalent()] {
 			return fmt.Errorf("duplicate snapshot observation attributes")
 		}
-		seen[attributes.Equivalent()] = true
+		seen[exported.Equivalent()] = true
 		observations = append(observations, snapshotObservation{value: observation.Value, attributes: attributes})
 	}
 	p.mu.Lock()
@@ -168,15 +228,24 @@ func (p *IntGaugeSnapshotProducer) Replace(ctx context.Context, args IntGaugeSna
 	if !ok {
 		return fmt.Errorf("snapshot metric %q not defined", args.GaugeName)
 	}
-	key := args.Scope.Equivalent()
-	if previous := family.snapshots[key]; previous != nil && !args.EvaluatedAt.After(previous.evaluatedAt) {
-		return nil
+	if len(family.snapshots) > 0 && !slices.Equal(family.scopeKeys, scopeKeys) {
+		return fmt.Errorf("snapshot scope attribute keys differ from existing family")
+	}
+	key := exportedScope.Equivalent()
+	if previous := family.snapshots[key]; previous != nil {
+		if !previous.scope.Equals(&args.Scope) {
+			return fmt.Errorf("snapshot scope collides after Prometheus translation")
+		}
+		if !args.EvaluatedAt.After(previous.evaluatedAt) {
+			return nil
+		}
 	}
 	snapshot := &gaugeSnapshot{scope: args.Scope, evaluatedAt: args.EvaluatedAt, expiresAt: args.EvaluatedAt.Add(args.MaxAge)}
 	if p.now().Before(snapshot.expiresAt) {
 		snapshot.observations = observations
 		snapshot.active = true
 	}
+	family.scopeKeys = scopeKeys
 	family.snapshots[key] = snapshot
 	return nil
 }

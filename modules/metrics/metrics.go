@@ -17,6 +17,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/prometheus/otlptranslator"
 	"go.opentelemetry.io/otel/attribute"
 	"go.temporal.io/sdk/workflow"
 
@@ -384,7 +385,10 @@ func (m *Module) ensureIntGauge(name, description string) (*telemetry.Timestampe
 		description = def.description
 	}
 	if m.snapshots != nil {
-		if err := m.snapshots.ReserveSynchronous(name, telemetry.TimestampMetricName(name)); err != nil {
+		if err := m.snapshots.ReserveSynchronous(
+			otlptranslator.Metric{Name: name, Type: otlptranslator.MetricTypeGauge},
+			otlptranslator.Metric{Name: telemetry.TimestampMetricName(name), Unit: "s", Type: otlptranslator.MetricTypeGauge},
+		); err != nil {
 			return nil, err
 		}
 	}
@@ -541,7 +545,7 @@ func (m *Module) ensureIntCounter(name, description string) (metric.Int64Counter
 		description = def.description
 	}
 	if m.snapshots != nil {
-		if err := m.snapshots.ReserveSynchronous(name); err != nil {
+		if err := m.snapshots.ReserveSynchronous(otlptranslator.Metric{Name: name, Type: otlptranslator.MetricTypeMonotonicCounter}); err != nil {
 			return nil, err
 		}
 	}
@@ -694,8 +698,14 @@ func (m *Module) ensureFloatHistogram(name, description string, boundaries []flo
 			boundaries = def.boundaries
 		}
 	}
+	// Invalid SDK registration must not leave provider-owned names reserved.
+	for i := 1; i < len(boundaries); i++ {
+		if boundaries[i-1] >= boundaries[i] {
+			return nil, fmt.Errorf("histogram %q has non-monotonic boundaries", name)
+		}
+	}
 	if m.snapshots != nil {
-		if err := m.snapshots.ReserveSynchronous(name); err != nil {
+		if err := m.snapshots.ReserveSynchronous(otlptranslator.Metric{Name: name, Type: otlptranslator.MetricTypeHistogram}); err != nil {
 			return nil, err
 		}
 	}

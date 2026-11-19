@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"github.com/neilotoole/slogt"
+	"github.com/prometheus/client_golang/prometheus"
+	otelprometheus "go.opentelemetry.io/otel/exporters/prometheus"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 
@@ -96,6 +98,11 @@ func TestSnapshotMetricsReserveBothNames(t *testing.T) {
 	if _, err := other.RecordFloatHistogram(t.Context(), RecordFloatHistogramArgs{HistogramName: "test_failures"}); err == nil {
 		t.Error("undefined histogram accepted")
 	}
+	if _, err := other.RecordFloatHistogram(t.Context(), RecordFloatHistogramArgs{
+		HistogramName: "test_failures", HistogramDescription: "Invalid histogram", HistogramBoundaries: []float64{2, 1},
+	}); err == nil {
+		t.Error("non-monotonic histogram accepted")
+	}
 	if err := first.DefineIntGaugeSnapshot("test_failures", "Failures per host"); err != nil {
 		t.Fatal(err)
 	}
@@ -118,6 +125,71 @@ func TestSnapshotMetricsReserveBothNames(t *testing.T) {
 	}
 	if err := first.DefineIntGaugeSnapshot("ordinary_last_updated_timestamp", "conflict"); err == nil {
 		t.Fatal("snapshot replaced synchronous timestamp")
+	}
+}
+
+func TestSnapshotMetricsReservePrometheusNames(t *testing.T) {
+	for _, tc := range []struct {
+		name, snapshot, synchronous, kind string
+		conflict                          bool
+	}{
+		{"timestamp unit suffix", "test_failures", "test_failures_last_updated_timestamp_seconds", "gauge", true},
+		{"escaped name", "test.failures", "test_failures", "gauge", true},
+		{"counter suffix", "test_events_total", "test_events", "counter", true},
+		{"histogram count", "test_failures_count", "test.failures", "histogram", true},
+		{"histogram sum", "test_failures_sum", "test.failures", "histogram", true},
+		{"histogram bucket", "test_failures_bucket", "test.failures", "histogram", true},
+		{"disjoint names", "test_failures", "test_failures_seconds", "gauge", false},
+	} {
+		for _, order := range []string{"snapshot first", "synchronous first"} {
+			t.Run(tc.name+"/"+order, func(t *testing.T) {
+				now := time.Date(2026, 1, 3, 12, 0, 0, 0, time.UTC)
+				producer := telemetry.NewIntGaugeSnapshotProducer(func() time.Time { return now })
+				registry := prometheus.NewRegistry()
+				reader, err := otelprometheus.New(otelprometheus.WithRegisterer(registry), otelprometheus.WithProducer(producer))
+				if err != nil {
+					t.Fatal(err)
+				}
+				provider := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
+				t.Cleanup(func() { _ = provider.Shutdown(context.Background()) })
+				m := NewModule(worker.NewMockWorker(), telemetry.WithGaugeSnapshots(provider, producer), "datacenter-a", slogt.New(t))
+				ctx := tenantcontext.WithTenantIDInContext(t.Context(), "tenant-a")
+				snapshot := func() error {
+					if err := m.DefineIntGaugeSnapshot(tc.snapshot, "Test snapshot"); err != nil {
+						return err
+					}
+					return m.ReplaceIntGaugeSnapshot(ctx, ReplaceIntGaugeSnapshotArgs{
+						GaugeName: tc.snapshot, EvaluatedAt: now, MaxAge: time.Minute,
+						Observations: []telemetry.IntGaugeObservation{{Value: 3, AttributeValues: map[string]string{"hostname": "node-a"}}},
+					})
+				}
+				synchronous := func() error {
+					if tc.kind == "counter" {
+						_, err := m.IncrementIntCounter(ctx, IncrementIntCounterArgs{CounterName: tc.synchronous, CounterDescription: "Test counter", IncrementValue: 1})
+						return err
+					}
+					if tc.kind == "histogram" {
+						_, err := m.RecordFloatHistogram(ctx, RecordFloatHistogramArgs{HistogramName: tc.synchronous, HistogramDescription: "Test histogram", HistogramBoundaries: []float64{1, 2}, Value: 1})
+						return err
+					}
+					_, err := m.SetIntGauge(ctx, SetIntGaugeArgs{GaugeName: tc.synchronous, GaugeDescription: "Test gauge", GaugeValue: 1})
+					return err
+				}
+				first, second := snapshot, synchronous
+				if order == "synchronous first" {
+					first, second = second, first
+				}
+				if err := first(); err != nil {
+					t.Fatal(err)
+				}
+				if err := second(); (err != nil) != tc.conflict {
+					t.Errorf("second registration error = %v, want conflict %v", err, tc.conflict)
+				}
+				if _, err := registry.Gather(); err != nil {
+					t.Fatalf("invalid exported metric families: %v", err)
+				}
+			})
+		}
 	}
 }
 

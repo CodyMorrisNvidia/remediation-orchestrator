@@ -151,6 +151,7 @@ use_repo(
     "com_github_peterbourgon_ff_v3",
     "com_github_pkg_sftp",
     "com_github_prometheus_client_golang",
+    "com_github_prometheus_otlptranslator",
     "com_github_quasilyte_go_ruleguard",
     "com_github_quasilyte_go_ruleguard_dsl",
     "com_github_robfig_cron_v3",

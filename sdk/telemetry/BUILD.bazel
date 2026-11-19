@@ -23,6 +23,7 @@ go_library(
     deps = [
         "//sdk/tenantstore",
         "//sdk/version",
+        "@com_github_prometheus_otlptranslator//:otlptranslator",
         "@io_opentelemetry_go_contrib_instrumentation_net_http_otelhttp//:otelhttp",
         "@io_opentelemetry_go_contrib_instrumentation_runtime//:runtime",
         "@io_opentelemetry_go_otel//:otel",

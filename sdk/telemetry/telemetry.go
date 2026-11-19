@@ -132,7 +132,7 @@ func newMeterProvider(ctx context.Context, endpoint string, res *resource.Resour
 		return nil, err
 	}
 
-	prometheusExporter, err := prometheus.New(prometheus.WithProducer(snapshots))
+	prometheusExporter, err := prometheus.New(prometheus.WithProducer(snapshots), prometheus.WithTranslationStrategy(prometheusTranslationStrategy))
 	if err != nil {
 		return nil, fmt.Errorf("creating prometheus exporter: %w", err)
 	}

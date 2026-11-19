@@ -21,7 +21,7 @@ func TestIntGaugeSnapshotsRejectInvalidReplacement(t *testing.T) {
 		t.Fatal(err)
 	}
 	snapshot := IntGaugeSnapshot{
-		GaugeName: "test_failures", Scope: attribute.NewSet(attribute.String("tenant", "tenant-a")),
+		GaugeName: "test_failures", Scope: attribute.NewSet(attribute.String("tenant", "1")),
 		Observations: []IntGaugeObservation{{Value: 3, AttributeValues: map[string]string{"hostname": "node-a"}}},
 		EvaluatedAt:  now, MaxAge: time.Minute,
 	}
@@ -43,6 +43,20 @@ func TestIntGaugeSnapshotsRejectInvalidReplacement(t *testing.T) {
 			s.Observations = []IntGaugeObservation{{AttributeValues: map[string]string{"tenant": "tenant-b"}}}
 		},
 		"marker collision": func(s *IntGaugeSnapshot) { s.Observations = []IntGaugeObservation{{Value: 1}} },
+		"translated duplicate labels": func(s *IntGaugeSnapshot) {
+			s.Observations = []IntGaugeObservation{
+				{Value: 3, AttributeValues: map[string]string{"host.name": "node-a"}},
+				{Value: 4, AttributeValues: map[string]string{"host_name": "node-a"}},
+			}
+		},
+		"ambiguous label names": func(s *IntGaugeSnapshot) {
+			s.Observations = []IntGaugeObservation{{Value: 3, AttributeValues: map[string]string{"host.name": "node-a", "host_name": "node-b"}}}
+		},
+		"overlapping scope schema": func(s *IntGaugeSnapshot) {
+			s.Scope = attribute.NewSet(attribute.String("tenant", "1"), attribute.String("hostname", "node-a"))
+			s.Observations = []IntGaugeObservation{{Value: 3, AttributeValues: map[string]string{"gpu": "0"}}}
+		},
+		"scope value type alias": func(s *IntGaugeSnapshot) { s.Scope = attribute.NewSet(attribute.Int("tenant", 1)) },
 	} {
 		t.Run(name, func(t *testing.T) {
 			candidate := snapshot
