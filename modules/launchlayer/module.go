@@ -53,7 +53,7 @@ func NewModule(cfg *ModuleConfig, w worker.Worker) (*Module, error) {
 		return nil, err
 	}
 	client := newAPIClient(*cfg, tokens, timeout)
-	limits := temporalutil.Timeout{StartToClose: 2*timeout + 5*time.Second, ScheduleToClose: 5 * time.Minute}
+	limits := activityTimeouts(timeout)
 	return &Module{
 		execute: temporalutil.RegisterActivity(w, ModuleName, "resource", client.execute, limits),
 		// Compute currently assigns request IDs server-side and cannot deduplicate retries.
@@ -62,6 +62,22 @@ func NewModule(cfg *ModuleConfig, w worker.Worker) (*Module, error) {
 				options.RetryPolicy = &temporal.RetryPolicy{MaximumAttempts: 1}
 			}),
 	}, nil
+}
+
+func activityTimeouts(requestTimeout time.Duration) temporalutil.Timeout {
+	const (
+		maxRequestsPerActivity  = 6
+		activityTimeoutOverhead = 5 * time.Second
+		minimumScheduleToClose  = 5 * time.Minute
+	)
+	// The longest operation makes three API calls, including conflict readback.
+	// Each call can require a fresh token, so cached credentials cannot reduce the budget.
+	attempt := maxRequestsPerActivity*requestTimeout + activityTimeoutOverhead
+	return temporalutil.Timeout{
+		StartToClose: attempt,
+		// Leave room for queueing and retries even at the maximum request timeout.
+		ScheduleToClose: max(minimumScheduleToClose, 3*attempt),
+	}
 }
 
 // Doc describes the supported API boundary rather than promising unsupported reassignment.

@@ -239,6 +239,26 @@ func TestConfigurationAndBindings(t *testing.T) {
 	}
 }
 
+func TestActivityTimeoutsCoverTokenAndAPISequence(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		request time.Duration
+		attempt time.Duration
+		total   time.Duration
+	}{
+		{"short", time.Second, 11 * time.Second, 5 * time.Minute},
+		{"default", 30 * time.Second, 185 * time.Second, 555 * time.Second},
+		{"maximum", 5 * time.Minute, 30*time.Minute + 5*time.Second, 90*time.Minute + 15*time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := activityTimeouts(tc.request)
+			if got.StartToClose != tc.attempt || got.ScheduleToClose != tc.total {
+				t.Fatalf("timeouts = %+v, want attempt=%v total=%v", got, tc.attempt, tc.total)
+			}
+		})
+	}
+}
+
 func TestComputeSubmissionDoesNotRetryAndReadinessUsesWorkflowTimers(t *testing.T) {
 	for _, submit := range []bool{true, false} {
 		t.Run(fmt.Sprint(submit), func(t *testing.T) {
