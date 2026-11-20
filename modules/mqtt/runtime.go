@@ -57,21 +57,24 @@ func (r *Runtime) collect(ctx context.Context, previous collectorState) (collect
 			return collectorState{}, fmt.Errorf("restore MQTT broker subscriptions: %w", restoreErr)
 		}
 	}
-	checkpointState := func() collectorState {
+
+	getCheckpointState := func() collectorState {
 		if registry := connected.Load(); registry != nil {
 			return collectorState{BrokerURL: cfg.BrokerURL, ClientID: cfg.MQTTClientID, Topics: registry.brokerTopicsSnapshot()}
 		}
 		return previous
 	}
+
+	// Activity heartbeat that saves the checkpoint state.
 	stopHeartbeat := make(chan struct{})
 	var heartbeat sync.WaitGroup
 	heartbeat.Go(func() {
-		ticker := time.NewTicker(collectHeartbeatInterval) // Configurable, same as discoveryInterval?
+		ticker := time.NewTicker(collectHeartbeatInterval)
 		defer ticker.Stop()
 		for {
 			select {
 			case <-ticker.C:
-				activity.RecordHeartbeat(ctx, checkpointState())
+				activity.RecordHeartbeat(ctx, getCheckpointState())
 			case <-ctx.Done():
 				return
 			case <-stopHeartbeat:
@@ -82,8 +85,10 @@ func (r *Runtime) collect(ctx context.Context, previous collectorState) (collect
 	defer func() {
 		close(stopHeartbeat)
 		heartbeat.Wait()
-		activity.RecordHeartbeat(ctx, checkpointState())
+		activity.RecordHeartbeat(ctx, getCheckpointState())
 	}()
+
+	// Registry setup.
 	registry, err := newTopicRegistry(nil, tc, r.sc, r.logger)
 	if err != nil {
 		return collectorState{}, err
@@ -91,7 +96,7 @@ func (r *Runtime) collect(ctx context.Context, previous collectorState) (collect
 	registry.taskQueue = activity.GetInfo(ctx).TaskQueue
 	registry.executeWorkflow = r.executeWorkflow
 	registry.tenantExecutor = r.tenantExecutor
-	refresh := func() error {
+	refreshSubscriptions := func() error {
 		if refreshErr := registry.rebuildFromStore(ctx); refreshErr != nil {
 			return refreshErr
 		}
@@ -99,7 +104,7 @@ func (r *Runtime) collect(ctx context.Context, previous collectorState) (collect
 	}
 	// Load interests before connecting so a broker's queued QoS 1 messages can
 	// be routed to their existing workflow channels on session resumption.
-	if refreshErr := refresh(); refreshErr != nil {
+	if refreshErr := refreshSubscriptions(); refreshErr != nil {
 		return collectorState{}, refreshErr
 	}
 	handler, reconnect, drainCallbacks := newCollectorCallbacks(ctx, registry)
@@ -110,7 +115,7 @@ func (r *Runtime) collect(ctx context.Context, previous collectorState) (collect
 	}
 	defer func() {
 		drainCallbacks()
-		mqttClient.Disconnect(disconnectQuiesceMillis) // Configurable or named constant
+		mqttClient.Disconnect(disconnectQuiesceMillis)
 	}()
 	registry.setClient(mqttClient)
 	var previousTopics []string
@@ -123,7 +128,9 @@ func (r *Runtime) collect(ctx context.Context, previous collectorState) (collect
 	if err != nil {
 		return collectorState{}, err
 	}
-	ticker := time.NewTicker(subscriptionRefreshInterval) // Configurable for
+
+	// Start the subscription refresh loop.
+	ticker := time.NewTicker(subscriptionRefreshInterval)
 	defer ticker.Stop()
 	for {
 		select {
@@ -138,15 +145,15 @@ func (r *Runtime) collect(ctx context.Context, previous collectorState) (collect
 			return collectorState{}, fmt.Errorf("mqtt message not admitted; reconnecting for redelivery")
 		case <-ticker.C:
 			readCtx, cancel := context.WithTimeout(ctx, storeOperationTimeout)
-			changed, readErr := tenant.ConfigRefChanged(readCtx)
+			configChanged, readErr := tenant.ConfigRefChanged(readCtx)
 			cancel()
 			if readErr != nil {
 				return collectorState{}, readErr
 			}
-			if changed {
-				return checkpointState(), nil
+			if configChanged {
+				return getCheckpointState(), nil
 			}
-			if err := refresh(); err != nil {
+			if err := refreshSubscriptions(); err != nil {
 				return collectorState{}, err
 			}
 			if err := registry.reconcileBrokerSession(ctx, nil, true); err != nil {
