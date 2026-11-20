@@ -5,10 +5,9 @@ Use `mqtt.on_topic(topic)` to wait for MQTT messages in `patterns.select()`, or
 incidents. One background collector per tenant owns the broker connection.
 Admitted messages go to a per-tenant `mqtt/forward` workflow, which signals
 captured waiting runs. Creating a module or an `on_topic` event source does not
-connect. Activating a
-different tenant config version ends an unpinned collector on its next
-discovery pass; the next activity loads that version. A pinned collector keeps
-its selected config version.
+connect. Activating a different tenant config version ends an unpinned
+collector on its next discovery pass; the next activity loads that version.
+A pinned collector keeps its selected config version.
 
 The connection and waiters stay separate for each tenant:
 
@@ -189,9 +188,9 @@ Admission needs a running forwarder worker and room in its JSON-encoded pending
 checkpoint. The 512 KiB limit includes queued messages, topics, payloads,
 recipient identities and serialization overhead. If admission fails or is
 uncertain, the collector leaves the broker message unacknowledged and
-reconnects; subsequent messages on that connection cannot pass it. A message too large to
-fit even an empty checkpoint cannot be admitted and can block tenant intake;
-check broker retention and the 512 KiB limit when diagnosing it.
+reconnects; subsequent messages on that connection cannot pass it. A message
+too large to fit even an empty checkpoint cannot be admitted and can block
+tenant intake; check broker retention and the 512 KiB limit when diagnosing it.
 
 `on_machine_state` starts do not use the forwarder. They have bounded retries
 and incident-key deduplication. An ordinary exhausted start failure is logged
