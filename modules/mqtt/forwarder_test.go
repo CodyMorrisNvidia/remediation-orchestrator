@@ -5,19 +5,29 @@ package mqtt
 
 import (
 	"bytes"
+	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"reflect"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
+	"github.com/neilotoole/slogt"
 	"github.com/stretchr/testify/mock"
+	"go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/converter"
 	temporallog "go.temporal.io/sdk/log"
 	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/testsuite"
 	"go.temporal.io/sdk/workflow"
+
+	"github.com/dsx-ai-factory/remediation-orchestrator/sdk/signalstore"
+	"github.com/dsx-ai-factory/remediation-orchestrator/sdk/temporaltest"
+	"github.com/dsx-ai-factory/remediation-orchestrator/sdk/worker"
+	"github.com/dsx-ai-factory/remediation-orchestrator/sdk/workflowexec"
 )
 
 func TestForwardWorkflowTargetsCapturedRunsWithoutRetryingRejectedSignals(t *testing.T) {
@@ -121,45 +131,6 @@ func TestForwardWorkflowRejectsOversizedCheckpointBeforeAcceptance(t *testing.T)
 	env.AssertExpectations(t)
 }
 
-func TestForwardWorkflowRollsOverWithUnfinishedRecipientsAndQueuedUpdates(t *testing.T) {
-	first := forwardingRecipient{"first", "run-1", "signal"}
-	second := forwardingRecipient{"second", "run-2", "signal"}
-	third := forwardingRecipient{"third", "run-3", "signal"}
-	env := (&testsuite.WorkflowTestSuite{}).NewTestWorkflowEnvironment()
-	env.RegisterWorkflow(ForwardWorkflow)
-	env.OnSignalExternalWorkflow("default-test-namespace", first.WorkflowID, first.RunID, first.SignalName, "one").Return(nil).Run(func(mock.Arguments) {
-		env.SetContinueAsNewSuggested(true)
-	}).Once()
-	env.RegisterDelayedCallback(func() {
-		env.UpdateWorkflowNoRejection(forwarderUpdateName, "first", t, forwardingMessage{Payload: "one", Recipients: []forwardingRecipient{first, second}})
-		env.UpdateWorkflowNoRejection(forwarderUpdateName, "second", t, forwardingMessage{Payload: "two", Recipients: []forwardingRecipient{third}})
-	}, 0)
-	env.ExecuteWorkflow(ForwardWorkflow, []forwardingMessage(nil))
-	var continued *workflow.ContinueAsNewError
-	if err := env.GetWorkflowError(); !errors.As(err, &continued) {
-		t.Fatalf("first run error = %v", err)
-	}
-	var pending []forwardingMessage
-	if err := converter.GetDefaultDataConverter().FromPayloads(continued.Input, &pending); err != nil {
-		t.Fatal(err)
-	}
-	want := []forwardingMessage{{Payload: "one", Recipients: []forwardingRecipient{second}}, {Payload: "two", Recipients: []forwardingRecipient{third}}}
-	if !reflect.DeepEqual(pending, want) {
-		t.Fatalf("rollover checkpoint = %+v, want %+v", pending, want)
-	}
-	env.AssertExpectations(t)
-
-	successor := (&testsuite.WorkflowTestSuite{}).NewTestWorkflowEnvironment()
-	successor.RegisterWorkflow(ForwardWorkflow)
-	successor.OnSignalExternalWorkflow("default-test-namespace", second.WorkflowID, second.RunID, second.SignalName, "one").Return(nil).Once()
-	successor.OnSignalExternalWorkflow("default-test-namespace", third.WorkflowID, third.RunID, third.SignalName, "two").Return(nil).Run(func(mock.Arguments) { successor.SetContinueAsNewSuggested(true) }).Once()
-	successor.ExecuteWorkflow(ForwardWorkflow, pending)
-	if err := successor.GetWorkflowError(); !errors.As(err, &continued) {
-		t.Fatalf("successor error = %v", err)
-	}
-	successor.AssertExpectations(t)
-}
-
 func TestForwardWorkflowUpdateDuringOutstandingSignalPreservesRecipientProgress(t *testing.T) {
 	a := forwardingRecipient{"a", "run-a", "signal"}
 	b := forwardingRecipient{"b", "run-b", "signal"}
@@ -207,4 +178,200 @@ func TestForwardWorkflowUpdateDuringOutstandingSignalPreservesRecipientProgress(
 		t.Fatalf("signal order = %v, want a once followed by b, c", calls)
 	}
 	successor.AssertExpectations(t)
+}
+
+func TestForwarderUpdateNeedsWorkerBeforeBrokerAck(t *testing.T) {
+	tc := temporaltest.GetSharedTemporal(t).GetClient()
+	const queue = "mqtt-forwarder-test"
+	firstSignal, secondSignal := uuid.New(), uuid.New()
+	recipient := func(ctx workflow.Context, signalName string) (string, error) {
+		var payload string
+		workflow.GetSignalChannel(ctx, signalName).Receive(ctx, &payload)
+		return payload, nil
+	}
+	first := worker.NewTemporalWorker(tc, queue)
+	first.RegisterWorkflow("test/recipient", recipient)
+	RegisterForwarder(first)
+	stop, err := first.Start()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Second)
+	defer cancel()
+	run, err := tc.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: "recipient", TaskQueue: queue}, "test/recipient", firstSignal.String())
+	if err != nil {
+		stop()
+		t.Fatal(err)
+	}
+	stop()
+	store := &mockSignalstoreClient{signals: []signalstore.Signal{{
+		ID: firstSignal, Kind: signalKind, WorkflowID: run.GetID(), RunID: run.GetRunID(),
+		Metadata: map[string]any{"topic": "topic"},
+	}}}
+	registry, err := newTopicRegistry(nil, tc, store, slogt.New(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	registry.taskQueue = queue
+	registry.tenantExecutor = workflowexec.NewTenantExecutor(workflowexec.ModeSingle)
+	registry.register("topic", run.GetID(), run.GetRunID(), firstSignal.String())
+	attemptCtx, stopAttempt := context.WithTimeout(ctx, 500*time.Millisecond)
+	brokerHandler, _, drain := newCollectorCallbacks(attemptCtx, registry)
+	message := &mockMessage{topic: "topic", payload: []byte("opaque payload")}
+	brokerHandler(nil, message)
+	drain()
+	stopAttempt()
+	if message.isAcknowledged() {
+		t.Fatal("broker message ACKed without a forwarder worker")
+	}
+	successor := worker.NewTemporalWorker(tc, queue)
+	successor.RegisterWorkflow("test/recipient", recipient)
+	RegisterForwarder(successor)
+	stopSuccessor, err := successor.Start()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stopSuccessor()
+	second, err := tc.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: "second-recipient", TaskQueue: queue}, "test/recipient", secondSignal.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := registry.acceptForwarding(ctx, forwardingMessage{
+		Topic: "topic", Payload: "accepted",
+		Recipients: []forwardingRecipient{{WorkflowID: second.GetID(), RunID: second.GetRunID(), SignalName: secondSignal.String()}},
+	}); err != nil {
+		t.Fatalf("update admission with worker: %v", err)
+	}
+	var got string
+	if err := second.Get(ctx, &got); err != nil || got != "accepted" {
+		t.Fatalf("admitted update delivery = %q, error %v", got, err)
+	}
+}
+
+func TestForwarderUpdateAdmissionBoundsFanoutAndRollover(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
+	defer cancel()
+	logger := slogt.New(t)
+	tc := temporaltest.GetSharedTemporal(t).GetClient()
+	const queue = "mqtt-capacity-test"
+	const recipients = 16
+	signalIDs := make([]uuid.UUID, recipients)
+	for i := range signalIDs {
+		signalIDs[i] = uuid.New()
+	}
+	raceID := uuid.New()
+	receiver := func(ctx workflow.Context) (int, error) {
+		for i := range recipients {
+			var payload string
+			workflow.GetSignalChannel(ctx, signalIDs[i].String()).Receive(ctx, &payload)
+			if len(payload) != 380*1024 {
+				return 0, fmt.Errorf("signal %d payload length = %d", i, len(payload))
+			}
+		}
+		return recipients, nil
+	}
+	raceReceiver := func(ctx workflow.Context) (string, error) {
+		var payload string
+		workflow.GetSignalChannel(ctx, raceID.String()).Receive(ctx, &payload)
+		return payload, nil
+	}
+	w := worker.NewTemporalWorker(tc, queue)
+	w.RegisterWorkflow("test/receiver", receiver)
+	w.RegisterWorkflow("test/race-receiver", raceReceiver)
+	RegisterForwarder(w)
+	stop, err := w.Start()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stop()
+	recipient, err := tc.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: "receiver", TaskQueue: queue}, "test/receiver")
+	if err != nil {
+		t.Fatal(err)
+	}
+	forwarder, err := tc.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: "mqtt-forward", TaskQueue: queue}, forwarderWorkflowName, []forwardingMessage(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	mqttClient := newMockMQTTClient()
+	store := &mockSignalstoreClient{}
+	registry, err := newTopicRegistry(mqttClient, tc, store, logger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	registry.taskQueue = queue
+	registry.tenantExecutor = workflowexec.NewTenantExecutor(workflowexec.ModeSingle)
+	for _, id := range signalIDs {
+		store.signals = append(store.signals, signalstore.Signal{
+			ID: id, Kind: signalKind, WorkflowID: recipient.GetID(), RunID: recipient.GetRunID(),
+			Metadata: map[string]any{"topic": "topic"},
+		})
+		registry.register("topic", recipient.GetID(), recipient.GetRunID(), id.String())
+	}
+	if err = registry.reconcileBrokerSession(ctx, nil, true); err != nil {
+		t.Fatal(err)
+	}
+	handler, reconnect, drain := newCollectorCallbacks(ctx, registry)
+	mqttClient.defaultHandler = handler
+	tooLarge := mqttClient.simulateMessage("topic", strings.Repeat("x", maxForwardingCheckpointBytes))
+	if tooLarge.isAcknowledged() {
+		t.Fatal("broker acknowledged update rejected by capacity validator")
+	}
+	select {
+	case <-reconnect:
+	default:
+		t.Fatal("rejected update did not request broker redelivery")
+	}
+	drain()
+
+	acceptedHandler, _, drainAccepted := newCollectorCallbacks(ctx, registry)
+	mqttClient.defaultHandler = acceptedHandler
+	defer drainAccepted()
+	accepted := mqttClient.simulateMessage("topic", strings.Repeat("p", 380*1024))
+	if !accepted.isAcknowledged() {
+		t.Fatal("broker did not acknowledge completed update admission")
+	}
+	// This update can meet the previous run while it is forwarding the large
+	// fanout or while its Continue-As-New is closing. ACK means the handler
+	// finished; an error leaves the broker message for redelivery.
+	raceRun, err := tc.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: "race-receiver", TaskQueue: queue}, "test/race-receiver")
+	if err != nil {
+		t.Fatal(err)
+	}
+	raceClient := newMockMQTTClient()
+	raceStore := &mockSignalstoreClient{signals: []signalstore.Signal{{
+		ID: raceID, Kind: signalKind, WorkflowID: raceRun.GetID(), RunID: raceRun.GetRunID(),
+		Metadata: map[string]any{"topic": "race"},
+	}}}
+	raceRegistry, err := newTopicRegistry(raceClient, tc, raceStore, logger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raceRegistry.taskQueue = queue
+	raceRegistry.tenantExecutor = workflowexec.NewTenantExecutor(workflowexec.ModeSingle)
+	raceRegistry.register("race", raceRun.GetID(), raceRun.GetRunID(), raceID.String())
+	if err = raceRegistry.reconcileBrokerSession(ctx, nil, true); err != nil {
+		t.Fatal(err)
+	}
+	raceHandler, _, drainRace := newCollectorCallbacks(ctx, raceRegistry)
+	raceClient.defaultHandler = raceHandler
+	defer drainRace()
+	raceDone := make(chan *mockMessage, 1)
+	go func() { raceDone <- raceClient.simulateMessage("race", "during-rollover") }()
+
+	var got int
+	if err := recipient.Get(ctx, &got); err != nil || got != recipients {
+		t.Fatalf("fanout delivered %d of %d signals: %v", got, recipients, err)
+	}
+	raceMessage := <-raceDone
+	t.Logf("concurrent update broker ACK=%t", raceMessage.isAcknowledged())
+	if raceMessage.isAcknowledged() {
+		var raceValue string
+		if err := raceRun.Get(ctx, &raceValue); err != nil || raceValue != "during-rollover" {
+			t.Fatalf("acknowledged racing update delivered %q: %v", raceValue, err)
+		}
+	}
+	var continued *workflow.ContinueAsNewError
+	if err := forwarder.GetWithOptions(ctx, nil, client.WorkflowRunGetOptions{DisableFollowingRuns: true}); !errors.As(err, &continued) {
+		t.Fatalf("fanout did not roll over before history limit: %v", err)
+	}
 }

@@ -43,6 +43,11 @@ type forwardingRecipient struct {
 	SignalName string
 }
 
+// WithTenantWorkflowExecutor scopes forwarding workflows to their tenant.
+func WithTenantWorkflowExecutor(executor *workflowexec.TenantExecutor) Option {
+	return func(m *Module) { m.runtime.tenantExecutor = executor }
+}
+
 func (r *topicRegistry) acceptForwarding(ctx context.Context, message forwardingMessage) error {
 	if r.tenantExecutor == nil {
 		return fmt.Errorf("mqtt forwarding requires a tenant workflow executor")

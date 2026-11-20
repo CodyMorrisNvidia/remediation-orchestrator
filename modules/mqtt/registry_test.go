@@ -472,33 +472,6 @@ func TestCollectorCallbackAdmissionAndShutdown(t *testing.T) {
 		}
 	})
 
-	t.Run("failed forwarding admission", func(t *testing.T) {
-		mqtt := newMockMQTTClient()
-		var admitted []forwardingMessage
-		tc := &mockTemporalClient{AdmitFunc: func(_ context.Context, _ string, message forwardingMessage, _ client.StartWorkflowOptions) error {
-			admitted = append(admitted, message)
-			return serviceerror.NewUnavailable("admission failed")
-		}}
-		r := newTestRegistry(t, mqtt, tc, nil)
-		for _, name := range []string{"first", "second"} {
-			registerStoredWaiter(t, r, "events", name, "run")
-		}
-		handler, reconnect, drain := newCollectorCallbacks(t.Context(), r)
-		defer drain()
-		mqtt.defaultHandler = handler
-		if msg := mqtt.simulateMessage("events", "payload"); msg.isAcknowledged() {
-			t.Fatal("failed Temporal admission acknowledged broker message")
-		}
-		if len(admitted) != 1 || len(admitted[0].Recipients) != 2 {
-			t.Fatalf("recipient snapshot = %+v", admitted)
-		}
-		select {
-		case <-reconnect:
-		default:
-			t.Fatal("failed admission must reconnect for broker redelivery")
-		}
-	})
-
 	t.Run("successful admission as activity ends", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
@@ -517,7 +490,7 @@ func TestCollectorCallbackAdmissionAndShutdown(t *testing.T) {
 		}
 		select {
 		case <-reconnect:
-			t.Fatal("successful handoff requested a reconnect")
+			t.Fatal("successful admission requested a reconnect")
 		default:
 		}
 	})
@@ -543,11 +516,19 @@ func TestRegistryAdmissionSnapshotAndBlockedConnection(t *testing.T) {
 	for _, name := range []string{"first", "second"} {
 		registerStoredWaiter(t, r, "events", name, "run")
 	}
+	handler, reconnect, drain := newCollectorCallbacks(t.Context(), r)
+	defer drain()
+	mqtt.defaultHandler = handler
 	if msg := mqtt.simulateMessage("events", "café"); !msg.isAcknowledged() {
 		t.Fatal("accepted message not acknowledged")
 	}
 	if msg := mqtt.simulateMessage("events", "uncertain"); msg.isAcknowledged() {
 		t.Fatal("ambiguous admission must not acknowledge")
+	}
+	select {
+	case <-reconnect:
+	default:
+		t.Fatal("failed admission must reconnect for broker redelivery")
 	}
 	if msg := mqtt.simulateMessage("events", "later"); msg.isAcknowledged() {
 		t.Fatal("later message overtook failed admission")

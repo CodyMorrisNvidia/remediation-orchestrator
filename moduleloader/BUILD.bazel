@@ -77,14 +77,19 @@ js_library(
 
 go_test(
     name = "moduleloader_test",
-    srcs = ["config_ref_probe_test.go"],
+    srcs = [
+        "config_ref_probe_test.go",
+        "forwarder_registration_test.go",
+    ],
     embed = [":moduleloader"],
     deps = [
         "//modules",
+        "//sdk/core",
         "//sdk/scriptrt",
         "//sdk/tenant",
         "//sdk/tenantcontext",
         "//sdk/worker",
+        "//sdk/worker/workertest",
         "//sdk/workflowexec",
         "@com_github_neilotoole_slogt//:slogt",
         "@io_temporal_go_sdk//activity",

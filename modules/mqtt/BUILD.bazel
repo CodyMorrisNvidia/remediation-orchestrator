@@ -55,8 +55,6 @@ go_test(
     srcs = [
         "config_test.go",
         "consumer_health_test.go",
-        "forwarder_capacity_test.go",
-        "forwarder_integration_test.go",
         "forwarder_test.go",
         "init_test.go",
         "machine_state_test.go",

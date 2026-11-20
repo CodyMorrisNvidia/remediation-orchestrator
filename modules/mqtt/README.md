@@ -3,7 +3,9 @@
 Use `mqtt.on_topic(topic)` to wait for MQTT messages in `patterns.select()`, or
 `mqtt.on_machine_state` to start workflows for validated machine-state failure
 incidents. One background collector per tenant owns the broker connection.
-Creating a module or an `on_topic` event source does not connect. Activating a
+Admitted messages go to a per-tenant `mqtt/forward` workflow, which signals
+captured waiting runs. Creating a module or an `on_topic` event source does not
+connect. Activating a
 different tenant config version ends an unpinned collector on its next
 discovery pass; the next activity loads that version. A pinned collector keeps
 its selected config version.
@@ -175,23 +177,25 @@ message. A failed waiter lookup withholds ACK and reconnects.
 
 `mqtt/forward` fixes recipients when the collector captures a message. Later
 waiter changes do not alter an accepted delivery. It signals the captured runs
-in order; Temporal retries transient transport failures before a signal resolves.
-Missing or rejected recipients are logged and skipped.
+in order; Temporal retries transient transport failures before a signal
+resolves. Missing or rejected recipients are logged and skipped. A waiter whose
+workflow ended without signalstore cleanup is captured and skipped on every
+matching message until a later collector start removes its stale row. Accepted
+work survives removal of MQTT from the tenant config, but requires a worker to
+continue. As its history grows, the forwarder carries unfinished work into new
+runs.
 
 Admission needs a running forwarder worker and room in its JSON-encoded pending
 checkpoint. The 512 KiB limit includes queued messages, topics, payloads,
 recipient identities and serialization overhead. If admission fails or is
-uncertain, the collector leaves the broker message unacknowledged and reconnects;
-subsequent messages on that connection cannot pass it. A message too large to
+uncertain, the collector leaves the broker message unacknowledged and
+reconnects; subsequent messages on that connection cannot pass it. A message too large to
 fit even an empty checkpoint cannot be admitted and can block tenant intake;
 check broker retention and the 512 KiB limit when diagnosing it.
 
 `on_machine_state` starts do not use the forwarder. They have bounded retries
 and incident-key deduplication. An ordinary exhausted start failure is logged
 and ACKed; interruption withholds ACK even if `on_topic` work was admitted.
-Accepted `mqtt/forward` work survives removal of MQTT from the tenant config,
-but requires a worker to continue. As its history grows, the workflow carries
-unfinished work into new runs.
 
 ### Broker sessions and diagnostics
 
@@ -221,10 +225,9 @@ recipient's identity and outcome. MQTT delivery logs use payload byte counts
 rather than payload bodies. Accepted payloads and recipient identities persist
 in Temporal history and checkpoints. Topics, identifiers and errors may still
 contain sensitive data; restrict log and namespace access and retention
-accordingly. Look for the
-`schedule_mqtt_ensure_connected` schedule, the `mqtt/collect` workflow and the
-`MQTT subscription rejected by broker` or `MQTT subscription rejected by client`
-warnings when diagnosing missing messages. The
+accordingly. For diagnosis, check the `schedule_mqtt_ensure_connected` schedule,
+the `mqtt/collect` workflow and the `MQTT subscription rejected by broker` or
+`MQTT subscription rejected by client` warnings. The
 `maestro_mqtt_consumer_health_checks_total` counter records collector activity
 completions: `outcome=config_changed` when a config change ends an activity
 successfully and `outcome=error` when it fails. It no longer emits the periodic

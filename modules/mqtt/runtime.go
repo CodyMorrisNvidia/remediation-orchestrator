@@ -132,7 +132,7 @@ func (r *Runtime) collect(ctx context.Context, previous collectorState) (collect
 			if err := ctx.Err(); err != nil {
 				return collectorState{}, err
 			}
-			return collectorState{}, fmt.Errorf("mqtt recipient lookup failed; reconnecting for redelivery")
+			return collectorState{}, fmt.Errorf("mqtt message not admitted; reconnecting for redelivery")
 		case <-ticker.C:
 			readCtx, cancel := context.WithTimeout(ctx, storeOperationTimeout)
 			changed, readErr := tenant.ConfigRefChanged(readCtx)
@@ -154,8 +154,8 @@ func (r *Runtime) collect(ctx context.Context, previous collectorState) (collect
 }
 
 // newCollectorCallbacks keeps callback admission and reconnect decisions with
-// the activity that owns the broker connection. Recipient operations have
-// individual timeouts; the activity context ends the whole delivery on shutdown.
+// the activity that owns the broker connection. Lookup, admission and
+// machine-state starts are bounded; shutdown interrupts the whole delivery.
 func newCollectorCallbacks(ctx context.Context, registry *topicRegistry) (pahomqtt.MessageHandler, <-chan struct{}, func()) {
 	var callbackMu sync.Mutex
 	stopping := false
