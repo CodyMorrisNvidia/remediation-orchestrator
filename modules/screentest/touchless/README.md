@@ -205,15 +205,18 @@ kind `fitness_request` and this payload:
   "schema_version": "fitness-request/1",
   "message_id": "<UUIDv5 of the workflow run, the send time, the policy and the subject>",
   "sent_at": "2026-11-05T09:00:00Z",
-  "fitness_policy_schema_policy_id": "domain.snst",
-  "fitness_policy_schema_policy_version": "v1",
+  "fitness_policies": [
+    {"fitness_policy_schema_policy_id": "domain.snst", "fitness_policy_schema_policy_version": "v1"}
+  ],
   "subject": {"target": {...}, "members": [...]}
 }
 ```
 
-A reader of the destination sends the store's fitness decisions endpoint a
-`policy_ref`, built from the two `fitness_policy_schema_*` fields, and the
-`subject`. The outcome's `fitness_decisions` entry for the domain then holds
+For each entry of `fitness_policies`, a reader of the destination sends the
+store's fitness decisions endpoint a `policy_ref`, built from the entry's two
+fields, and the `subject`. The list is optional in the payload, and a request
+naming no policy asks for no decision; the pipeline names the one its phase
+declares. The outcome's `fitness_decisions` entry for the domain then holds
 only a `message_id`, with no `record_id` or `verdict` key, so a script checks
 which it got before reading a verdict. The store validates `subject` against
 the target definition of the policy's own schema version, so the request

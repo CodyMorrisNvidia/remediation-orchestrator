@@ -48,16 +48,22 @@ const (
 // different activity than asking the store.
 const fitnessRequestChangeID = "screentest_fitness_request_publication"
 
+// FitnessPolicyRef names a kept fitness policy.
+type FitnessPolicyRef struct {
+	PolicyID      string `json:"fitness_policy_schema_policy_id"`
+	PolicyVersion string `json:"fitness_policy_schema_policy_version"`
+}
+
 // FitnessRequest asks a reader of the publication destination to send the
-// policy reference and subject to the store's fitness decisions endpoint.
+// subject to the store's fitness decisions endpoint once for each policy.
+// The policies are optional: a request naming none asks for no decision.
 // The store validates the subject, so the request has no schema of its own.
 type FitnessRequest struct {
-	SchemaVersion string         `json:"schema_version"`
-	MessageID     string         `json:"message_id"`
-	SentAt        string         `json:"sent_at"`
-	PolicyID      string         `json:"fitness_policy_schema_policy_id"`
-	PolicyVersion string         `json:"fitness_policy_schema_policy_version"`
-	Subject       FitnessSubject `json:"subject"`
+	SchemaVersion string             `json:"schema_version"`
+	MessageID     string             `json:"message_id"`
+	SentAt        string             `json:"sent_at"`
+	Policies      []FitnessPolicyRef `json:"fitness_policies,omitempty"`
+	Subject       FitnessSubject     `json:"subject"`
 }
 
 // Configured reports whether the recorded configuration enables the shared
@@ -151,8 +157,7 @@ func (p *Publisher) requestFitnessDecisionViaEnvelope(ctx workflow.Context, conf
 		SchemaVersion: FitnessRequestSchemaVersion,
 		MessageID:     uuid.NewSHA1(runNamespace, []byte("maestro/fitness-request/"+idKey)).String(),
 		SentAt:        sentAt.Format(time.RFC3339),
-		PolicyID:      policyID,
-		PolicyVersion: policyVersion,
+		Policies:      []FitnessPolicyRef{{PolicyID: policyID, PolicyVersion: policyVersion}},
 		Subject:       subject,
 	}
 	document, err := json.Marshal(request)

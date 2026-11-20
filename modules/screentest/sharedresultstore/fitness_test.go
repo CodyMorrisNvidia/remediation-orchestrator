@@ -203,8 +203,7 @@ func TestDecideFitnessPublishesARequestToAnEnvelopeDestination(t *testing.T) {
 		SchemaVersion: FitnessRequestSchemaVersion,
 		MessageID:     request.MessageID,
 		SentAt:        "2026-11-05T09:00:00Z",
-		PolicyID:      "domain.screen",
-		PolicyVersion: "v1",
+		Policies:      []FitnessPolicyRef{{PolicyID: "domain.screen", PolicyVersion: "v1"}},
 		Subject:       testDomainSubject,
 	}
 	if !reflect.DeepEqual(request, want) {
