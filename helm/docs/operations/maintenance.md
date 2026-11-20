@@ -197,7 +197,12 @@ helm -n "$nro_namespace" rollback remediation-orchestrator "${revision:?Set revi
 
 Do not run `sync` until your state names an image at least as new as the database
 schema. To return to the older schema, restore the database backup taken before the
-upgrade ([Restore a database](#restore-a-database)), then sync the older image.
+upgrade ([Restore a database](#restore-a-database)). Before running `sync`, restore
+both the application and bootstrap chart versions compatible with the older image,
+and set that image in state. Images built before the server executable rename
+contain `/bin/maestro`; the current charts require `/bin/remediation-orchestrator`
+and cannot run those images. Sync only after the matching charts and image are
+in place.
 
 ## Rerun the bootstrap Jobs
 

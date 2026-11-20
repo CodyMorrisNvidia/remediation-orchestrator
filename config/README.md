@@ -203,7 +203,7 @@ remediation-orchestrator --config=/path/to/config.toml --temporal-uri=temporal:7
 ```bash
 export MAESTRO_CONFIG_FILE=/path/to/config.toml
 export MAESTRO_TEMPORAL_URI=temporal:7233
-maestro
+remediation-orchestrator
 ```
 
 ### Temporal Cloud
@@ -211,7 +211,7 @@ maestro
 export MAESTRO_TEMPORAL_URI=<namespace>.<account>.tmprl.cloud:7233
 export MAESTRO_TEMPORAL_NAMESPACE=<namespace>.<account>
 export MAESTRO_TEMPORAL_API_KEY=<secret>
-maestro
+remediation-orchestrator
 ```
 
 When `MAESTRO_TEMPORAL_API_KEY` is present, Remediation Orchestrator infers Temporal Cloud mode for the client connection by enabling API key credentials and TLS.
@@ -225,7 +225,7 @@ export MAESTRO_TEMPORAL_TLS_CERT_FILE=/var/secrets/temporal/certs/tls.crt
 export MAESTRO_TEMPORAL_TLS_KEY_FILE=/var/secrets/temporal/certs/tls.key
 export MAESTRO_TEMPORAL_TLS_CA_FILE=/var/secrets/temporal/certs/ca.crt
 export MAESTRO_TEMPORAL_TLS_SERVER_NAME=temporal.example.com
-maestro
+remediation-orchestrator
 ```
 
 ### Local Development Setup
