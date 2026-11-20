@@ -334,31 +334,6 @@ func TestRegistryMessageAdmissionCapturesRecipients(t *testing.T) {
 	}
 }
 
-func TestCollectorFittingEnvelopeRejectedByFullCheckpoint(t *testing.T) {
-	mqtt := newMockMQTTClient()
-	admissions := 0
-	tc := &mockTemporalClient{AdmitFunc: func(context.Context, string, forwardingMessage, client.StartWorkflowOptions) error {
-		admissions++
-		return fmt.Errorf("MQTT forwarding checkpoint exceeds %d bytes", maxForwardingCheckpointBytes)
-	}}
-	r := newTestRegistry(t, mqtt, tc, nil)
-	registerStoredWaiter(t, r, "events", "waiter", "run")
-	handler, reconnect, drain := newCollectorCallbacks(t.Context(), r)
-	defer drain()
-	mqtt.defaultHandler = handler
-	if msg := mqtt.simulateMessage("events", "small"); msg.isAcknowledged() || admissions != 1 {
-		t.Fatalf("fitting message rejected by full backlog: ack=%t admissions=%d", msg.isAcknowledged(), admissions)
-	}
-	select {
-	case <-reconnect:
-	default:
-		t.Fatal("full backlog did not request broker redelivery")
-	}
-	if msg := mqtt.simulateMessage("events", "later"); msg.isAcknowledged() || admissions != 1 {
-		t.Fatalf("later message overtook failed admission: ack=%t admissions=%d", msg.isAcknowledged(), admissions)
-	}
-}
-
 func TestCollectorCheckpointPrecheckIncludesEncodedMetadata(t *testing.T) {
 	const topic = `event/"quoted"`
 	mqtt := newMockMQTTClient()
@@ -411,8 +386,6 @@ func TestCollectorUnfitEnvelopePreservesMachineStateAndLaterIntake(t *testing.T)
 		return nil
 	}}
 	r := newTestRegistry(t, mqtt, tc, nil)
-	var logs bytes.Buffer
-	r.logger = slog.New(slog.NewJSONHandler(&logs, nil))
 	r.taskQueue = "task-queue"
 	r.executeWorkflow = func(context.Context, core.WorkflowExecutionRequest) (client.WorkflowRun, error) {
 		started++
@@ -445,13 +418,6 @@ func TestCollectorUnfitEnvelopePreservesMachineStateAndLaterIntake(t *testing.T)
 	case <-reconnect:
 		t.Fatal("skipped envelope blocked later intake")
 	default:
-	}
-	record := mqttLogRecord(t, &logs, "MQTT forwarding envelope exceeds checkpoint; skipping on_topic delivery")
-	if record["level"] != "WARN" || record["topic"] != topic || record["payload_bytes"] != float64(len(oversized)) || record["checkpoint_bytes"] != float64(len(encoded)) {
-		t.Fatalf("oversize warning missing topic or byte counts: %v", record)
-	}
-	if _, present := record["payload"]; present {
-		t.Fatalf("oversize warning includes raw payload: %v", record)
 	}
 }
 

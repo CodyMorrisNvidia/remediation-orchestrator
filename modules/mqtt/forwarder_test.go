@@ -328,6 +328,15 @@ func TestForwarderUpdateAdmissionBoundsFanoutAndRollover(t *testing.T) {
 		t.Fatal("skipped envelope requested broker redelivery")
 	default:
 	}
+	// Bypass the collector precheck to verify a rejected Update returns an
+	// admission error from the real Temporal server.
+	err = registry.acceptForwarding(ctx, forwardingMessage{
+		Topic: "topic", Payload: strings.Repeat("x", maxForwardingCheckpointBytes),
+		Recipients: []forwardingRecipient{{WorkflowID: recipient.GetID(), RunID: recipient.GetRunID(), SignalName: signalIDs[0].String()}},
+	})
+	if err == nil || !strings.Contains(err.Error(), "checkpoint exceeds") {
+		t.Fatalf("oversized Update admission error = %v, want checkpoint rejection", err)
+	}
 	accepted := mqttClient.simulateMessage("topic", strings.Repeat("p", 380*1024))
 	if !accepted.isAcknowledged() {
 		t.Fatal("broker did not acknowledge completed update admission")
