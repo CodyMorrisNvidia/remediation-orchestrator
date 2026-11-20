@@ -335,6 +335,49 @@ func TestCollectorPartialInitialReconcileHeartbeatsHints(t *testing.T) {
 	if got.BrokerURL != address || got.ClientID != "maestro-mqtt" || !slices.Equal(got.Topics, []string{"a/old", "b/healthy", "z/failing"}) {
 		t.Fatalf("checkpoint after partial initial reconcile = %+v", got)
 	}
+
+	run := func(store *mockSignalstoreClient, previous collectorState) collectorState {
+		t.Helper()
+		module := &Module{runtime: newRuntime(&ModuleConfig{BrokerURL: address}, store, slogt.New(t)), consumerHealthChecks: counter}
+		attempt := (&testsuite.WorkflowTestSuite{}).NewTestActivityEnvironment()
+		attempt.SetTestTimeout(15 * time.Second)
+		attempt.SetWorkerOptions(sdkworker.Options{BackgroundActivityContext: temporalutil.WithClient(context.Background(), tc)})
+		attempt.RegisterActivity(module.collectActivity)
+		attempt.SetHeartbeatDetails(previous)
+		var states []collectorState
+		attempt.SetOnActivityHeartbeatListener(func(_ *activity.Info, details converter.EncodedValues) {
+			var state collectorState
+			if err := details.Get(&state); err != nil {
+				t.Error(err)
+			}
+			states = append(states, state)
+		})
+		if _, err := attempt.ExecuteActivity(module.collectActivity, collectorState{}); err == nil || len(states) == 0 {
+			t.Fatalf("failed reconciliation: error=%v checkpoints=%v", err, states)
+		}
+		return states[len(states)-1]
+	}
+
+	changedSession := run(sc, collectorState{BrokerURL: "tcp://old-broker:1883", ClientID: "old-client", Topics: []string{"old/only"}})
+	if changedSession.BrokerURL != address || changedSession.ClientID != "maestro-mqtt" || !slices.Equal(changedSession.Topics, []string{"a/old", "b/healthy", "z/failing"}) {
+		t.Fatalf("changed-session partial checkpoint = %+v", changedSession)
+	}
+
+	var reads atomic.Int32
+	periodicStore := &mockSignalstoreClient{}
+	first := signalstore.Signal{ID: uuid.New(), WorkflowID: "workflow", RunID: "run", Metadata: map[string]any{"topic": "a/old"}}
+	newHealthy := signalstore.Signal{ID: uuid.New(), WorkflowID: "workflow", RunID: "run", Metadata: map[string]any{"topic": "b/healthy"}}
+	newUncertain := signalstore.Signal{ID: uuid.New(), WorkflowID: "workflow", RunID: "run", Metadata: map[string]any{"topic": "z/failing"}}
+	periodicStore.onGet = func(context.Context) {
+		periodicStore.signals = []signalstore.Signal{first}
+		if reads.Add(1) > 1 {
+			periodicStore.signals = append(periodicStore.signals, newHealthy, newUncertain)
+		}
+	}
+	periodic := run(periodicStore, collectorState{BrokerURL: address, ClientID: "maestro-mqtt", Topics: []string{"a/old"}})
+	if reads.Load() < 2 || periodic.BrokerURL != address || periodic.ClientID != "maestro-mqtt" || !slices.Equal(periodic.Topics, []string{"a/old", "b/healthy", "z/failing"}) {
+		t.Fatalf("periodic partial checkpoint = %+v after %d reads", periodic, reads.Load())
+	}
 }
 
 func TestCollectorActivityPreservesCheckpointBeforeSessionReconcile(t *testing.T) {

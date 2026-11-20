@@ -380,6 +380,9 @@ func (r *topicRegistry) unsubscribe(ctx context.Context, topic string) error {
 }
 
 func mqttTopicMatch(pattern, topic string) bool {
+	if strings.HasPrefix(topic, "$") && (strings.HasPrefix(pattern, "#") || strings.HasPrefix(pattern, "+")) {
+		return false
+	}
 	patternParts := strings.Split(pattern, "/")
 	topicParts := strings.Split(topic, "/")
 

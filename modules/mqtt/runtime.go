@@ -60,7 +60,9 @@ func (r *Runtime) collect(ctx context.Context, previous collectorState) (collect
 		return previous
 	}
 	stopHeartbeat := make(chan struct{})
+	heartbeatDone := make(chan struct{})
 	go func() {
+		defer close(heartbeatDone)
 		ticker := time.NewTicker(time.Second)
 		defer ticker.Stop()
 		for {
@@ -74,7 +76,11 @@ func (r *Runtime) collect(ctx context.Context, previous collectorState) (collect
 			}
 		}
 	}()
-	defer close(stopHeartbeat)
+	defer func() {
+		close(stopHeartbeat)
+		<-heartbeatDone
+		activity.RecordHeartbeat(ctx, checkpointState())
+	}()
 	registry, err := newTopicRegistry(nil, tc, r.sc, r.logger)
 	if err != nil {
 		return collectorState{}, err
@@ -109,17 +115,11 @@ func (r *Runtime) collect(ctx context.Context, previous collectorState) (collect
 	if sameSession {
 		previousTopics = previous.Topics
 	}
-	if err := registry.reconcileBrokerSession(ctx, previousTopics, sessionPresent); err != nil {
-		// Do not replace an old session's checkpoint with a failed attempt on
-		// a different session. For the same session, include partial SUBSCRIBE
-		// hints as well as the filters carried into this attempt.
-		if sameSession || (previous.BrokerURL == "" && previous.ClientID == "") {
-			connected.Store(registry)
-			activity.RecordHeartbeat(ctx, checkpointState())
-		}
+	err = registry.reconcileBrokerSession(ctx, previousTopics, sessionPresent)
+	connected.Store(registry)
+	if err != nil {
 		return collectorState{}, err
 	}
-	connected.Store(registry)
 	ticker := time.NewTicker(discoveryInterval)
 	defer ticker.Stop()
 	for {

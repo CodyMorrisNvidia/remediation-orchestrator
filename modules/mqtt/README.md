@@ -179,8 +179,9 @@ waiter changes do not alter an accepted delivery. It signals the captured runs
 in order; Temporal retries transient transport failures before a signal
 resolves. Missing or rejected recipients are logged and skipped. A waiter whose
 workflow ended without signalstore cleanup is captured and skipped on every
-matching message until a later collector start removes its stale row. Accepted
-work survives removal of MQTT from the tenant config, but requires a worker to
+matching message. A later collector start attempts to remove the stale row; a
+failed cleanup leaves it in place. Accepted work survives removal of MQTT from
+the tenant config, but requires a worker to
 continue. As its history grows, the forwarder carries unfinished work into new
 runs.
 
@@ -188,13 +189,16 @@ Admission needs a running forwarder worker and room in its JSON-encoded pending
 checkpoint. The 512 KiB limit includes queued messages, topics, payloads,
 recipient identities and serialization overhead. Before calling Temporal, the
 collector checks whether one captured `on_topic` message fits an empty
-checkpoint. If it cannot fit, it warns with byte counts, skips that `on_topic`
-delivery and ACKs after matching machine-state starts complete. This loses the
-skipped waiter delivery but lets later broker messages through. If the message
+checkpoint. Stale waiter rows count toward that size until cleanup succeeds.
+If the message cannot fit, the collector warns with byte counts, skips that
+`on_topic` delivery and ACKs after matching machine-state starts complete. This
+loses the skipped waiter delivery but lets later broker messages through. If the message
 fits alone but the backlog is full, admission fails, so the collector leaves
 the broker message unacknowledged and reconnects for redelivery. Other failed
 or uncertain admissions do the same; subsequent messages on that connection
-cannot pass them. An interrupted machine-state start also withholds ACK.
+cannot pass them. When a message has both waiter and machine-state subscribers,
+failed or blocked waiter admission prevents its machine-state starts on that
+attempt. An interrupted machine-state start also withholds ACK.
 
 `on_machine_state` starts do not use the forwarder. They have bounded retries
 and incident-key deduplication. An ordinary exhausted start failure is logged

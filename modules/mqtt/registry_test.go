@@ -66,6 +66,9 @@ func TestMQTTTopicMatch(t *testing.T) {
 		{"sensors/#", "other/temp", false},
 		{"#", "anything/at/all", true},
 		{"#", "single", true},
+		{"#", "$SYS/uptime", false},
+		{"+/uptime", "$SYS/uptime", false},
+		{"$SYS/#", "$SYS/uptime", true},
 		{"+/+/temp", "a/b/temp", true},
 		{"+/+/temp", "a/b/c", false},
 		{"exact", "exact", true},
@@ -464,7 +467,6 @@ func TestRegistryDeliveryIncludesWaiterCommittedAfterSubscription(t *testing.T) 
 	first, second := uuid.New(), uuid.New()
 	sc := &mockSignalstoreClient{signals: []signalstore.Signal{
 		{ID: first, WorkflowID: "first", RunID: "run", Metadata: map[string]any{"topic": "events"}},
-		{ID: second, WorkflowID: "second", RunID: "run", Metadata: map[string]any{"topic": "events"}},
 	}}
 	var admitted []forwardingMessage
 	tc := &mockTemporalClient{
@@ -481,6 +483,7 @@ func TestRegistryDeliveryIncludesWaiterCommittedAfterSubscription(t *testing.T) 
 	if err := r.reconcileBrokerSession(t.Context(), nil, true); err != nil {
 		t.Fatal(err)
 	}
+	sc.signals = append(sc.signals, signalstore.Signal{ID: second, WorkflowID: "second", RunID: "run", Metadata: map[string]any{"topic": "events"}})
 	if msg := mqtt.simulateMessage("events", "payload"); !msg.isAcknowledged() || len(admitted) != 1 ||
 		!slices.Equal(admitted[0].Recipients, []forwardingRecipient{{"first", "run", first.String()}, {"second", "run", second.String()}}) {
 		t.Fatalf("received delivery did not capture both current waiters: ack=%t admitted=%+v", msg.isAcknowledged(), admitted)
@@ -1617,18 +1620,12 @@ func TestRegistryMachineStateRefreshSubscriptionLifecycle(t *testing.T) {
 	if err := refreshTestMachineStateEntrypoints(t, r, []*scriptrt.Entrypoint{entrypoint}); err != nil {
 		t.Fatalf("refreshMachineStateEntrypoints() error = %v", err)
 	}
-	if err := r.reconcileBrokerSession(t.Context(), nil, true); err != nil {
-		t.Fatal(err)
-	}
 	if !slices.Contains(mqttClient.subscribedTopics(), NICOMachineStateTopic) {
 		t.Fatalf("subscribed topics = %v, want %q", mqttClient.subscribedTopics(), NICOMachineStateTopic)
 	}
 
 	if err := refreshTestMachineStateEntrypoints(t, r, nil); err != nil {
 		t.Fatalf("refreshMachineStateEntrypoints(nil) error = %v", err)
-	}
-	if err := r.reconcileBrokerSession(t.Context(), nil, true); err != nil {
-		t.Fatal(err)
 	}
 	if !slices.Contains(mqttClient.unsubscribedTopics(), NICOMachineStateTopic) {
 		t.Fatalf("unsubscribed topics = %v, want %q", mqttClient.unsubscribedTopics(), NICOMachineStateTopic)
