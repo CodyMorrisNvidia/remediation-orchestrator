@@ -292,7 +292,7 @@ func (*missingGrantHook) OnSubscribe(_ *broker.Client, pk packets.Packet) packet
 	return pk
 }
 
-func TestCollectorPartialInitialReconcileHeartbeatsHints(t *testing.T) {
+func TestCollectorReconciliationHeartbeatsHints(t *testing.T) {
 	address := startCollectorBroker(t, new(missingGrantHook))
 	primer := paho.NewClient(paho.NewClientOptions().AddBroker(address).SetClientID("maestro-mqtt").SetCleanSession(false).SetAutoReconnect(false))
 	if token := primer.Connect(); !token.WaitTimeout(5*time.Second) || token.Error() != nil {
@@ -311,32 +311,8 @@ func TestCollectorPartialInitialReconcileHeartbeatsHints(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	m := &Module{runtime: newRuntime(&ModuleConfig{BrokerURL: address}, sc, slogt.New(t)), consumerHealthChecks: counter}
-	env := (&testsuite.WorkflowTestSuite{}).NewTestActivityEnvironment()
-	env.SetTestTimeout(15 * time.Second)
-	env.SetWorkerOptions(sdkworker.Options{BackgroundActivityContext: temporalutil.WithClient(context.Background(), tc)})
-	env.RegisterActivity(m.collectActivity)
-	env.SetHeartbeatDetails(collectorState{BrokerURL: address, ClientID: "maestro-mqtt", Topics: []string{"a/old"}})
-	var checkpoints []collectorState
-	env.SetOnActivityHeartbeatListener(func(_ *activity.Info, details converter.EncodedValues) {
-		var state collectorState
-		if err := details.Get(&state); err != nil {
-			t.Errorf("decode checkpoint: %v", err)
-		}
-		checkpoints = append(checkpoints, state)
-	})
-	if _, err := env.ExecuteActivity(m.collectActivity, collectorState{}); err == nil {
-		t.Fatal("missing SUBACK grant did not end initial reconciliation")
-	}
-	if len(checkpoints) == 0 {
-		t.Fatal("initial reconciliation recorded no heartbeat")
-	}
-	got := checkpoints[len(checkpoints)-1]
-	if got.BrokerURL != address || got.ClientID != "maestro-mqtt" || !slices.Equal(got.Topics, []string{"a/old", "b/healthy", "z/failing"}) {
-		t.Fatalf("checkpoint after partial initial reconcile = %+v", got)
-	}
-
-	run := func(store *mockSignalstoreClient, previous collectorState) collectorState {
+	want := collectorState{BrokerURL: address, ClientID: "maestro-mqtt", Topics: []string{"a/old", "b/healthy", "z/failing"}}
+	run := func(label string, store *mockSignalstoreClient, previous collectorState) {
 		t.Helper()
 		module := &Module{runtime: newRuntime(&ModuleConfig{BrokerURL: address}, store, slogt.New(t)), consumerHealthChecks: counter}
 		attempt := (&testsuite.WorkflowTestSuite{}).NewTestActivityEnvironment()
@@ -355,13 +331,14 @@ func TestCollectorPartialInitialReconcileHeartbeatsHints(t *testing.T) {
 		if _, err := attempt.ExecuteActivity(module.collectActivity, collectorState{}); err == nil || len(states) == 0 {
 			t.Fatalf("failed reconciliation: error=%v checkpoints=%v", err, states)
 		}
-		return states[len(states)-1]
+		got := states[len(states)-1]
+		if got.BrokerURL != want.BrokerURL || got.ClientID != want.ClientID || !slices.Equal(got.Topics, want.Topics) {
+			t.Fatalf("%s partial checkpoint = %+v, want %+v", label, got, want)
+		}
 	}
 
-	changedSession := run(sc, collectorState{BrokerURL: "tcp://old-broker:1883", ClientID: "old-client", Topics: []string{"old/only"}})
-	if changedSession.BrokerURL != address || changedSession.ClientID != "maestro-mqtt" || !slices.Equal(changedSession.Topics, []string{"a/old", "b/healthy", "z/failing"}) {
-		t.Fatalf("changed-session partial checkpoint = %+v", changedSession)
-	}
+	run("initial", sc, collectorState{BrokerURL: address, ClientID: "maestro-mqtt", Topics: []string{"a/old"}})
+	run("changed session", sc, collectorState{BrokerURL: "tcp://old-broker:1883", ClientID: "old-client", Topics: []string{"old/only"}})
 
 	var reads atomic.Int32
 	periodicStore := &mockSignalstoreClient{}
@@ -374,9 +351,9 @@ func TestCollectorPartialInitialReconcileHeartbeatsHints(t *testing.T) {
 			periodicStore.signals = append(periodicStore.signals, newHealthy, newUncertain)
 		}
 	}
-	periodic := run(periodicStore, collectorState{BrokerURL: address, ClientID: "maestro-mqtt", Topics: []string{"a/old"}})
-	if reads.Load() < 2 || periodic.BrokerURL != address || periodic.ClientID != "maestro-mqtt" || !slices.Equal(periodic.Topics, []string{"a/old", "b/healthy", "z/failing"}) {
-		t.Fatalf("periodic partial checkpoint = %+v after %d reads", periodic, reads.Load())
+	run("periodic", periodicStore, collectorState{BrokerURL: address, ClientID: "maestro-mqtt", Topics: []string{"a/old"}})
+	if reads.Load() < 2 {
+		t.Fatalf("periodic reconciliation ran after only %d discovery reads", reads.Load())
 	}
 }
 

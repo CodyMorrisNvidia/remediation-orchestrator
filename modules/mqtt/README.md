@@ -194,10 +194,11 @@ If the message cannot fit, the collector warns with byte counts, skips that
 loses the skipped waiter delivery but lets later broker messages through. If
 it fits alone but the backlog is full, admission fails, so the collector
 leaves the broker message unacknowledged and reconnects for redelivery. Other
-failed or uncertain admissions do the same; subsequent messages on that connection
-cannot pass them. When a message has both waiter and machine-state subscribers,
-failed or blocked waiter admission prevents its machine-state starts on that
-attempt. An interrupted machine-state start also withholds ACK.
+failed or uncertain admissions do the same. When required waiter admission
+fails, the collector withholds ACK and blocks later messages on that tenant
+connection, including machine-state-only messages. It also skips matching
+machine-state starts for the failed message. An interrupted machine-state start
+also withholds ACK.
 
 `on_machine_state` starts do not use the forwarder. They have bounded retries
 and incident-key deduplication. An ordinary exhausted start failure is logged

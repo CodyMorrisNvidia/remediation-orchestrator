@@ -156,7 +156,8 @@ func (r *Runtime) collect(ctx context.Context, previous collectorState) (collect
 // newCollectorCallbacks keeps callback admission and reconnect decisions with
 // the activity that owns the broker connection. Lookup, admission and
 // machine-state starts are bounded. Context cancellation interrupts delivery;
-// draining a clean exit waits for in-flight work before stopping callbacks.
+// draining while the context is live waits for in-flight work before stopping
+// callbacks.
 func newCollectorCallbacks(ctx context.Context, registry *topicRegistry) (pahomqtt.MessageHandler, <-chan struct{}, func()) {
 	var callbackMu sync.Mutex
 	stopping := false
