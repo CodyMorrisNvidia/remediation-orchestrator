@@ -43,6 +43,16 @@ type forwardingRecipient struct {
 	SignalName string
 }
 
+// forwardingCheckpointSize uses the same encoded array for collector prechecks
+// and workflow admission, including the single-message array overhead.
+func forwardingCheckpointSize(pending []forwardingMessage, message forwardingMessage) (int, error) {
+	checkpoint := make([]forwardingMessage, 0, len(pending)+1)
+	checkpoint = append(checkpoint, pending...)
+	checkpoint = append(checkpoint, message)
+	encoded, err := json.Marshal(checkpoint)
+	return len(encoded), err
+}
+
 // WithTenantWorkflowExecutor scopes forwarding workflows to their tenant.
 func WithTenantWorkflowExecutor(executor *workflowexec.TenantExecutor) Option {
 	return func(m *Module) { m.runtime.tenantExecutor = executor }
@@ -75,14 +85,11 @@ func ForwardWorkflow(ctx workflow.Context, pending []forwardingMessage) error {
 			return nil
 		},
 		workflow.UpdateHandlerOptions{Validator: func(message forwardingMessage) error {
-			checkpoint := make([]forwardingMessage, 0, len(pending)+1)
-			checkpoint = append(checkpoint, pending...)
-			checkpoint = append(checkpoint, message)
-			encoded, err := json.Marshal(checkpoint)
+			size, err := forwardingCheckpointSize(pending, message)
 			if err != nil {
 				return err
 			}
-			if len(encoded) > maxForwardingCheckpointBytes {
+			if size > maxForwardingCheckpointBytes {
 				return fmt.Errorf("MQTT forwarding checkpoint exceeds %d bytes", maxForwardingCheckpointBytes)
 			}
 			return nil

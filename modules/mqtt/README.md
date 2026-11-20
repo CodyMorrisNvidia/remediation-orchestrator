@@ -186,11 +186,15 @@ runs.
 
 Admission needs a running forwarder worker and room in its JSON-encoded pending
 checkpoint. The 512 KiB limit includes queued messages, topics, payloads,
-recipient identities and serialization overhead. If admission fails or is
-uncertain, the collector leaves the broker message unacknowledged and
-reconnects; subsequent messages on that connection cannot pass it. A message
-too large to fit even an empty checkpoint cannot be admitted and can block
-tenant intake; check broker retention and the 512 KiB limit when diagnosing it.
+recipient identities and serialization overhead. Before calling Temporal, the
+collector checks whether one captured `on_topic` message fits an empty
+checkpoint. If it cannot fit, it warns with byte counts, skips that `on_topic`
+delivery and ACKs after matching machine-state starts complete. This loses the
+skipped waiter delivery but lets later broker messages through. If the message
+fits alone but the backlog is full, admission fails, so the collector leaves
+the broker message unacknowledged and reconnects for redelivery. Other failed
+or uncertain admissions do the same; subsequent messages on that connection
+cannot pass them. An interrupted machine-state start also withholds ACK.
 
 `on_machine_state` starts do not use the forwarder. They have bounded retries
 and incident-key deduplication. An ordinary exhausted start failure is logged

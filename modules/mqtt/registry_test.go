@@ -334,6 +334,127 @@ func TestRegistryMessageAdmissionCapturesRecipients(t *testing.T) {
 	}
 }
 
+func TestCollectorFittingEnvelopeRejectedByFullCheckpoint(t *testing.T) {
+	mqtt := newMockMQTTClient()
+	admissions := 0
+	tc := &mockTemporalClient{AdmitFunc: func(context.Context, string, forwardingMessage, client.StartWorkflowOptions) error {
+		admissions++
+		return fmt.Errorf("MQTT forwarding checkpoint exceeds %d bytes", maxForwardingCheckpointBytes)
+	}}
+	r := newTestRegistry(t, mqtt, tc, nil)
+	registerStoredWaiter(t, r, "events", "waiter", "run")
+	handler, reconnect, drain := newCollectorCallbacks(t.Context(), r)
+	defer drain()
+	mqtt.defaultHandler = handler
+	if msg := mqtt.simulateMessage("events", "small"); msg.isAcknowledged() || admissions != 1 {
+		t.Fatalf("fitting message rejected by full backlog: ack=%t admissions=%d", msg.isAcknowledged(), admissions)
+	}
+	select {
+	case <-reconnect:
+	default:
+		t.Fatal("full backlog did not request broker redelivery")
+	}
+	if msg := mqtt.simulateMessage("events", "later"); msg.isAcknowledged() || admissions != 1 {
+		t.Fatalf("later message overtook failed admission: ack=%t admissions=%d", msg.isAcknowledged(), admissions)
+	}
+}
+
+func TestCollectorCheckpointPrecheckIncludesEncodedMetadata(t *testing.T) {
+	const topic = `event/"quoted"`
+	mqtt := newMockMQTTClient()
+	admitted := 0
+	tc := &mockTemporalClient{AdmitFunc: func(context.Context, string, forwardingMessage, client.StartWorkflowOptions) error {
+		admitted++
+		return nil
+	}}
+	r := newTestRegistry(t, mqtt, tc, nil)
+	var logs bytes.Buffer
+	r.logger = slog.New(slog.NewJSONHandler(&logs, nil))
+	id := registerStoredWaiter(t, r, topic, strings.Repeat("w", 128), "run")
+	base, err := json.Marshal([]forwardingMessage{{Topic: topic, Recipients: []forwardingRecipient{{strings.Repeat("w", 128), "run", id}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	payloadBytes := maxForwardingCheckpointBytes - len(base)
+	if payloadBytes <= 0 {
+		t.Fatalf("metadata alone exceeds checkpoint: %d bytes", len(base))
+	}
+	handler, reconnect, drain := newCollectorCallbacks(t.Context(), r)
+	defer drain()
+	mqtt.defaultHandler = handler
+	if msg := mqtt.simulateMessage(topic, strings.Repeat("a", payloadBytes)); !msg.isAcknowledged() || admitted != 1 {
+		t.Fatalf("exactly fitting checkpoint: ack=%t admissions=%d", msg.isAcknowledged(), admitted)
+	}
+	if msg := mqtt.simulateMessage(topic, strings.Repeat("a", payloadBytes+1)); !msg.isAcknowledged() || admitted != 1 {
+		t.Fatalf("individually unfit checkpoint: ack=%t admissions=%d", msg.isAcknowledged(), admitted)
+	}
+	select {
+	case <-reconnect:
+		t.Fatal("skipped envelope requested redelivery")
+	default:
+	}
+	record := mqttLogRecord(t, &logs, "MQTT forwarding envelope exceeds checkpoint; skipping on_topic delivery")
+	if record["topic"] != topic || record["checkpoint_bytes"] != float64(maxForwardingCheckpointBytes+1) || record["payload_bytes"] != float64(payloadBytes+1) || record["recipients"] != float64(1) {
+		t.Fatalf("oversize warning missing encoded size and recipient count: %v", record)
+	}
+	if _, present := record["payload"]; present {
+		t.Fatalf("oversize warning includes raw payload: %v", record)
+	}
+}
+
+func TestCollectorUnfitEnvelopePreservesMachineStateAndLaterIntake(t *testing.T) {
+	const topic = "NICO/v1/machine/host-1/state"
+	mqtt := newMockMQTTClient()
+	admitted, started := 0, 0
+	tc := &mockTemporalClient{AdmitFunc: func(context.Context, string, forwardingMessage, client.StartWorkflowOptions) error {
+		admitted++
+		return nil
+	}}
+	r := newTestRegistry(t, mqtt, tc, nil)
+	var logs bytes.Buffer
+	r.logger = slog.New(slog.NewJSONHandler(&logs, nil))
+	r.taskQueue = "task-queue"
+	r.executeWorkflow = func(context.Context, core.WorkflowExecutionRequest) (client.WorkflowRun, error) {
+		started++
+		return nil, nil
+	}
+	entrypoint := scriptrt.NewTestEntrypoint("breakfix_machine_state", EntrypointTypeOnMachineState, uuid.New(), "repair.star")
+	if err := refreshTestMachineStateEntrypoints(t, r, []*scriptrt.Entrypoint{entrypoint}); err != nil {
+		t.Fatal(err)
+	}
+	id := registerStoredWaiter(t, r, topic, "waiter", "run")
+	const event = `{"machine_id":"host-1","timestamp":"2026-09-18T10:00:00Z","managed_host_state":{"state":"failed","machine_id":"component-1","details":{"failed_at":"2026-09-18T09:59:00Z"}}}`
+	oversized := strings.TrimSuffix(event, "}") + `,"padding":"` + strings.Repeat(`\n`, 180*1024) + `"}`
+	encoded, err := json.Marshal([]forwardingMessage{{Topic: topic, Payload: oversized, Recipients: []forwardingRecipient{{"waiter", "run", id}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(oversized) >= maxForwardingCheckpointBytes || len(encoded) <= maxForwardingCheckpointBytes {
+		t.Fatalf("raw bytes=%d encoded checkpoint bytes=%d; need an unfit envelope with a fitting raw payload", len(oversized), len(encoded))
+	}
+	handler, reconnect, drain := newCollectorCallbacks(t.Context(), r)
+	defer drain()
+	mqtt.defaultHandler = handler
+	if msg := mqtt.simulateMessage(topic, oversized); !msg.isAcknowledged() || admitted != 0 || started != 1 {
+		t.Fatalf("oversized event: ack=%t admissions=%d machine-state starts=%d", msg.isAcknowledged(), admitted, started)
+	}
+	if msg := mqtt.simulateMessage(topic, event); !msg.isAcknowledged() || admitted != 1 || started != 2 {
+		t.Fatalf("later fitting event: ack=%t admissions=%d machine-state starts=%d", msg.isAcknowledged(), admitted, started)
+	}
+	select {
+	case <-reconnect:
+		t.Fatal("skipped envelope blocked later intake")
+	default:
+	}
+	record := mqttLogRecord(t, &logs, "MQTT forwarding envelope exceeds checkpoint; skipping on_topic delivery")
+	if record["level"] != "WARN" || record["topic"] != topic || record["payload_bytes"] != float64(len(oversized)) || record["checkpoint_bytes"] != float64(len(encoded)) {
+		t.Fatalf("oversize warning missing topic or byte counts: %v", record)
+	}
+	if _, present := record["payload"]; present {
+		t.Fatalf("oversize warning includes raw payload: %v", record)
+	}
+}
+
 func TestRegistryMessageWildcardMatch(t *testing.T) {
 	mqtt := newMockMQTTClient()
 	var admitted []forwardingMessage
@@ -1214,12 +1335,17 @@ func TestRegistryMachineStateDispatchAcknowledgesAfterFailedAttempts(t *testing.
 }
 
 func TestRegistryMachineStateCancellationWithholdsBrokerAck(t *testing.T) {
-	for _, withWaiter := range []bool{false, true} {
-		name := "machine-state-only"
-		if withWaiter {
-			name = "forwarding-already-admitted"
-		}
-		t.Run(name, func(t *testing.T) {
+	for _, tt := range []struct {
+		name         string
+		withWaiter   bool
+		oversize     bool
+		wantAdmitted int
+	}{
+		{name: "machine-state-only"},
+		{name: "forwarding-already-admitted", withWaiter: true, wantAdmitted: 1},
+		{name: "oversized-forwarding-skipped", withWaiter: true, oversize: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
 			activityCtx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			mqttClient := newMockMQTTClient()
@@ -1239,13 +1365,13 @@ func TestRegistryMachineStateCancellationWithholdsBrokerAck(t *testing.T) {
 				t.Fatal(err)
 			}
 			const topic = "NICO/v1/machine/host-1/state"
-			if withWaiter {
+			if tt.withWaiter {
 				registerStoredWaiter(t, r, topic, "waiter", "run")
 			}
 			handler, reconnect, drain := newCollectorCallbacks(activityCtx, r)
 			defer drain()
 			mqttClient.defaultHandler = handler
-			message := mqttClient.simulateMessage(topic, `{
+			payload := `{
 				"machine_id":"host-1",
 				"timestamp":"2026-09-18T10:00:00Z",
 				"managed_host_state":{
@@ -1253,7 +1379,11 @@ func TestRegistryMachineStateCancellationWithholdsBrokerAck(t *testing.T) {
 					"machine_id":"component-1",
 					"details":{"failed_at":"2026-09-18T09:59:00Z","source":"state-machine"}
 				}
-			}`)
+			}`
+			if tt.oversize {
+				payload = strings.TrimSuffix(payload, "}") + `,"padding":"` + strings.Repeat(`\n`, 180*1024) + `"}`
+			}
+			message := mqttClient.simulateMessage(topic, payload)
 			if message.isAcknowledged() {
 				t.Fatal("canceled collector acknowledged machine-state message")
 			}
@@ -1262,12 +1392,8 @@ func TestRegistryMachineStateCancellationWithholdsBrokerAck(t *testing.T) {
 				t.Fatal("canceled collector requested a reconnect")
 			default:
 			}
-			wantAdmitted := 0
-			if withWaiter {
-				wantAdmitted = 1
-			}
-			if admitted != wantAdmitted {
-				t.Fatalf("forwarding admissions = %d, want %d", admitted, wantAdmitted)
+			if admitted != tt.wantAdmitted {
+				t.Fatalf("forwarding admissions = %d, want %d", admitted, tt.wantAdmitted)
 			}
 		})
 	}

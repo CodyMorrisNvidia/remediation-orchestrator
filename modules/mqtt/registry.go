@@ -458,15 +458,27 @@ func (r *topicRegistry) acceptMessage(baseContext context.Context, topic string,
 	}
 	r.mu.RUnlock()
 
+	skippedOversize := false
 	if len(subs) != 0 {
-		ctx, cancel := context.WithTimeout(baseContext, forwardingAdmissionTimeout)
-		err := r.acceptForwarding(ctx, forwardingMessage{Topic: topic, Payload: payload, Recipients: subs})
-		cancel()
+		message := forwardingMessage{Topic: topic, Payload: payload, Recipients: subs}
+		size, err := forwardingCheckpointSize(nil, message)
 		if err != nil {
-			r.logger.Warn("failed to admit MQTT forwarding; leaving message unacknowledged", "topic", topic, "payload_bytes", len(body), "error", err)
+			r.logger.Warn("cannot size MQTT forwarding; leaving message unacknowledged", "topic", topic, "payload_bytes", len(body), "error", err)
 			return false
 		}
-		r.logger.Info("MQTT forwarding accepted", "topic", topic, "payload_bytes", len(body), "recipients", len(subs))
+		if size > maxForwardingCheckpointBytes {
+			r.logger.Warn("MQTT forwarding envelope exceeds checkpoint; skipping on_topic delivery", "topic", topic, "payload_bytes", len(body), "checkpoint_bytes", size, "recipients", len(subs))
+			skippedOversize = true
+		} else {
+			ctx, cancel := context.WithTimeout(baseContext, forwardingAdmissionTimeout)
+			err := r.acceptForwarding(ctx, message)
+			cancel()
+			if err != nil {
+				r.logger.Warn("failed to admit MQTT forwarding; leaving message unacknowledged", "topic", topic, "payload_bytes", len(body), "error", err)
+				return false
+			}
+			r.logger.Info("MQTT forwarding accepted", "topic", topic, "payload_bytes", len(body), "recipients", len(subs))
+		}
 	}
 
 	for _, sub := range machineStateSubs {
@@ -489,7 +501,7 @@ func (r *topicRegistry) acceptMessage(baseContext context.Context, topic string,
 		}
 	}
 
-	return true
+	return !skippedOversize || baseContext.Err() == nil
 }
 
 // startMachineStateWorkflowWithRetry gives workflow-start failures a prompt,

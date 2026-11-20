@@ -110,19 +110,25 @@ func TestForwardWorkflowMissingRunIsTerminalForOneRecipient(t *testing.T) {
 func TestForwardWorkflowRejectsOversizedCheckpointBeforeAcceptance(t *testing.T) {
 	env := (&testsuite.WorkflowTestSuite{}).NewTestWorkflowEnvironment()
 	env.RegisterWorkflow(ForwardWorkflow)
-	rejected := false
+	oversizedRejected, fullRejected := false, false
+	accepted := strings.Repeat("p", 380*1024)
 	env.RegisterDelayedCallback(func() {
 		env.UpdateWorkflow(forwarderUpdateName, "oversized", &testsuite.TestUpdateCallback{
-			OnReject:   func(err error) { rejected = strings.Contains(err.Error(), "checkpoint exceeds") },
+			OnReject:   func(err error) { oversizedRejected = strings.Contains(err.Error(), "checkpoint exceeds") },
 			OnAccept:   func() { t.Error("oversized checkpoint accepted") },
 			OnComplete: func(any, error) { t.Error("oversized checkpoint completed") },
 		}, forwardingMessage{Payload: strings.Repeat("x", maxForwardingCheckpointBytes), Recipients: []forwardingRecipient{{"id", "run", "name"}}})
-		env.UpdateWorkflowNoRejection(forwarderUpdateName, "accepted", t, forwardingMessage{Payload: "small", Recipients: []forwardingRecipient{{"id", "run", "name"}}})
+		env.UpdateWorkflowNoRejection(forwarderUpdateName, "accepted", t, forwardingMessage{Payload: accepted, Recipients: []forwardingRecipient{{"id", "run", "name"}}})
+		env.UpdateWorkflow(forwarderUpdateName, "temporarily-full", &testsuite.TestUpdateCallback{
+			OnReject:   func(err error) { fullRejected = strings.Contains(err.Error(), "checkpoint exceeds") },
+			OnAccept:   func() { t.Error("temporarily full checkpoint accepted") },
+			OnComplete: func(any, error) { t.Error("temporarily full checkpoint completed") },
+		}, forwardingMessage{Payload: strings.Repeat("q", 180*1024), Recipients: []forwardingRecipient{{"id", "run", "name"}}})
 	}, 0)
-	env.OnSignalExternalWorkflow("default-test-namespace", "id", "run", "name", "small").Return(nil).Run(func(mock.Arguments) { env.SetContinueAsNewSuggested(true) }).Once()
+	env.OnSignalExternalWorkflow("default-test-namespace", "id", "run", "name", accepted).Return(nil).Run(func(mock.Arguments) { env.SetContinueAsNewSuggested(true) }).Once()
 	env.ExecuteWorkflow(ForwardWorkflow, []forwardingMessage(nil))
-	if !rejected {
-		t.Fatal("oversized update was not rejected by the validator")
+	if !oversizedRejected || !fullRejected {
+		t.Fatalf("validator rejections: individually oversized=%t temporarily full=%t", oversizedRejected, fullRejected)
 	}
 	var continued *workflow.ContinueAsNewError
 	if err := env.GetWorkflowError(); !errors.As(err, &continued) {
@@ -312,20 +318,16 @@ func TestForwarderUpdateAdmissionBoundsFanoutAndRollover(t *testing.T) {
 	}
 	handler, reconnect, drain := newCollectorCallbacks(ctx, registry)
 	mqttClient.defaultHandler = handler
+	defer drain()
 	tooLarge := mqttClient.simulateMessage("topic", strings.Repeat("x", maxForwardingCheckpointBytes))
-	if tooLarge.isAcknowledged() {
-		t.Fatal("broker acknowledged update rejected by capacity validator")
+	if !tooLarge.isAcknowledged() {
+		t.Fatal("individually unfit envelope was not skipped and acknowledged")
 	}
 	select {
 	case <-reconnect:
+		t.Fatal("skipped envelope requested broker redelivery")
 	default:
-		t.Fatal("rejected update did not request broker redelivery")
 	}
-	drain()
-
-	acceptedHandler, _, drainAccepted := newCollectorCallbacks(ctx, registry)
-	mqttClient.defaultHandler = acceptedHandler
-	defer drainAccepted()
 	accepted := mqttClient.simulateMessage("topic", strings.Repeat("p", 380*1024))
 	if !accepted.isAcknowledged() {
 		t.Fatal("broker did not acknowledge completed update admission")
