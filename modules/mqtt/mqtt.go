@@ -27,7 +27,6 @@ const (
 	collectActivityName = "mqtt/collect"
 	collectWorkflowName = collectActivityName
 	legacyWorkflowName  = "ensure_connected"
-	discoveryInterval   = 2 * time.Second
 	cleanupVersion      = "mqtt-collector-cleanup"
 )
 

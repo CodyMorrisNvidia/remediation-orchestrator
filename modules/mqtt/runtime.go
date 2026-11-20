@@ -21,7 +21,11 @@ import (
 	"github.com/dsx-ai-factory/remediation-orchestrator/sdk/workflowexec"
 )
 
-const connectTimeout = 8 * time.Second
+const (
+	connectTimeout              = 8 * time.Second
+	disconnectQuiesceMillis     = 250
+	subscriptionRefreshInterval = 10 * time.Second
+)
 
 // Runtime carries per-build configuration and dependencies, not a broker client.
 type Runtime struct {
@@ -60,10 +64,9 @@ func (r *Runtime) collect(ctx context.Context, previous collectorState) (collect
 		return previous
 	}
 	stopHeartbeat := make(chan struct{})
-	heartbeatDone := make(chan struct{})
-	go func() {
-		defer close(heartbeatDone)
-		ticker := time.NewTicker(time.Second)
+	var heartbeat sync.WaitGroup
+	heartbeat.Go(func() {
+		ticker := time.NewTicker(collectHeartbeatInterval) // Configurable, same as discoveryInterval?
 		defer ticker.Stop()
 		for {
 			select {
@@ -75,10 +78,10 @@ func (r *Runtime) collect(ctx context.Context, previous collectorState) (collect
 				return
 			}
 		}
-	}()
+	})
 	defer func() {
 		close(stopHeartbeat)
-		<-heartbeatDone
+		heartbeat.Wait()
 		activity.RecordHeartbeat(ctx, checkpointState())
 	}()
 	registry, err := newTopicRegistry(nil, tc, r.sc, r.logger)
@@ -107,7 +110,7 @@ func (r *Runtime) collect(ctx context.Context, previous collectorState) (collect
 	}
 	defer func() {
 		drainCallbacks()
-		mqttClient.Disconnect(250)
+		mqttClient.Disconnect(disconnectQuiesceMillis) // Configurable or named constant
 	}()
 	registry.setClient(mqttClient)
 	var previousTopics []string
@@ -120,7 +123,7 @@ func (r *Runtime) collect(ctx context.Context, previous collectorState) (collect
 	if err != nil {
 		return collectorState{}, err
 	}
-	ticker := time.NewTicker(discoveryInterval)
+	ticker := time.NewTicker(subscriptionRefreshInterval) // Configurable for
 	defer ticker.Stop()
 	for {
 		select {
@@ -250,7 +253,7 @@ func connectBroker(cfg *ModuleConfig, defaultHandler pahomqtt.MessageHandler, lo
 	}
 	connectToken, ok := token.(*pahomqtt.ConnectToken)
 	if !ok {
-		mqttClient.Disconnect(250)
+		mqttClient.Disconnect(disconnectQuiesceMillis)
 		return nil, false, fmt.Errorf("mqtt connect to %s: missing broker session status", cfg.BrokerURL)
 	}
 	return mqttClient, connectToken.SessionPresent(), nil

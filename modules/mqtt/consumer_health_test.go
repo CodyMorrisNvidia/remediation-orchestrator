@@ -42,7 +42,7 @@ func TestConsumerHealthReportsCollectionOutcomes(t *testing.T) {
 	ctx := temporalutil.WithClient(t.Context(), &mockTemporalClient{})
 	ctx = tenant.WithConfigRefChangeProbe(ctx, func(context.Context) (bool, error) { return true, nil })
 	env := (&testsuite.WorkflowTestSuite{}).NewTestActivityEnvironment()
-	env.SetTestTimeout(10 * time.Second)
+	env.SetTestTimeout(subscriptionRefreshInterval + 5*time.Second)
 	env.SetWorkerOptions(sdkworker.Options{BackgroundActivityContext: ctx})
 	env.RegisterActivity(m.collectActivity)
 	result, err := env.ExecuteActivity(m.collectActivity, collectorState{})

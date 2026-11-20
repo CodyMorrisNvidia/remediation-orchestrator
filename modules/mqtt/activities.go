@@ -15,6 +15,12 @@ import (
 	"github.com/dsx-ai-factory/remediation-orchestrator/sdk/worker"
 )
 
+const (
+	collectHeartbeatTimeout = 30 * time.Second
+	// Record more often than the heartbeat timeout; the SDK may batch sends.
+	collectHeartbeatInterval = 5 * time.Second
+)
+
 type collectorState struct {
 	BrokerURL string
 	ClientID  string
@@ -49,7 +55,7 @@ func (m *Module) registerActivities(w worker.Worker) {
 	m.collectFn = temporalutil.RegisterActivity(w, "mqtt", "collect", m.collectActivity,
 		temporalutil.Timeout{
 			StartToClose:     365 * 24 * time.Hour,
-			HeartbeatTimeout: 5 * time.Second,
+			HeartbeatTimeout: collectHeartbeatTimeout,
 		}, temporalutil.WithActivityRetryPolicy(&temporal.RetryPolicy{
 			InitialInterval:    time.Second,
 			BackoffCoefficient: 2,

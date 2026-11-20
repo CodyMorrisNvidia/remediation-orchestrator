@@ -1664,3 +1664,31 @@ func TestMachineStateSustainedTrafficKeepsBoundedIncidentDispatch(t *testing.T) 
 		t.Fatalf("incident executions=%d; want 1000 deduplicated, individually guarded workflows", len(started))
 	}
 }
+
+func TestReviewRejectedInvalidFilterDoesNotReceiveThroughHealthySubscription(t *testing.T) {
+    mqtt := newMockMQTTClient()
+    mqtt.subscribeErrors = map[string]error{
+        "a/#/b": pahomqtt.ErrInvalidTopicMultilevel,
+    }
+    var admitted []forwardingMessage  
+    tc := &mockTemporalClient{AdmitFunc: func(_ context.Context, _ string, message forwardingMessage, _ client.StartWorkflowOptions) error {
+        admitted = append(admitted, message)
+        return nil
+    }}  
+    r := newTestRegistry(t, mqtt, tc, nil)
+    healthy := registerStoredWaiter(t, r, "a/#", "healthy", "run")
+    registerStoredWaiter(t, r, "a/#/b", "invalid", "run")
+    if got := mqtt.subscribedTopics(); !slices.Equal(got, []string{"a/#"}) {
+        t.Fatalf("broker subscriptions = %v, want only a/#", got)
+    }
+
+    msg := mqtt.simulateMessage("a/anything", "payload")
+    if !msg.isAcknowledged() || len(admitted) != 1 {
+        t.Fatalf("ACK=%t, admitted=%+v", msg.isAcknowledged(), admitted)
+    }
+
+    want := []forwardingRecipient{{"healthy", "run", healthy}}
+    if !slices.Equal(admitted[0].Recipients, want) {
+        t.Fatalf("recipients = %+v, want only healthy waiter %+v", admitted[0].Recipients, want)
+    }
+}

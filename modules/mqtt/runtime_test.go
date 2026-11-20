@@ -137,7 +137,7 @@ func TestCollectorActivityBrokerAdmissionAndRedelivery(t *testing.T) {
 		ctx = tenant.WithConfigRefChangeProbe(ctx, func(context.Context) (bool, error) { return changeConfig.Load(), nil })
 		var suite testsuite.WorkflowTestSuite
 		env := suite.NewTestActivityEnvironment()
-		env.SetTestTimeout(12 * time.Second)
+		env.SetTestTimeout(subscriptionRefreshInterval + 5*time.Second)
 		env.SetWorkerOptions(sdkworker.Options{BackgroundActivityContext: ctx})
 		env.RegisterActivity(m.collectActivity)
 		done := make(chan outcome, 1)
@@ -203,7 +203,7 @@ func TestCollectorActivityBrokerAdmissionAndRedelivery(t *testing.T) {
 		select {
 		case result := <-done:
 			return result
-		case <-time.After(12 * time.Second):
+		case <-time.After(subscriptionRefreshInterval + 5*time.Second):
 			t.Fatal("collector did not return")
 			return outcome{}
 		}
@@ -316,7 +316,7 @@ func TestCollectorReconciliationHeartbeatsHints(t *testing.T) {
 		t.Helper()
 		module := &Module{runtime: newRuntime(&ModuleConfig{BrokerURL: address}, store, slogt.New(t)), consumerHealthChecks: counter}
 		attempt := (&testsuite.WorkflowTestSuite{}).NewTestActivityEnvironment()
-		attempt.SetTestTimeout(15 * time.Second)
+		attempt.SetTestTimeout(subscriptionRefreshInterval + subscribeTimeout + 5*time.Second)
 		attempt.SetWorkerOptions(sdkworker.Options{BackgroundActivityContext: temporalutil.WithClient(context.Background(), tc)})
 		attempt.RegisterActivity(module.collectActivity)
 		attempt.SetHeartbeatDetails(previous)
@@ -384,6 +384,7 @@ func TestCollectorActivityPreservesCheckpointBeforeSessionReconcile(t *testing.T
 			m := &Module{runtime: newRuntime(&ModuleConfig{BrokerURL: "tcp://test:1883"}, sc, slogt.New(t)), consumerHealthChecks: counter}
 			var suite testsuite.WorkflowTestSuite
 			env := suite.NewTestActivityEnvironment()
+			env.SetTestTimeout(collectHeartbeatInterval + 5*time.Second)
 			env.SetWorkerOptions(sdkworker.Options{BackgroundActivityContext: temporalutil.WithClient(context.Background(), &mockTemporalClient{})})
 			env.RegisterActivity(m.collectActivity)
 			env.SetHeartbeatDetails(tc.previous)

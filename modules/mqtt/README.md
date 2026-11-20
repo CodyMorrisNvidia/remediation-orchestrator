@@ -40,7 +40,7 @@ payload = patterns.select("mqtt single", {
 
 `p.value` is the received payload string. The topic can be an MQTT filter,
 including `+` and `#` wildcards. Consuming this source registers a waiter;
-the collector subscribes on a later discovery pass, nominally every two
+the collector subscribes on a later discovery pass, nominally every ten
 seconds. Messages before that subscription may be missed. This wait does not
 fail immediately when the broker is unavailable or rejects a filter. Invalid
 filters are logged and skipped without stopping healthy subscriptions; use a
@@ -166,7 +166,7 @@ the payload.
 
 ### Receiving messages
 
-A new filter joins on the next discovery pass, nominally every two seconds;
+A new filter joins on the next discovery pass, nominally every ten seconds;
 messages published before that subscription exists may be missed. On an already
 subscribed filter, a waiter added since discovery can receive the next message.
 Every received message reads signalstore, including messages for machine-state
@@ -214,8 +214,10 @@ delivery has no ACK to withhold or this recovery, even when QoS 1 was requested.
 The collector subscribes wanted filters on every connection, even when resuming
 a session; rejected filters are retried without stopping healthy ones. A
 filter whose SUBACK was lost remains a cleanup hint in the activity checkpoint,
-so the next connection can remove it if no waiter remains. Heartbeats are
-best-effort and cannot guarantee cleanup after an abrupt crash. Retained
+so the next connection can remove it if no waiter remains. The collector records
+subscription hints every five seconds with a thirty-second activity heartbeat
+timeout; the Temporal SDK may batch sends. Heartbeats are best-effort and cannot
+guarantee cleanup after an abrupt crash. Retained
 messages may replay on each reconnect. Publisher retries, uncertain admission
 or interruption after admission but before ACK can duplicate an accepted
 message; the forwarder does not deduplicate it. Activating a different tenant
