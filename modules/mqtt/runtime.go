@@ -18,6 +18,7 @@ import (
 	"github.com/dsx-ai-factory/remediation-orchestrator/sdk/ssaauth"
 	"github.com/dsx-ai-factory/remediation-orchestrator/sdk/temporalutil"
 	"github.com/dsx-ai-factory/remediation-orchestrator/sdk/tenant"
+	"github.com/dsx-ai-factory/remediation-orchestrator/sdk/workflowexec"
 )
 
 const connectTimeout = 8 * time.Second
@@ -30,6 +31,7 @@ type Runtime struct {
 
 	machineStateEntrypoints machineStateEntrypointProvider
 	executeWorkflow         executeWorkflowFunc
+	tenantExecutor          *workflowexec.TenantExecutor
 }
 
 func newRuntime(cfg *ModuleConfig, sc signalstore.Client, logger *slog.Logger) *Runtime {
@@ -79,6 +81,7 @@ func (r *Runtime) collect(ctx context.Context, previous collectorState) (collect
 	}
 	registry.taskQueue = activity.GetInfo(ctx).TaskQueue
 	registry.executeWorkflow = r.executeWorkflow
+	registry.tenantExecutor = r.tenantExecutor
 	refresh := func() error {
 		if refreshErr := registry.rebuildFromStore(ctx); refreshErr != nil {
 			return refreshErr

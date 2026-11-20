@@ -31,7 +31,23 @@ import (
 	"github.com/dsx-ai-factory/remediation-orchestrator/sdk/scriptrt"
 	"github.com/dsx-ai-factory/remediation-orchestrator/sdk/signalstore"
 	"github.com/dsx-ai-factory/remediation-orchestrator/sdk/tenantcontext"
+	"github.com/dsx-ai-factory/remediation-orchestrator/sdk/workflowexec"
 )
+
+func registerStoredWaiter(t *testing.T, r *topicRegistry, topic, workflowID, runID string) string {
+	t.Helper()
+	id := uuid.New()
+	store := r.sc.(*mockSignalstoreClient)
+	store.signals = append(store.signals, signalstore.Signal{
+		ID: id, Kind: signalKind, WorkflowID: workflowID, RunID: runID,
+		Metadata: map[string]any{"topic": topic},
+	})
+	r.register(topic, workflowID, runID, id.String())
+	if err := r.reconcileBrokerSession(t.Context(), nil, true); err != nil {
+		t.Fatal(err)
+	}
+	return id.String()
+}
 
 func TestMQTTTopicMatch(t *testing.T) {
 	tests := []struct {
@@ -79,34 +95,13 @@ func newTestRegistry(t *testing.T, mqttClient *mockMQTTClient, tc *mockTemporalC
 	if err != nil {
 		t.Fatalf("newTopicRegistry() error = %v", err)
 	}
+	r.tenantExecutor = workflowexec.NewTenantExecutor(workflowexec.ModeSingle)
 	if mqttClient != nil {
 		handler, _, drain := newCollectorCallbacks(t.Context(), r)
 		mqttClient.defaultHandler = handler
 		t.Cleanup(drain)
 	}
 	return r
-}
-
-func registerTestSubscription(t *testing.T, r *topicRegistry, topic, workflowID, runID, signalName string) string {
-	t.Helper()
-	if sc, ok := r.sc.(*mockSignalstoreClient); ok {
-		id, err := uuid.Parse(signalName)
-		if err != nil {
-			id = uuid.New()
-			signalName = id.String()
-		}
-		if !slices.ContainsFunc(sc.signals, func(sig signalstore.Signal) bool { return sig.ID == id }) {
-			sc.signals = append(sc.signals, signalstore.Signal{
-				ID: id, Kind: signalKind, WorkflowID: workflowID, RunID: runID,
-				Metadata: map[string]any{"topic": topic},
-			})
-		}
-	}
-	r.register(topic, workflowID, runID, signalName)
-	if err := r.reconcileBrokerSession(t.Context(), nil, true); err != nil {
-		t.Fatal(err)
-	}
-	return signalName
 }
 
 func refreshTestMachineStateEntrypoints(t *testing.T, r *topicRegistry, entrypoints []*scriptrt.Entrypoint) error {
@@ -137,7 +132,7 @@ func TestRegistryRegisterNilClient(t *testing.T) {
 		t.Fatalf("newTopicRegistry() error = %v", registryErr)
 	}
 
-	registerTestSubscription(t, r, "/test/topic", "wf-1", "run-1", "sig-1")
+	r.register("/test/topic", "wf-1", "run-1", "sig-1")
 
 	if got := r.subscriberCount("/test/topic"); got != 1 {
 		t.Errorf("expected 1 subscriber in subs map, got %d", got)
@@ -165,7 +160,7 @@ func TestRegistryReconcileSubscribeFails(t *testing.T) {
 
 	r.register("/test/topic", "wf-1", "run-1", "sig-1")
 	if err := r.reconcileBrokerSession(t.Context(), nil, true); err == nil {
-		t.Fatal("expected error from Subscribe during reconciliation")
+		t.Fatal("expected Subscribe error from reconciliation")
 	}
 	if r.subscriberCount("/test/topic") != 1 {
 		t.Error("failed broker subscription must retain the waiter for retry")
@@ -315,167 +310,65 @@ func TestPartialInitialReconcileRetainsOldAndUncertainFilters(t *testing.T) {
 	}
 }
 
-func TestRegistryMessageFanOut(t *testing.T) {
+func TestRegistryMessageAdmissionCapturesRecipients(t *testing.T) {
 	mqtt := newMockMQTTClient()
-	var signaled []string
-	tc := &mockTemporalClient{
-		SignalWorkflowFunc: func(_ context.Context, workflowID, _, signalName string, _ interface{}) error {
-			signaled = append(signaled, workflowID+":"+signalName)
-			return nil
-		},
-	}
+	var admitted []forwardingMessage
+	tc := &mockTemporalClient{AdmitFunc: func(_ context.Context, _ string, message forwardingMessage, _ client.StartWorkflowOptions) error {
+		admitted = append(admitted, message)
+		return nil
+	}}
 	r := newTestRegistry(t, mqtt, tc, nil)
 
-	registerTestSubscription(t, r, "/test/topic", "wf-1", "run-1", "sig-1")
-	registerTestSubscription(t, r, "/test/topic", "wf-2", "run-2", "sig-2")
-	if err := r.reconcileBrokerSession(t.Context(), nil, true); err != nil {
-		t.Fatal(err)
-	}
+	first := registerStoredWaiter(t, r, "/test/topic", "wf-1", "run-1")
+	second := registerStoredWaiter(t, r, "/test/topic", "wf-2", "run-2")
 	if mqtt.subscriptions["/test/topic"] != nil {
 		t.Fatal("expected /test/topic callback to use default handler")
 	}
 
-	mqtt.simulateMessage("/test/topic", "hello")
-
-	if len(signaled) != 2 {
-		t.Fatalf("expected 2 signals, got %d: %v", len(signaled), signaled)
+	msg := mqtt.simulateMessage("/test/topic", "hello")
+	if !msg.isAcknowledged() || len(admitted) != 1 || admitted[0].Topic != "/test/topic" || admitted[0].Payload != "hello" ||
+		len(admitted[0].Recipients) != 2 ||
+		!slices.Contains(admitted[0].Recipients, forwardingRecipient{"wf-1", "run-1", first}) ||
+		!slices.Contains(admitted[0].Recipients, forwardingRecipient{"wf-2", "run-2", second}) {
+		t.Fatalf("broker ACK=%t, admitted envelopes=%+v", msg.isAcknowledged(), admitted)
 	}
 }
 
 func TestRegistryMessageWildcardMatch(t *testing.T) {
 	mqtt := newMockMQTTClient()
-	var signaled []string
-	tc := &mockTemporalClient{
-		SignalWorkflowFunc: func(_ context.Context, workflowID, _, signalName string, _ interface{}) error {
-			signaled = append(signaled, workflowID)
-			return nil
-		},
-	}
+	var admitted []forwardingMessage
+	tc := &mockTemporalClient{AdmitFunc: func(_ context.Context, _ string, message forwardingMessage, _ client.StartWorkflowOptions) error {
+		admitted = append(admitted, message)
+		return nil
+	}}
 	r := newTestRegistry(t, mqtt, tc, nil)
 
-	registerTestSubscription(t, r, "sensors/+/temp", "wf-1", "run-1", "sig-1")
+	id := registerStoredWaiter(t, r, "sensors/+/temp", "wf-1", "run-1")
 
 	mqtt.simulateMessage("sensors/room1/temp", "25.5")
-
-	if len(signaled) != 1 || signaled[0] != "wf-1" {
-		t.Fatalf("expected signal to wf-1, got %v", signaled)
+	if len(admitted) != 1 || admitted[0].Payload != "25.5" || !slices.Equal(admitted[0].Recipients, []forwardingRecipient{{"wf-1", "run-1", id}}) {
+		t.Fatalf("wildcard recipient snapshot = %+v", admitted)
 	}
 }
 
 func TestRegistryOverlappingWildcardsDeliverOncePerSubscriber(t *testing.T) {
 	mqtt := newMockMQTTClient()
-	var signaled []string
-	tc := &mockTemporalClient{
-		SignalWorkflowFunc: func(_ context.Context, workflowID, _, signalName string, _ interface{}) error {
-			signaled = append(signaled, workflowID+":"+signalName)
-			return nil
-		},
-	}
+	var admitted []forwardingMessage
+	tc := &mockTemporalClient{AdmitFunc: func(_ context.Context, _ string, message forwardingMessage, _ client.StartWorkflowOptions) error {
+		admitted = append(admitted, message)
+		return nil
+	}}
 	r := newTestRegistry(t, mqtt, tc, nil)
 
-	first := registerTestSubscription(t, r, "sensors/#", "wf-1", "run-1", "sig-1")
-	second := registerTestSubscription(t, r, "sensors/+/temp", "wf-2", "run-2", "sig-2")
+	first := registerStoredWaiter(t, r, "sensors/#", "wf-1", "run-1")
+	second := registerStoredWaiter(t, r, "sensors/+/temp", "wf-2", "run-2")
 
 	mqtt.simulateMessage("sensors/room1/temp", "25.5")
 
-	if len(signaled) != 2 {
-		t.Fatalf("expected 2 signals, got %d: %v", len(signaled), signaled)
-	}
-	if !slices.Contains(signaled, "wf-1:"+first) {
-		t.Fatalf("expected sensors/# subscriber to be signaled, got %v", signaled)
-	}
-	if !slices.Contains(signaled, "wf-2:"+second) {
-		t.Fatalf("expected sensors/+/temp subscriber to be signaled, got %v", signaled)
-	}
-}
-
-func TestRegistryDeadSubscriberCleanup(t *testing.T) {
-	mqtt := newMockMQTTClient()
-	signalID := uuid.New()
-	sc := &mockSignalstoreClient{signals: []signalstore.Signal{{ID: signalID, WorkflowID: "wf-1", RunID: "run-1", Metadata: map[string]any{"topic": "/test/topic"}}}}
-	tc := &mockTemporalClient{
-		SignalWorkflowFunc: func(context.Context, string, string, string, interface{}) error {
-			return &serviceerror.NotFound{}
-		},
-	}
-	r := newTestRegistry(t, mqtt, tc, sc)
-
-	registerTestSubscription(t, r, "/test/topic", "wf-1", "run-1", signalID.String())
-	mqtt.simulateMessage("/test/topic", "hello")
-
-	if len(sc.removed) != 1 || sc.removed[0] != signalID.String() || len(sc.signals) != 0 {
-		t.Fatalf("expected signalstore row removed for %s, attempts=%v rows=%v", signalID, sc.removed, sc.signals)
-	}
-	if r.subscriberCount("/test/topic") != 1 {
-		t.Fatal("interest must remain until discovery sees the removed row")
-	}
-	if err := r.rebuildFromStore(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	if err := r.reconcileBrokerSession(t.Context(), nil, true); err != nil {
-		t.Fatal(err)
-	}
-	if r.subscriberCount("/test/topic") != 0 || !slices.Contains(mqtt.unsubscribedTopics(), "/test/topic") {
-		t.Fatal("discovery did not prune the removed waiter and broker interest")
-	}
-}
-
-func TestRegistryDeadSubscriberRemovalRetriesOnNextDelivery(t *testing.T) {
-	mqtt := newMockMQTTClient()
-	sc := &mockSignalstoreClient{removeErr: errors.New("store unavailable")}
-	tc := &mockTemporalClient{SignalWorkflowFunc: func(context.Context, string, string, string, interface{}) error {
-		return &serviceerror.NotFound{}
-	}}
-	r := newTestRegistry(t, mqtt, tc, sc)
-	id := registerTestSubscription(t, r, "events", "workflow", "run", uuid.NewString())
-
-	for range 2 {
-		if msg := mqtt.simulateMessage("events", "payload"); !msg.isAcknowledged() {
-			t.Fatal("completed handoff attempts must acknowledge")
-		}
-	}
-	if !slices.Equal(sc.removed, []string{id, id}) || len(sc.signals) != 1 || r.subscriberCount("events") != 1 {
-		t.Fatalf("failed removals changed waiter lifetime: attempts=%v rows=%v interest=%d", sc.removed, sc.signals, r.subscriberCount("events"))
-	}
-
-	sc.removeErr = nil
-	if msg := mqtt.simulateMessage("events", "payload"); !msg.isAcknowledged() {
-		t.Fatal("completed cleanup must acknowledge")
-	}
-	if len(sc.signals) != 0 {
-		t.Fatal("successful removal did not delete the signalstore row")
-	}
-	if err := r.rebuildFromStore(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	if r.subscriberCount("events") != 0 {
-		t.Fatal("discovery retained an absent waiter")
-	}
-}
-
-func TestRegistryTransientErrorKeepsSubscriber(t *testing.T) {
-	mqtt := newMockMQTTClient()
-	signalID := uuid.New()
-	sc := &mockSignalstoreClient{signals: []signalstore.Signal{{ID: signalID, WorkflowID: "wf-1", RunID: "run-1", Metadata: map[string]any{"topic": "/test/topic"}}}}
-	tc := &mockTemporalClient{
-		SignalWorkflowFunc: func(context.Context, string, string, string, interface{}) error {
-			return fmt.Errorf("temporary network error")
-		},
-	}
-	r := newTestRegistry(t, mqtt, tc, sc)
-
-	registerTestSubscription(t, r, "/test/topic", "wf-1", "run-1", signalID.String())
-	msg := mqtt.simulateMessage("/test/topic", "hello")
-	if !msg.isAcknowledged() {
-		t.Fatal("completed handoff attempts must acknowledge the MQTT message")
-	}
-
-	if r.subscriberCount("/test/topic") != 1 {
-		t.Error("transient error should not deregister subscriber")
-	}
-
-	if len(sc.removed) != 0 {
-		t.Error("transient error should not remove from signalstore")
+	if len(admitted) != 1 || len(admitted[0].Recipients) != 2 ||
+		!slices.Contains(admitted[0].Recipients, forwardingRecipient{"wf-1", "run-1", first}) ||
+		!slices.Contains(admitted[0].Recipients, forwardingRecipient{"wf-2", "run-2", second}) {
+		t.Fatalf("overlapping wildcard snapshot = %+v", admitted)
 	}
 }
 
@@ -486,10 +379,10 @@ func TestRegistryDeliveryIncludesWaiterCommittedAfterSubscription(t *testing.T) 
 		{ID: first, WorkflowID: "first", RunID: "run", Metadata: map[string]any{"topic": "events"}},
 		{ID: second, WorkflowID: "second", RunID: "run", Metadata: map[string]any{"topic": "events"}},
 	}}
-	var delivered []string
+	var admitted []forwardingMessage
 	tc := &mockTemporalClient{
-		SignalWorkflowFunc: func(_ context.Context, id, _, _ string, _ interface{}) error {
-			delivered = append(delivered, id)
+		AdmitFunc: func(_ context.Context, _ string, message forwardingMessage, _ client.StartWorkflowOptions) error {
+			admitted = append(admitted, message)
 			return nil
 		},
 		DescribeWorkflowExecutionFunc: func(context.Context, string, string) (*workflowservice.DescribeWorkflowExecutionResponse, error) {
@@ -497,9 +390,13 @@ func TestRegistryDeliveryIncludesWaiterCommittedAfterSubscription(t *testing.T) 
 		},
 	}
 	r := newTestRegistry(t, mqtt, tc, sc)
-	registerTestSubscription(t, r, "events", "first", "run", first.String())
-	if msg := mqtt.simulateMessage("events", "payload"); !msg.isAcknowledged() || !slices.Equal(delivered, []string{"first", "second"}) {
-		t.Fatalf("received delivery did not reach both current waiters: ack=%t delivered=%v", msg.isAcknowledged(), delivered)
+	r.register("events", "first", "run", first.String())
+	if err := r.reconcileBrokerSession(t.Context(), nil, true); err != nil {
+		t.Fatal(err)
+	}
+	if msg := mqtt.simulateMessage("events", "payload"); !msg.isAcknowledged() || len(admitted) != 1 ||
+		!slices.Equal(admitted[0].Recipients, []forwardingRecipient{{"first", "run", first.String()}, {"second", "run", second.String()}}) {
+		t.Fatalf("received delivery did not capture both current waiters: ack=%t admitted=%+v", msg.isAcknowledged(), admitted)
 	}
 }
 
@@ -518,23 +415,26 @@ func mqttLogRecord(t *testing.T, logs *bytes.Buffer, message string) map[string]
 	return nil
 }
 
-func TestCollectorCallbackDeliveryAndShutdown(t *testing.T) {
+func TestCollectorCallbackAdmissionAndShutdown(t *testing.T) {
 	t.Run("lookup failure", func(t *testing.T) {
 		mqtt := newMockMQTTClient()
-		var handoffs int
-		tc := &mockTemporalClient{SignalWorkflowFunc: func(context.Context, string, string, string, interface{}) error {
-			handoffs++
+		var admissions int
+		tc := &mockTemporalClient{AdmitFunc: func(context.Context, string, forwardingMessage, client.StartWorkflowOptions) error {
+			admissions++
 			return nil
 		}}
 		r := newTestRegistry(t, mqtt, tc, &mockSignalstoreClient{getErr: serviceerror.NewUnavailable("lookup failed")})
 		var logs bytes.Buffer
 		r.logger = slog.New(slog.NewJSONHandler(&logs, nil))
-		registerTestSubscription(t, r, "events", "workflow", "run", "signal")
+		r.register("events", "workflow", "run", "signal")
+		if err := r.reconcileBrokerSession(t.Context(), nil, true); err != nil {
+			t.Fatal(err)
+		}
 		handler, reconnect, drain := newCollectorCallbacks(t.Context(), r)
 		defer drain()
 		mqtt.defaultHandler = handler
-		if msg := mqtt.simulateMessage("events", "café"); msg.isAcknowledged() || handoffs != 0 {
-			t.Fatalf("failed lookup acknowledged or signaled a cached waiter: ack=%t handoffs=%d", msg.isAcknowledged(), handoffs)
+		if msg := mqtt.simulateMessage("events", "café"); msg.isAcknowledged() || admissions != 0 {
+			t.Fatalf("failed lookup acknowledged or admitted a cached waiter: ack=%t admissions=%d", msg.isAcknowledged(), admissions)
 		}
 		record := mqttLogRecord(t, &logs, "cannot resolve MQTT recipients; leaving message unacknowledged")
 		if record["topic"] != "events" || record["payload_bytes"] != float64(len("café")) || record["error"] == nil {
@@ -554,13 +454,16 @@ func TestCollectorCallbackDeliveryAndShutdown(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		mqtt := newMockMQTTClient()
 		r := newTestRegistry(t, mqtt, &mockTemporalClient{}, &mockSignalstoreClient{})
-		registerTestSubscription(t, r, "events", "workflow", "run", "signal")
+		r.register("events", "workflow", "run", "signal")
+		if err := r.reconcileBrokerSession(t.Context(), nil, true); err != nil {
+			t.Fatal(err)
+		}
 		handler, reconnect, drain := newCollectorCallbacks(ctx, r)
 		defer drain()
 		mqtt.defaultHandler = handler
 		cancel()
 		if msg := mqtt.simulateMessage("events", "payload"); msg.isAcknowledged() {
-			t.Fatal("interrupted delivery acknowledged before fanout")
+			t.Fatal("interrupted delivery acknowledged before admission")
 		}
 		select {
 		case <-reconnect:
@@ -569,96 +472,48 @@ func TestCollectorCallbackDeliveryAndShutdown(t *testing.T) {
 		}
 	})
 
-	t.Run("rejected recipient and healthy sibling", func(t *testing.T) {
+	t.Run("failed forwarding admission", func(t *testing.T) {
 		mqtt := newMockMQTTClient()
-		calls := map[string]int{}
-		tc := &mockTemporalClient{SignalWorkflowFunc: func(_ context.Context, workflowID, _, _ string, value interface{}) error {
-			if value != "café" {
-				t.Errorf("delivered payload = %v, want café", value)
-			}
-			calls[workflowID]++
-			if workflowID == "rejected" {
-				return serviceerror.NewUnavailable("handoff failed")
-			}
-			return nil
+		var admitted []forwardingMessage
+		tc := &mockTemporalClient{AdmitFunc: func(_ context.Context, _ string, message forwardingMessage, _ client.StartWorkflowOptions) error {
+			admitted = append(admitted, message)
+			return serviceerror.NewUnavailable("admission failed")
 		}}
 		r := newTestRegistry(t, mqtt, tc, nil)
-		var logs bytes.Buffer
-		r.logger = slog.New(slog.NewJSONHandler(&logs, nil))
-		signalNames := make(map[string]string)
-		for _, name := range []string{"rejected", "healthy"} {
-			signalNames[name] = registerTestSubscription(t, r, "events", name, "run", name)
+		for _, name := range []string{"first", "second"} {
+			registerStoredWaiter(t, r, "events", name, "run")
 		}
 		handler, reconnect, drain := newCollectorCallbacks(t.Context(), r)
 		defer drain()
 		mqtt.defaultHandler = handler
-		if msg := mqtt.simulateMessage("events", "café"); !msg.isAcknowledged() {
-			t.Fatal("completed fanout did not acknowledge after a rejected recipient")
+		if msg := mqtt.simulateMessage("events", "payload"); msg.isAcknowledged() {
+			t.Fatal("failed Temporal admission acknowledged broker message")
 		}
-		if calls["rejected"] != 1 || calls["healthy"] != 1 {
-			t.Fatalf("handoff attempts = %v; healthy sibling must be attempted once", calls)
-		}
-		for _, want := range []struct{ message, recipient, level string }{
-			{"failed to signal MQTT subscriber", "rejected", "WARN"},
-			{"MQTT signal delivered", "healthy", "INFO"},
-		} {
-			record := mqttLogRecord(t, &logs, want.message)
-			if record["level"] != want.level || record["topic"] != "events" || record["payload_bytes"] != float64(len("café")) || record["workflow_id"] != want.recipient || record["run_id"] != "run" || record["signal_name"] != signalNames[want.recipient] {
-				t.Fatalf("%s log missing delivery context: %v", want.recipient, record)
-			}
-			if _, present := record["payload"]; present {
-				t.Fatalf("%s log contains raw payload: %v", want.recipient, record)
-			}
+		if len(admitted) != 1 || len(admitted[0].Recipients) != 2 {
+			t.Fatalf("recipient snapshot = %+v", admitted)
 		}
 		select {
 		case <-reconnect:
-			t.Fatal("rejected recipient requested broker replay")
 		default:
+			t.Fatal("failed admission must reconnect for broker redelivery")
 		}
 	})
 
-	t.Run("interrupted handoff", func(t *testing.T) {
+	t.Run("successful admission as activity ends", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
 		mqtt := newMockMQTTClient()
-		var calls []string
-		tc := &mockTemporalClient{SignalWorkflowFunc: func(_ context.Context, workflowID, _, _ string, _ interface{}) error {
-			calls = append(calls, workflowID)
-			cancel()
-			return ctx.Err()
-		}}
-		r := newTestRegistry(t, mqtt, tc, nil)
-		for _, name := range []string{"first", "second"} {
-			registerTestSubscription(t, r, "events", name, "run", name)
-		}
-		handler, reconnect, drain := newCollectorCallbacks(ctx, r)
-		defer drain()
-		mqtt.defaultHandler = handler
-		if msg := mqtt.simulateMessage("events", "payload"); msg.isAcknowledged() || !slices.Equal(calls, []string{"first"}) {
-			t.Fatalf("interrupted fanout: ack=%t calls=%v", msg.isAcknowledged(), calls)
-		}
-		select {
-		case <-reconnect:
-			t.Fatal("canceled activity requested an extra reconnect")
-		default:
-		}
-	})
-
-	t.Run("successful handoff as activity ends", func(t *testing.T) {
-		ctx, cancel := context.WithCancel(t.Context())
-		defer cancel()
-		mqtt := newMockMQTTClient()
-		tc := &mockTemporalClient{SignalWorkflowFunc: func(context.Context, string, string, string, interface{}) error {
+		tc := &mockTemporalClient{AdmitFunc: func(context.Context, string, forwardingMessage, client.StartWorkflowOptions) error {
 			cancel()
 			return nil
 		}}
 		r := newTestRegistry(t, mqtt, tc, nil)
-		registerTestSubscription(t, r, "events", "workflow", "run", "signal")
+		registerStoredWaiter(t, r, "events", "workflow", "run")
 		handler, reconnect, drain := newCollectorCallbacks(ctx, r)
 		defer drain()
 		mqtt.defaultHandler = handler
 		if msg := mqtt.simulateMessage("events", "payload"); !msg.isAcknowledged() {
-			t.Fatal("successful handoff did not ACK when the activity ended")
+			t.Fatal("successful admission did not ACK when the activity ended")
 		}
 		select {
 		case <-reconnect:
@@ -666,6 +521,78 @@ func TestCollectorCallbackDeliveryAndShutdown(t *testing.T) {
 		default:
 		}
 	})
+}
+
+func TestRegistryAdmissionSnapshotAndBlockedConnection(t *testing.T) {
+	mqtt := newMockMQTTClient()
+	var accepted []forwardingMessage
+	tc := &mockTemporalClient{AdmitFunc: func(_ context.Context, id string, message forwardingMessage, options client.StartWorkflowOptions) error {
+		if id != "mqtt-forward" || options.TaskQueue != "test-queue" {
+			t.Errorf("forwarder start id=%q options=%+v", id, options)
+		}
+		accepted = append(accepted, message)
+		if len(accepted) == 2 {
+			return serviceerror.NewUnavailable("response lost")
+		}
+		return nil
+	}}
+	r := newTestRegistry(t, mqtt, tc, nil)
+	var logs bytes.Buffer
+	r.logger = slog.New(slog.NewJSONHandler(&logs, nil))
+	r.taskQueue = "test-queue"
+	for _, name := range []string{"first", "second"} {
+		registerStoredWaiter(t, r, "events", name, "run")
+	}
+	if msg := mqtt.simulateMessage("events", "café"); !msg.isAcknowledged() {
+		t.Fatal("accepted message not acknowledged")
+	}
+	if msg := mqtt.simulateMessage("events", "uncertain"); msg.isAcknowledged() {
+		t.Fatal("ambiguous admission must not acknowledge")
+	}
+	if msg := mqtt.simulateMessage("events", "later"); msg.isAcknowledged() {
+		t.Fatal("later message overtook failed admission")
+	}
+	if len(accepted) != 2 || accepted[0].Payload != "café" || len(accepted[0].Recipients) != 2 || accepted[0].Recipients[1].RunID != "run" {
+		t.Fatalf("accepted snapshots: %+v", accepted)
+	}
+	for _, want := range []struct {
+		message, payload string
+	}{
+		{"MQTT forwarding accepted", "café"},
+		{"failed to admit MQTT forwarding; leaving message unacknowledged", "uncertain"},
+	} {
+		record := mqttLogRecord(t, &logs, want.message)
+		if record["topic"] != "events" || record["payload_bytes"] != float64(len(want.payload)) {
+			t.Fatalf("forwarding log missing topic or byte size: %v", record)
+		}
+		if _, present := record["payload"]; present {
+			t.Fatalf("forwarding log contains raw payload: %v", record)
+		}
+	}
+}
+
+func TestForwardingAdmissionUsesTenantExecutionPolicy(t *testing.T) {
+	const tenantID = "tenant-a"
+	const tenantUUID = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+	var workflowID string
+	var memo map[string]any
+	tc := &mockTemporalClient{AdmitFunc: func(_ context.Context, id string, _ forwardingMessage, options client.StartWorkflowOptions) error {
+		workflowID, memo = id, options.Memo
+		return nil
+	}}
+	r := newTestRegistry(t, nil, tc, nil)
+	r.tenantExecutor = workflowexec.NewTenantExecutor(workflowexec.ModeMulti)
+	r.taskQueue = "tenant-queue"
+	ctx := tenantcontext.WithTenantIDInContext(tenantcontext.WithTenantUUIDInContext(t.Context(), tenantUUID), tenantID)
+	if err := r.acceptForwarding(ctx, forwardingMessage{Payload: "payload"}); err != nil {
+		t.Fatal(err)
+	}
+	if workflowID != tenantID+":"+tenantUUID+":mqtt-forward" || memo[tenantcontext.WorkflowMemoKeyTenantUUID] != tenantUUID || memo[tenantcontext.WorkflowMemoKeyTenantID] != tenantID {
+		t.Fatalf("forwarding identity = %q, memo = %+v", workflowID, memo)
+	}
+	if err := r.acceptForwarding(tenantcontext.WithTenantUUIDInContext(t.Context(), tenantUUID), forwardingMessage{}); err == nil {
+		t.Fatal("partial tenant identity must reject admission")
+	}
 }
 
 func TestRegistryRebuildFromStore(t *testing.T) {
@@ -822,10 +749,8 @@ func TestRegistryDiscoveryReusesKnownWaitersAndPrunesRemovedRows(t *testing.T) {
 }
 
 func TestRegistryRebuildFromStoreNilSignalstore(t *testing.T) {
-	r, registryErr := newTopicRegistry(nil, &mockTemporalClient{}, nil, slogt.New(t))
-	if registryErr != nil {
-		t.Fatal(registryErr)
-	}
+	r := newTestRegistry(t, newMockMQTTClient(), &mockTemporalClient{}, nil)
+	r.sc = nil
 
 	err := r.rebuildFromStore(context.Background())
 	if err == nil {
@@ -836,7 +761,7 @@ func TestRegistryRebuildFromStoreNilSignalstore(t *testing.T) {
 	}
 }
 
-func TestRegistryReconcileSubscribeFailureAfterDiscovery(t *testing.T) {
+func TestRegistryReconcileReturnsSubscribeErrorsAfterDiscovery(t *testing.T) {
 	mqttClient := newMockMQTTClient()
 	mqttClient.subscribeErr = fmt.Errorf("ACL denied")
 	sigID := uuid.New()
@@ -871,22 +796,23 @@ func TestRegistryReconcileSubscribeFailureAfterDiscovery(t *testing.T) {
 		t.Fatalf("reconcileBrokerSession error = %v, want subscribe failure", err)
 	}
 	if got := r.subscriberCount(topic); got != 1 {
-		t.Errorf("failed broker subscribe lost stored waiter: got %d", got)
+		t.Errorf("failed broker subscription lost the stored waiter: got %d", got)
 	}
 }
 
 func TestRegistryStableSignalNoChurn(t *testing.T) {
 	mqtt := newMockMQTTClient()
-	var signaled int
-	tc := &mockTemporalClient{
-		SignalWorkflowFunc: func(context.Context, string, string, string, interface{}) error {
-			signaled++
-			return nil
-		},
-	}
+	var admitted int
+	tc := &mockTemporalClient{}
 	r := newTestRegistry(t, mqtt, tc, nil)
-
-	registerTestSubscription(t, r, "/burst/topic", "wf-1", "run-1", "sig-1")
+	id := registerStoredWaiter(t, r, "/burst/topic", "wf-1", "run-1")
+	tc.AdmitFunc = func(_ context.Context, _ string, message forwardingMessage, _ client.StartWorkflowOptions) error {
+		if !slices.Equal(message.Recipients, []forwardingRecipient{{"wf-1", "run-1", id}}) {
+			t.Errorf("burst recipient snapshot = %+v", message.Recipients)
+		}
+		admitted++
+		return nil
+	}
 
 	const n = 50
 	for i := 0; i < n; i++ {
@@ -899,8 +825,8 @@ func TestRegistryStableSignalNoChurn(t *testing.T) {
 	if len(mqtt.unsubscribedTopics()) != 0 {
 		t.Errorf("expected no unsubscribes during the burst, got %v", mqtt.unsubscribedTopics())
 	}
-	if signaled != n {
-		t.Errorf("expected %d signals delivered, got %d", n, signaled)
+	if admitted != n {
+		t.Errorf("expected %d envelopes admitted, got %d", n, admitted)
 	}
 }
 
@@ -909,8 +835,8 @@ func TestRegistryFreshBrokerSessionSubscribesAll(t *testing.T) {
 	tc := &mockTemporalClient{}
 	r := newTestRegistry(t, mqttClient, tc, nil)
 
-	registerTestSubscription(t, r, "/sensors/temp", "wf-1", "run-1", "sig-1")
-	registerTestSubscription(t, r, "/devices/status", "wf-2", "run-2", "sig-2")
+	r.register("/sensors/temp", "wf-1", "run-1", "sig-1")
+	r.register("/devices/status", "wf-2", "run-2", "sig-2")
 
 	mqttClient.subscriptions = make(map[string]pahomqtt.MessageHandler)
 
@@ -941,7 +867,7 @@ func TestRegistryResumedBrokerSessionOnlyChangesInterests(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	registerTestSubscription(t, r, "/existing", "wf-1", "run", "sig-1")
+	r.register("/existing", "wf-1", "run", "sig-1")
 	mqttClient := newMockMQTTClient()
 	r.setClient(mqttClient)
 	previous := []string{"/existing", "/stale"}
@@ -951,7 +877,10 @@ func TestRegistryResumedBrokerSessionOnlyChangesInterests(t *testing.T) {
 	if !slices.Equal(mqttClient.subscribedTopics(), []string{"/existing"}) || !slices.Equal(mqttClient.unsubscribedTopics(), []string{"/stale"}) {
 		t.Fatalf("resumed session reconciliation: subscribes=%v unsubscribes=%v", mqttClient.subscribedTopics(), mqttClient.unsubscribedTopics())
 	}
-	registerTestSubscription(t, r, "/new", "wf-2", "run", "sig-2")
+	r.register("/new", "wf-2", "run", "sig-2")
+	if err := r.reconcileBrokerSession(t.Context(), nil, true); err != nil {
+		t.Fatal(err)
+	}
 	if mqttClient.subscribeCalls != 2 || !slices.Contains(mqttClient.subscribedTopics(), "/new") {
 		t.Fatalf("new interest was not subscribed: %v", mqttClient.subscribedTopics())
 	}
@@ -1303,6 +1232,66 @@ func TestRegistryMachineStateDispatchAcknowledgesAfterFailedAttempts(t *testing.
 	}
 }
 
+func TestRegistryMachineStateCancellationWithholdsBrokerAck(t *testing.T) {
+	for _, withWaiter := range []bool{false, true} {
+		name := "machine-state-only"
+		if withWaiter {
+			name = "forwarding-already-admitted"
+		}
+		t.Run(name, func(t *testing.T) {
+			activityCtx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			mqttClient := newMockMQTTClient()
+			admitted := 0
+			tc := &mockTemporalClient{AdmitFunc: func(_ context.Context, _ string, _ forwardingMessage, _ client.StartWorkflowOptions) error {
+				admitted++
+				return nil
+			}}
+			r := newTestRegistry(t, mqttClient, tc, nil)
+			r.taskQueue = "task-queue"
+			r.executeWorkflow = func(ctx context.Context, _ core.WorkflowExecutionRequest) (client.WorkflowRun, error) {
+				cancel()
+				return nil, ctx.Err()
+			}
+			entrypoint := scriptrt.NewTestEntrypoint("breakfix_machine_state", EntrypointTypeOnMachineState, uuid.New(), "repair.star")
+			if err := refreshTestMachineStateEntrypoints(t, r, []*scriptrt.Entrypoint{entrypoint}); err != nil {
+				t.Fatal(err)
+			}
+			const topic = "NICO/v1/machine/host-1/state"
+			if withWaiter {
+				registerStoredWaiter(t, r, topic, "waiter", "run")
+			}
+			handler, reconnect, drain := newCollectorCallbacks(activityCtx, r)
+			defer drain()
+			mqttClient.defaultHandler = handler
+			message := mqttClient.simulateMessage(topic, `{
+				"machine_id":"host-1",
+				"timestamp":"2026-09-18T10:00:00Z",
+				"managed_host_state":{
+					"state":"failed",
+					"machine_id":"component-1",
+					"details":{"failed_at":"2026-09-18T09:59:00Z","source":"state-machine"}
+				}
+			}`)
+			if message.isAcknowledged() {
+				t.Fatal("canceled collector acknowledged machine-state message")
+			}
+			select {
+			case <-reconnect:
+				t.Fatal("canceled collector requested a reconnect")
+			default:
+			}
+			wantAdmitted := 0
+			if withWaiter {
+				wantAdmitted = 1
+			}
+			if admitted != wantAdmitted {
+				t.Fatalf("forwarding admissions = %d, want %d", admitted, wantAdmitted)
+			}
+		})
+	}
+}
+
 func TestRegistryMachineStateRetryTreatsAlreadyExistingWorkflowAsSuccess(t *testing.T) {
 	mqttClient := newMockMQTTClient()
 	r := newTestRegistry(t, mqttClient, &mockTemporalClient{}, nil)
@@ -1555,12 +1544,18 @@ func TestRegistryMachineStateRefreshSubscriptionLifecycle(t *testing.T) {
 	if err := refreshTestMachineStateEntrypoints(t, r, []*scriptrt.Entrypoint{entrypoint}); err != nil {
 		t.Fatalf("refreshMachineStateEntrypoints() error = %v", err)
 	}
+	if err := r.reconcileBrokerSession(t.Context(), nil, true); err != nil {
+		t.Fatal(err)
+	}
 	if !slices.Contains(mqttClient.subscribedTopics(), NICOMachineStateTopic) {
 		t.Fatalf("subscribed topics = %v, want %q", mqttClient.subscribedTopics(), NICOMachineStateTopic)
 	}
 
 	if err := refreshTestMachineStateEntrypoints(t, r, nil); err != nil {
 		t.Fatalf("refreshMachineStateEntrypoints(nil) error = %v", err)
+	}
+	if err := r.reconcileBrokerSession(t.Context(), nil, true); err != nil {
+		t.Fatal(err)
 	}
 	if !slices.Contains(mqttClient.unsubscribedTopics(), NICOMachineStateTopic) {
 		t.Fatalf("unsubscribed topics = %v, want %q", mqttClient.unsubscribedTopics(), NICOMachineStateTopic)

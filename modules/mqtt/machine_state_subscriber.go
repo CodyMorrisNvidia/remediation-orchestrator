@@ -19,6 +19,7 @@ import (
 	"github.com/dsx-ai-factory/remediation-orchestrator/modules/workflows"
 	"github.com/dsx-ai-factory/remediation-orchestrator/sdk/core"
 	"github.com/dsx-ai-factory/remediation-orchestrator/sdk/scriptrt"
+	"github.com/dsx-ai-factory/remediation-orchestrator/sdk/workflowexec"
 	"github.com/dsx-ai-factory/remediation-orchestrator/third_party/starlark-go/starlark"
 )
 
@@ -66,6 +67,11 @@ type machineStateSubscription struct {
 
 // Option customizes the MQTT module.
 type Option func(*Module)
+
+// WithTenantWorkflowExecutor scopes forwarding workflows to their tenant.
+func WithTenantWorkflowExecutor(executor *workflowexec.TenantExecutor) Option {
+	return func(m *Module) { m.runtime.tenantExecutor = executor }
+}
 
 // WithMachineStateWorkflowStarter enables machine-state events to start registered workflows.
 func WithMachineStateWorkflowStarter(entrypoints machineStateEntrypointProvider, executeWorkflow executeWorkflowFunc) Option {

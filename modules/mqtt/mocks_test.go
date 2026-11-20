@@ -5,6 +5,7 @@ package mqtt
 
 import (
 	"context"
+	"fmt"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -175,15 +176,45 @@ func (m *mockMessage) isAcknowledged() bool {
 type mockTemporalClient struct {
 	client.Client
 
-	SignalWorkflowFunc            func(ctx context.Context, workflowID, runID, signalName string, arg interface{}) error
+	AdmitFunc                     func(ctx context.Context, workflowID string, message forwardingMessage, options client.StartWorkflowOptions) error
 	DescribeWorkflowExecutionFunc func(ctx context.Context, workflowID, runID string) (*workflowservice.DescribeWorkflowExecutionResponse, error)
 }
 
-func (m *mockTemporalClient) SignalWorkflow(ctx context.Context, workflowID, runID, signalName string, arg interface{}) error {
-	if m.SignalWorkflowFunc != nil {
-		return m.SignalWorkflowFunc(ctx, workflowID, runID, signalName, arg)
+type mockWithStartOperation struct {
+	options      client.StartWorkflowOptions
+	workflowType any
+}
+
+func (*mockWithStartOperation) Get(context.Context) (client.WorkflowRun, error) {
+	return nil, nil
+}
+
+func (m *mockTemporalClient) NewWithStartWorkflowOperation(options client.StartWorkflowOptions, workflowType any, _ ...any) client.WithStartWorkflowOperation {
+	return &mockWithStartOperation{options: options, workflowType: workflowType}
+}
+
+type mockUpdateHandle struct{ err error }
+
+func (*mockUpdateHandle) WorkflowID() string               { return "" }
+func (*mockUpdateHandle) RunID() string                    { return "" }
+func (*mockUpdateHandle) UpdateID() string                 { return "" }
+func (h *mockUpdateHandle) Get(context.Context, any) error { return h.err }
+
+func (m *mockTemporalClient) UpdateWithStartWorkflow(ctx context.Context, options client.UpdateWithStartWorkflowOptions) (client.WorkflowUpdateHandle, error) {
+	start := options.StartWorkflowOperation.(*mockWithStartOperation)
+	args := options.UpdateOptions.Args
+	if len(args) != 1 || options.UpdateOptions.UpdateName != forwarderUpdateName || start.workflowType != forwarderWorkflowName || options.UpdateOptions.WaitForStage != client.WorkflowUpdateStageCompleted {
+		return nil, fmt.Errorf("unexpected MQTT admission: %+v", options.UpdateOptions)
 	}
-	return nil
+	message, ok := args[0].(forwardingMessage)
+	if !ok {
+		return nil, fmt.Errorf("unexpected MQTT message: %T", args[0])
+	}
+	var err error
+	if m.AdmitFunc != nil {
+		err = m.AdmitFunc(ctx, options.UpdateOptions.WorkflowID, message, start.options)
+	}
+	return &mockUpdateHandle{err: err}, nil
 }
 
 func (m *mockTemporalClient) DescribeWorkflowExecution(ctx context.Context, workflowID, runID string) (*workflowservice.DescribeWorkflowExecutionResponse, error) {

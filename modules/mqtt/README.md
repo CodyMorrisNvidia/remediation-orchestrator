@@ -126,11 +126,12 @@ for each message:
 
 ```mermaid
 sequenceDiagram
-  accTitle: MQTT delivery to workflows waiting on on_topic
+  accTitle: MQTT delivery to waiting workflows through the forwarder
   participant A1 as Workflow A1
   participant A2 as Workflow A2
   participant S as Signalstore
   participant C as Collector activity
+  participant F as Forwarder workflow
   participant B as MQTT broker
 
   A1->>S: register sensors/temp waiter
@@ -146,14 +147,21 @@ sequenceDiagram
   B->>C: sensors/temp message
   C->>S: read waiters for this message
   S-->>C: A1 and A2
-  C->>A1: signal with payload
-  C->>A2: signal with payload
-  C->>B: ACK after recipient attempts
+  C->>F: Update: payload, A1, A2
+  F-->>C: Update completed, envelope queued
+  par broker acknowledgment
+    C->>B: ACK
+  and forwarding
+    F->>A1: signal with payload
+    F->>A2: signal with payload
+  end
 ```
 
-This shows a successful `on_topic` delivery. The broker ACK follows the
-recipient attempts, not the receiving workflow's processing. Matching
-`on_machine_state` starts also finish or exhaust their retries before ACK.
+This shows one successful `on_topic` delivery. A completed Update durably admits
+the captured payload and recipients into `mqtt/forward`. The broker ACK follows
+admission and any matching `on_machine_state` work; forwarding may happen before
+or after that ACK. Neither the ACK nor admission proves a recipient processed
+the payload.
 
 ### Receiving messages
 
@@ -161,17 +169,29 @@ A new filter joins on the next discovery pass, nominally every two seconds;
 messages published before that subscription exists may be missed. On an already
 subscribed filter, a waiter added since discovery can receive the next message.
 Every received message reads signalstore, including messages for machine-state
-subscribers. Without a matching waiter or machine-state subscription, the
-collector acknowledges and drops the message.
+subscribers. Without an `on_topic` waiter, the collector skips forwarding. If
+there is no matching machine-state subscription either, it ACKs and drops the
+message. A failed waiter lookup withholds ACK and reconnects.
 
-For each current waiter, the collector makes one Temporal signal call with a
-ten-second budget. The SDK may retry transport within that call. After a final
-signal failure, the collector logs the failure and moves on. The broker ACK
-follows all recipient attempts, even if a signal fails. A failed waiter lookup
-triggers a reconnect without ACK; interruption also withholds ACK.
-`on_machine_state` starts are separate, briefly retried and deduplicated by
-incident key. The collector logs and ACKs an ordinary exhausted start failure;
-interruption withholds ACK.
+`mqtt/forward` fixes recipients when the collector captures a message. Later
+waiter changes do not alter an accepted delivery. It signals the captured runs
+in order; Temporal retries transient transport failures before a signal resolves.
+Missing or rejected recipients are logged and skipped.
+
+Admission needs a running forwarder worker and room in its JSON-encoded pending
+checkpoint. The 512 KiB limit includes queued messages, topics, payloads,
+recipient identities and serialization overhead. If admission fails or is
+uncertain, the collector leaves the broker message unacknowledged and reconnects;
+subsequent messages on that connection cannot pass it. A message too large to
+fit even an empty checkpoint cannot be admitted and can block tenant intake;
+check broker retention and the 512 KiB limit when diagnosing it.
+
+`on_machine_state` starts do not use the forwarder. They have bounded retries
+and incident-key deduplication. An ordinary exhausted start failure is logged
+and ACKed; interruption withholds ACK even if `on_topic` work was admitted.
+Accepted `mqtt/forward` work survives removal of MQTT from the tenant config,
+but requires a worker to continue. As its history grows, the workflow carries
+unfinished work into new runs.
 
 ### Broker sessions and diagnostics
 
@@ -185,28 +205,31 @@ a session; rejected filters are retried without stopping healthy ones. A
 filter whose SUBACK was lost remains a cleanup hint in the activity checkpoint,
 so the next connection can remove it if no waiter remains. Heartbeats are
 best-effort and cannot guarantee cleanup after an abrupt crash. Retained
-messages may replay on each reconnect. Activating a different tenant config
-version restarts an unpinned collector, even when MQTT settings are unchanged.
-QoS 0 messages published during that gap may be lost. Publisher retries or
-interruption after some handoffs can also produce duplicates; the collector
-does not deduplicate them.
-Changing the broker URL or client ID uses a different session. Messages queued
-in the old session do not transfer to the new one. The ordered delivery callback
-handles recipient calls synchronously, so a burst can delay PINGRESP and SUBACK
+messages may replay on each reconnect. Publisher retries, uncertain admission
+or interruption after admission but before ACK can duplicate an accepted
+message; the forwarder does not deduplicate it. Activating a different tenant
+config version restarts an unpinned collector, even when MQTT settings are
+unchanged. QoS 0 messages published during that gap may be lost. Changing the
+broker URL or client ID uses a different session. Messages queued in the old
+session do not transfer to the new one. The ordered callback waits for bounded
+admission and machine-state starts, so a burst can delay PINGRESP and SUBACK
 past the client's ten-second ping or subscribe timeout, ending the collector
 attempt and redelivering unacknowledged QoS 1 messages; impact is unmeasured.
 
-MQTT delivery logs use payload byte counts rather than payload bodies and retain
-topics, recipient identities, outcomes and errors. Topics, identifiers and
-errors may still contain sensitive data; restrict log access and retention
-accordingly. Look for the `schedule_mqtt_ensure_connected` schedule, the
-`mqtt/collect` workflow and the `MQTT subscription rejected by broker` or
-`MQTT subscription rejected by client` warnings when diagnosing missing
-messages. The `maestro_mqtt_consumer_health_checks_total` counter records
-collector activity completions: `outcome=config_changed` when a config change
-ends an activity successfully and `outcome=error` when it fails. It no longer
-emits the periodic `outcome=connected` and `outcome=disconnected` samples, and
-no label replaces them.
+The collector logs admitted recipient counts; the forwarder logs each
+recipient's identity and outcome. MQTT delivery logs use payload byte counts
+rather than payload bodies. Accepted payloads and recipient identities persist
+in Temporal history and checkpoints. Topics, identifiers and errors may still
+contain sensitive data; restrict log and namespace access and retention
+accordingly. Look for the
+`schedule_mqtt_ensure_connected` schedule, the `mqtt/collect` workflow and the
+`MQTT subscription rejected by broker` or `MQTT subscription rejected by client`
+warnings when diagnosing missing messages. The
+`maestro_mqtt_consumer_health_checks_total` counter records collector activity
+completions: `outcome=config_changed` when a config change ends an activity
+successfully and `outcome=error` when it fails. It no longer emits the periodic
+`outcome=connected` and `outcome=disconnected` samples, and no label replaces
+them.
 
 ### Workflow upgrade compatibility
 

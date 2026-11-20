@@ -21,13 +21,14 @@ import (
 	"go.temporal.io/sdk/client"
 
 	"github.com/dsx-ai-factory/remediation-orchestrator/sdk/signalstore"
+	"github.com/dsx-ai-factory/remediation-orchestrator/sdk/workflowexec"
 )
 
 const signalKind = "mqtt/on_topic"
 
 const (
 	subscribeTimeout                   = 10 * time.Second
-	signalWorkflowTimeout              = 10 * time.Second
+	forwardingAdmissionTimeout         = 10 * time.Second
 	storeOperationTimeout              = 10 * time.Second
 	machineStateDispatchBudget         = 10 * time.Second
 	machineStateDispatchAttemptTimeout = 3 * time.Second
@@ -35,20 +36,15 @@ const (
 
 var machineStateDispatchRetryDelays = [...]time.Duration{200 * time.Millisecond, 500 * time.Millisecond}
 
-type subscription struct {
-	workflowID string
-	runID      string
-	signalName string
-}
-
 type topicRegistry struct {
 	mu                           sync.RWMutex
-	subs                         map[string][]subscription
+	subs                         map[string][]forwardingRecipient
 	machineStateSubs             map[string]machineStateSubscription
 	brokerTopics                 map[string]bool
 	client                       pahomqtt.Client
 	tc                           client.Client
 	sc                           signalstore.Client
+	tenantExecutor               *workflowexec.TenantExecutor
 	logger                       *slog.Logger
 	machineStateDispatchAttempts metric.Int64Counter
 
@@ -68,7 +64,7 @@ func newTopicRegistry(mqttClient pahomqtt.Client, tc client.Client, sc signalsto
 		return nil, errors.New("define MQTT machine-state dispatch attempt counter: instrument is nil")
 	}
 	return &topicRegistry{
-		subs:                         make(map[string][]subscription),
+		subs:                         make(map[string][]forwardingRecipient),
 		machineStateSubs:             make(map[string]machineStateSubscription),
 		brokerTopics:                 make(map[string]bool),
 		client:                       mqttClient,
@@ -96,13 +92,13 @@ func (r *topicRegistry) rebuildFromStore(ctx context.Context) error {
 	// Temporal RPC per existing waiter on every pass.
 	r.mu.RLock()
 	type knownSubscription struct {
-		subscription
+		forwardingRecipient
 		topic string
 	}
 	known := make(map[string]knownSubscription)
 	for topic, subs := range r.subs {
 		for _, sub := range subs {
-			known[sub.signalName] = knownSubscription{subscription: sub, topic: topic}
+			known[sub.SignalName] = knownSubscription{forwardingRecipient: sub, topic: topic}
 		}
 	}
 	r.mu.RUnlock()
@@ -115,7 +111,7 @@ func (r *topicRegistry) rebuildFromStore(ctx context.Context) error {
 		if topic == "" {
 			continue
 		}
-		if current, ok := known[sig.ID.String()]; ok && current.workflowID == sig.WorkflowID && current.runID == sig.RunID && current.topic == topic {
+		if current, ok := known[sig.ID.String()]; ok && current.WorkflowID == sig.WorkflowID && current.RunID == sig.RunID && current.topic == topic {
 			seen[sig.ID.String()] = struct{}{}
 			registered++
 			continue
@@ -164,8 +160,8 @@ func (r *topicRegistry) rebuildFromStore(ctx context.Context) error {
 	if len(rebuildErrs) == 0 {
 		r.mu.Lock()
 		for topic, subs := range r.subs {
-			kept := slices.DeleteFunc(subs, func(sub subscription) bool {
-				_, exists := seen[sub.signalName]
+			kept := slices.DeleteFunc(subs, func(sub forwardingRecipient) bool {
+				_, exists := seen[sub.SignalName]
 				return !exists
 			})
 			if len(kept) == 0 {
@@ -188,15 +184,15 @@ func (r *topicRegistry) register(topic, workflowID, runID, signalName string) {
 	defer r.mu.Unlock()
 
 	for _, s := range r.subs[topic] {
-		if s.signalName == signalName {
+		if s.SignalName == signalName {
 			return
 		}
 	}
 
-	r.subs[topic] = append(r.subs[topic], subscription{
-		workflowID: workflowID,
-		runID:      runID,
-		signalName: signalName,
+	r.subs[topic] = append(r.subs[topic], forwardingRecipient{
+		WorkflowID: workflowID,
+		RunID:      runID,
+		SignalName: signalName,
 	})
 }
 
@@ -401,13 +397,13 @@ func mqttTopicMatch(pattern, topic string) bool {
 	return len(patternParts) == len(topicParts)
 }
 
-func (r *topicRegistry) subscribersForDelivery(ctx context.Context, topic string) ([]subscription, error) {
+func (r *topicRegistry) subscribersForDelivery(ctx context.Context, topic string) ([]forwardingRecipient, error) {
 	r.mu.RLock()
-	known := make(map[string]subscription)
+	known := make(map[string]forwardingRecipient)
 	for pattern, subs := range r.subs {
 		if mqttTopicMatch(pattern, topic) {
 			for _, sub := range subs {
-				known[sub.signalName] = sub
+				known[sub.SignalName] = sub
 			}
 		}
 	}
@@ -416,13 +412,13 @@ func (r *topicRegistry) subscribersForDelivery(ctx context.Context, topic string
 	if err != nil {
 		return nil, err
 	}
-	subs := make([]subscription, 0)
+	subs := make([]forwardingRecipient, 0)
 	for _, sig := range signals {
 		pattern, _ := sig.Metadata["topic"].(string)
 		if !mqttTopicMatch(pattern, topic) {
 			continue
 		}
-		if sub, ok := known[sig.ID.String()]; ok && sub.workflowID == sig.WorkflowID && sub.runID == sig.RunID {
+		if sub, ok := known[sig.ID.String()]; ok && sub.WorkflowID == sig.WorkflowID && sub.RunID == sig.RunID {
 			subs = append(subs, sub)
 			continue
 		}
@@ -437,14 +433,13 @@ func (r *topicRegistry) subscribersForDelivery(ctx context.Context, topic string
 		if desc == nil || desc.WorkflowExecutionInfo == nil || desc.WorkflowExecutionInfo.Status != enums.WORKFLOW_EXECUTION_STATUS_RUNNING {
 			continue
 		}
-		subs = append(subs, subscription{workflowID: sig.WorkflowID, runID: sig.RunID, signalName: sig.ID.String()})
+		subs = append(subs, forwardingRecipient{WorkflowID: sig.WorkflowID, RunID: sig.RunID, SignalName: sig.ID.String()})
 	}
 	return subs, ctx.Err()
 }
 
-// acceptMessage attempts each recipient. It returns true when fanout has
-// completed, including exhausted handoffs, and false when lookup or shutdown
-// interrupts the delivery before all recipients can be attempted.
+// acceptMessage captures current recipients and waits for Temporal to accept
+// their delivery obligation before the broker message is acknowledged.
 func (r *topicRegistry) acceptMessage(baseContext context.Context, topic string, body []byte) bool {
 	payload := string(body)
 	lookupCtx, lookupCancel := context.WithTimeout(baseContext, storeOperationTimeout)
@@ -463,70 +458,20 @@ func (r *topicRegistry) acceptMessage(baseContext context.Context, topic string,
 	}
 	r.mu.RUnlock()
 
-	accepted := true
-	for _, s := range subs {
-		if baseContext.Err() != nil {
-			accepted = false
-			break
-		}
-		ctx, cancel := context.WithTimeout(baseContext, signalWorkflowTimeout)
-		err := r.tc.SignalWorkflow(ctx, s.workflowID, s.runID, s.signalName, payload)
+	if len(subs) != 0 {
+		ctx, cancel := context.WithTimeout(baseContext, forwardingAdmissionTimeout)
+		err := r.acceptForwarding(ctx, forwardingMessage{Topic: topic, Payload: payload, Recipients: subs})
 		cancel()
-		if err == nil {
-			r.logger.Info("MQTT signal delivered",
-				"topic", topic,
-				"payload_bytes", len(body),
-				"workflow_id", s.workflowID,
-				"run_id", s.runID,
-				"signal_name", s.signalName,
-			)
-			continue
+		if err != nil {
+			r.logger.Warn("failed to admit MQTT forwarding; leaving message unacknowledged", "topic", topic, "payload_bytes", len(body), "error", err)
+			return false
 		}
-
-		var notFoundErr *serviceerror.NotFound
-		if errors.As(err, &notFoundErr) {
-			r.logger.Warn("MQTT subscriber workflow not found; delivery skipped",
-				"topic", topic,
-				"payload_bytes", len(body),
-				"workflow_id", s.workflowID,
-				"run_id", s.runID,
-				"signal_name", s.signalName,
-				"error", err,
-			)
-			removeCtx, removeCancel := context.WithTimeout(baseContext, storeOperationTimeout)
-			removeErr := r.sc.Remove(removeCtx, s.signalName)
-			removeCancel()
-			if removeErr != nil {
-				r.logger.Error("failed to remove signal from signalstore",
-					"topic", topic,
-					"workflow_id", s.workflowID,
-					"signal_name", s.signalName,
-					"error", removeErr,
-				)
-			}
-			if baseContext.Err() != nil {
-				accepted = false
-			}
-			continue
-		}
-
-		if baseContext.Err() != nil {
-			accepted = false
-		}
-		r.logger.Warn("failed to signal MQTT subscriber",
-			"topic", topic,
-			"payload_bytes", len(body),
-			"workflow_id", s.workflowID,
-			"run_id", s.runID,
-			"signal_name", s.signalName,
-			"error", err,
-		)
+		r.logger.Info("MQTT forwarding accepted", "topic", topic, "payload_bytes", len(body), "recipients", len(subs))
 	}
 
 	for _, sub := range machineStateSubs {
 		if baseContext.Err() != nil {
-			accepted = false
-			break
+			return false
 		}
 		err := r.startMachineStateWorkflowWithRetry(baseContext, sub, topic, body)
 		if err == nil {
@@ -540,11 +485,11 @@ func (r *topicRegistry) acceptMessage(baseContext context.Context, topic string,
 			"error", err,
 		)
 		if baseContext.Err() != nil {
-			accepted = false
+			return false
 		}
 	}
 
-	return accepted
+	return true
 }
 
 // startMachineStateWorkflowWithRetry gives workflow-start failures a prompt,

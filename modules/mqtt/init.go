@@ -24,7 +24,7 @@ func init() {
 		if err != nil {
 			return nil, fmt.Errorf("mqtt module requires the signalstore module: %w", err)
 		}
-		var opts []Option
+		opts := []Option{WithTenantWorkflowExecutor(infra.TenantWorkflowExecutor)}
 		// Starting machine-state workflows requires the store, runtime and tenant
 		// workflow executor. Leave the starter disabled when those aren't available.
 		if infra.Store != nil && infra.Runtime != nil {

@@ -23,6 +23,7 @@ import (
 	"go.temporal.io/api/workflow/v1"
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/activity"
+	"go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/converter"
 	"go.temporal.io/sdk/testsuite"
 	sdkworker "go.temporal.io/sdk/worker"
@@ -30,6 +31,7 @@ import (
 	"github.com/dsx-ai-factory/remediation-orchestrator/sdk/signalstore"
 	"github.com/dsx-ai-factory/remediation-orchestrator/sdk/temporalutil"
 	"github.com/dsx-ai-factory/remediation-orchestrator/sdk/tenant"
+	"github.com/dsx-ai-factory/remediation-orchestrator/sdk/workflowexec"
 )
 
 func startCollectorBroker(t *testing.T, hooks ...broker.Hook) string {
@@ -87,7 +89,7 @@ func (h *collectorBrokerHook) OnQosComplete(cl *broker.Client, _ packets.Packet)
 	}
 }
 
-func TestCollectorActivityBrokerDeliveryAndRedelivery(t *testing.T) {
+func TestCollectorActivityBrokerAdmissionAndRedelivery(t *testing.T) {
 	hook := &collectorBrokerHook{subscribed: make(chan struct{}, 4), acked: make(chan struct{}, 4)}
 	address := startCollectorBroker(t, hook)
 
@@ -97,9 +99,9 @@ func TestCollectorActivityBrokerDeliveryAndRedelivery(t *testing.T) {
 	}
 	defer publisher.Disconnect(0)
 
-	var failLookup, changeConfig, blockHandoff atomic.Bool
-	handoffPending := make(chan struct{}, 1)
-	delivered := make(chan string, 4)
+	var failLookup, changeConfig, blockAdmission atomic.Bool
+	admissionPending := make(chan struct{}, 1)
+	admitted := make(chan string, 4)
 	sc := &mockSignalstoreClient{signals: []signalstore.Signal{{ID: uuid.New(), WorkflowID: "recipient", RunID: "run", Metadata: map[string]any{"topic": "sensors/temp"}}}, getErrFor: func() error {
 		if failLookup.Load() {
 			return errors.New("store unavailable")
@@ -110,13 +112,13 @@ func TestCollectorActivityBrokerDeliveryAndRedelivery(t *testing.T) {
 		DescribeWorkflowExecutionFunc: func(context.Context, string, string) (*workflowservice.DescribeWorkflowExecutionResponse, error) {
 			return &workflowservice.DescribeWorkflowExecutionResponse{WorkflowExecutionInfo: &workflow.WorkflowExecutionInfo{Status: enums.WORKFLOW_EXECUTION_STATUS_RUNNING}}, nil
 		},
-		SignalWorkflowFunc: func(ctx context.Context, _, _, _ string, arg interface{}) error {
-			if blockHandoff.Load() {
-				handoffPending <- struct{}{}
+		AdmitFunc: func(ctx context.Context, _ string, message forwardingMessage, _ client.StartWorkflowOptions) error {
+			if blockAdmission.Load() {
+				admissionPending <- struct{}{}
 				<-ctx.Done()
 				return ctx.Err()
 			}
-			delivered <- arg.(string)
+			admitted <- message.Payload
 			return nil
 		},
 	}
@@ -125,6 +127,7 @@ func TestCollectorActivityBrokerDeliveryAndRedelivery(t *testing.T) {
 		t.Fatal(err)
 	}
 	m := &Module{runtime: newRuntime(&ModuleConfig{BrokerURL: address}, sc, slogt.New(t)), consumerHealthChecks: counter}
+	m.runtime.tenantExecutor = workflowexec.NewTenantExecutor(workflowexec.ModeSingle)
 	type outcome struct {
 		state collectorState
 		err   error
@@ -175,17 +178,17 @@ func TestCollectorActivityBrokerDeliveryAndRedelivery(t *testing.T) {
 			t.Fatalf("timed out waiting for %s", label)
 		}
 	}
-	awaitDelivery := func(done <-chan outcome, want string) {
+	awaitAdmission := func(done <-chan outcome, want string) {
 		t.Helper()
 		select {
-		case got := <-delivered:
+		case got := <-admitted:
 			if got != want {
-				t.Fatalf("signal = %q, want %q", got, want)
+				t.Fatalf("admitted payload = %q, want %q", got, want)
 			}
 		case result := <-done:
-			t.Fatalf("collector ended before delivery of %q: %v", want, result.err)
+			t.Fatalf("collector ended before admission of %q: %v", want, result.err)
 		case <-time.After(10 * time.Second):
-			t.Fatalf("broker did not deliver %q", want)
+			t.Fatalf("broker message %q was not admitted", want)
 		}
 	}
 	publish := func(body string) {
@@ -211,8 +214,8 @@ func TestCollectorActivityBrokerDeliveryAndRedelivery(t *testing.T) {
 	defer stopFirst()
 	awaitSubscription(first, "first subscription")
 	publish("delivered")
-	awaitDelivery(first, "delivered")
-	await(hook.acked, "broker PUBACK after signal")
+	awaitAdmission(first, "delivered")
+	await(hook.acked, "broker PUBACK after admission")
 	changeConfig.Store(true)
 	firstResult := waitOutcome(first)
 	if firstResult.err != nil || len(firstResult.state.Topics) != 1 || firstResult.state.Topics[0] != "sensors/temp" {
@@ -225,8 +228,8 @@ func TestCollectorActivityBrokerDeliveryAndRedelivery(t *testing.T) {
 	defer stopSecond()
 	awaitSubscription(second, "resumed subscription")
 	publish("second-session primer")
-	awaitDelivery(second, "second-session primer")
-	await(hook.acked, "broker PUBACK after second-session primer")
+	awaitAdmission(second, "second-session primer")
+	await(hook.acked, "broker PUBACK after second-session admission")
 	failLookup.Store(true)
 	publish("retry")
 	if result := waitOutcome(second); result.err == nil {
@@ -243,8 +246,8 @@ func TestCollectorActivityBrokerDeliveryAndRedelivery(t *testing.T) {
 	third, stopThird := start(firstResult.state)
 	defer stopThird()
 	awaitSubscription(third, "third subscription")
-	awaitDelivery(third, "retry")
-	await(hook.acked, "broker PUBACK after redelivery")
+	awaitAdmission(third, "retry")
+	await(hook.acked, "broker PUBACK after redelivery admission")
 	stopThird()
 	_ = waitOutcome(third)
 
@@ -253,25 +256,25 @@ func TestCollectorActivityBrokerDeliveryAndRedelivery(t *testing.T) {
 	defer stopFourth()
 	awaitSubscription(fourth, "handoff subscription")
 	publish("fourth-session primer")
-	awaitDelivery(fourth, "fourth-session primer")
-	await(hook.acked, "broker PUBACK after fourth-session primer")
-	blockHandoff.Store(true)
+	awaitAdmission(fourth, "fourth-session primer")
+	await(hook.acked, "broker PUBACK after fourth-session admission")
+	blockAdmission.Store(true)
 	publish("interrupted")
-	await(handoffPending, "pending recipient handoff")
+	await(admissionPending, "pending forwarding admission")
 	stopFourth()
 	_ = waitOutcome(fourth)
 	select {
 	case <-hook.acked:
-		t.Fatal("interrupted handoff ACKed the delivery")
+		t.Fatal("interrupted admission ACKed the delivery")
 	default:
 	}
-	blockHandoff.Store(false)
+	blockAdmission.Store(false)
 	drainSubscriptions()
 	fifth, stopFifth := start(firstResult.state)
 	defer stopFifth()
 	awaitSubscription(fifth, "fifth subscription")
-	awaitDelivery(fifth, "interrupted")
-	await(hook.acked, "broker PUBACK after interrupted redelivery")
+	awaitAdmission(fifth, "interrupted")
+	await(hook.acked, "broker PUBACK after interrupted admission redelivery")
 	stopFifth()
 	_ = waitOutcome(fifth)
 }
