@@ -181,9 +181,8 @@ resolves. Missing or rejected recipients are logged and skipped. A waiter whose
 workflow ended without signalstore cleanup is captured and skipped on every
 matching message. A later collector start attempts to remove the stale row; a
 failed cleanup leaves it in place. Accepted work survives removal of MQTT from
-the tenant config, but requires a worker to
-continue. As its history grows, the forwarder carries unfinished work into new
-runs.
+the tenant config but requires a worker to continue. As its history grows, the
+forwarder carries unfinished work into new runs.
 
 Admission needs a running forwarder worker and room in its JSON-encoded pending
 checkpoint. The 512 KiB limit includes queued messages, topics, payloads,
@@ -192,10 +191,10 @@ collector checks whether one captured `on_topic` message fits an empty
 checkpoint. Stale waiter rows count toward that size until cleanup succeeds.
 If the message cannot fit, the collector warns with byte counts, skips that
 `on_topic` delivery and ACKs after matching machine-state starts complete. This
-loses the skipped waiter delivery but lets later broker messages through. If the message
-fits alone but the backlog is full, admission fails, so the collector leaves
-the broker message unacknowledged and reconnects for redelivery. Other failed
-or uncertain admissions do the same; subsequent messages on that connection
+loses the skipped waiter delivery but lets later broker messages through. If
+it fits alone but the backlog is full, admission fails, so the collector
+leaves the broker message unacknowledged and reconnects for redelivery. Other
+failed or uncertain admissions do the same; subsequent messages on that connection
 cannot pass them. When a message has both waiter and machine-state subscribers,
 failed or blocked waiter admission prevents its machine-state starts on that
 attempt. An interrupted machine-state start also withholds ACK.
@@ -244,9 +243,11 @@ them.
 ### Workflow upgrade compatibility
 
 Earlier `on_topic` runs that recorded `mqtt/register` may fail replay after the
-registration cutover. Existing `mqtt/deregister-workflow` commands complete as
-no-ops even when cleanup runs more than once; new workflows do not schedule
-them. The former `ensure_connected` workflow remains registered so scheduled
-runs can finish or fail rather than stall. Its activity fails non-retryably
-without opening a broker connection. Check running workflows and histories
-before upgrading.
+registration cutover. When MQTT is in the active or pinned tenant config
+selected for an activity, existing `mqtt/deregister-workflow` cleanup commands
+complete as no-ops even if cleanup runs more than once. Without MQTT in that
+config, the dynamic dispatcher cannot find the activity and fails before
+invoking it. New workflows do not schedule cleanup. The former
+`ensure_connected` workflow remains registered so scheduled runs can finish or
+fail rather than stall. Its activity fails non-retryably without opening a broker
+connection. Check running workflows and histories before upgrading.
