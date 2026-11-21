@@ -139,7 +139,7 @@ sequenceDiagram
   A2->>S: register sensors/temp waiter
   Note over S: holds waiters, not messages
 
-  loop discovery, nominally every 2 s
+  loop discovery, nominally every 10 s
     C->>S: read waiters
     S-->>C: wanted filters
     C->>B: SUBSCRIBE ungranted filters
