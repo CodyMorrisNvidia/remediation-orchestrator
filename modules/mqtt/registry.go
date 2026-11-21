@@ -27,6 +27,11 @@ import (
 const signalKind = "mqtt/on_topic"
 
 const (
+	subackMaxQoS  byte = 2
+	subackFailure byte = 0x80
+)
+
+const (
 	subscribeTimeout                   = 10 * time.Second
 	forwardingAdmissionTimeout         = 10 * time.Second
 	storeOperationTimeout              = 10 * time.Second
@@ -335,11 +340,11 @@ func (r *topicRegistry) subscribe(ctx context.Context, topic string) error {
 	for _, code := range grants {
 		granted = code
 	}
-	if granted == 0x80 {
+	if granted == subackFailure {
 		r.logger.Warn("MQTT subscription rejected by broker", "topic", topic)
 		return nil
 	}
-	if granted > 2 {
+	if granted > subackMaxQoS {
 		return fmt.Errorf("mqtt subscribe to %q: unexpected broker grant code 0x%02x", topic, granted)
 	}
 	r.mu.Lock()
@@ -388,7 +393,7 @@ func mqttTopicMatch(pattern, topic string) bool {
 
 	for i, p := range patternParts {
 		if p == "#" {
-			return true
+			return i == len(patternParts)-1
 		}
 		if i >= len(topicParts) {
 			return false

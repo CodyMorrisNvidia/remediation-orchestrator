@@ -77,6 +77,9 @@ func TestMQTTTopicMatch(t *testing.T) {
 		{"a/b", "a/b/c", false},
 		{"a/+/#", "a/b/c/d", true},
 		{"a/+/#", "a/b", true},
+		{"a/#/b", "a/anything", false},
+		{"a/#/b", "a/anything/b", false},
+		{"#/b", "anything/b", false},
 	}
 
 	for _, tt := range tests {
@@ -171,17 +174,17 @@ func TestRegistryReconcileSubscribeFails(t *testing.T) {
 }
 
 func TestRegistryReconcileChecksSubscribeGrant(t *testing.T) {
-	for _, grant := range []byte{0, 1, 2, 0x80, 0x81} {
+	for _, grant := range []byte{0, 1, 2, subackFailure, 0x81} {
 		t.Run(fmt.Sprintf("grant_%02x", grant), func(t *testing.T) {
 			mqtt := newMockMQTTClient()
 			mqtt.subscribeGrant = &grant
 			r := newTestRegistry(t, mqtt, &mockTemporalClient{}, nil)
 			r.register("events", "workflow", "run", "signal")
 			err := r.reconcileBrokerSession(t.Context(), nil, true)
-			if expectedError := grant != 0x80 && grant > 2; (err != nil) != expectedError {
+			if expectedError := grant != subackFailure && grant > subackMaxQoS; (err != nil) != expectedError {
 				t.Fatalf("SUBACK result 0x%02x: reconcile error = %v", grant, err)
 			}
-			if grant == 0x80 && r.subscriberCount("events") != 1 {
+			if grant == subackFailure && r.subscriberCount("events") != 1 {
 				t.Fatal("denied waiter must remain available for subscription retry")
 			}
 			if recorded := slices.Contains(r.brokerTopicsSnapshot(), "events"); !recorded {
@@ -193,7 +196,7 @@ func TestRegistryReconcileChecksSubscribeGrant(t *testing.T) {
 
 func TestDeniedResubscribeKeepsResumedFilterForCleanup(t *testing.T) {
 	mqtt := newMockMQTTClient()
-	denied := byte(0x80)
+	denied := subackFailure
 	mqtt.subscribeGrant = &denied
 	r := newTestRegistry(t, mqtt, &mockTemporalClient{}, nil)
 	r.register("events", "workflow", "run", "signal")
@@ -1666,29 +1669,29 @@ func TestMachineStateSustainedTrafficKeepsBoundedIncidentDispatch(t *testing.T) 
 }
 
 func TestReviewRejectedInvalidFilterDoesNotReceiveThroughHealthySubscription(t *testing.T) {
-    mqtt := newMockMQTTClient()
-    mqtt.subscribeErrors = map[string]error{
-        "a/#/b": pahomqtt.ErrInvalidTopicMultilevel,
-    }
-    var admitted []forwardingMessage  
-    tc := &mockTemporalClient{AdmitFunc: func(_ context.Context, _ string, message forwardingMessage, _ client.StartWorkflowOptions) error {
-        admitted = append(admitted, message)
-        return nil
-    }}  
-    r := newTestRegistry(t, mqtt, tc, nil)
-    healthy := registerStoredWaiter(t, r, "a/#", "healthy", "run")
-    registerStoredWaiter(t, r, "a/#/b", "invalid", "run")
-    if got := mqtt.subscribedTopics(); !slices.Equal(got, []string{"a/#"}) {
-        t.Fatalf("broker subscriptions = %v, want only a/#", got)
-    }
+	mqtt := newMockMQTTClient()
+	mqtt.subscribeErrors = map[string]error{
+		"a/#/b": pahomqtt.ErrInvalidTopicMultilevel,
+	}
+	var admitted []forwardingMessage
+	tc := &mockTemporalClient{AdmitFunc: func(_ context.Context, _ string, message forwardingMessage, _ client.StartWorkflowOptions) error {
+		admitted = append(admitted, message)
+		return nil
+	}}
+	r := newTestRegistry(t, mqtt, tc, nil)
+	healthy := registerStoredWaiter(t, r, "a/#", "healthy", "run")
+	registerStoredWaiter(t, r, "a/#/b", "invalid", "run")
+	if got := mqtt.subscribedTopics(); !slices.Equal(got, []string{"a/#"}) {
+		t.Fatalf("broker subscriptions = %v, want only a/#", got)
+	}
 
-    msg := mqtt.simulateMessage("a/anything", "payload")
-    if !msg.isAcknowledged() || len(admitted) != 1 {
-        t.Fatalf("ACK=%t, admitted=%+v", msg.isAcknowledged(), admitted)
-    }
+	msg := mqtt.simulateMessage("a/anything", "payload")
+	if !msg.isAcknowledged() || len(admitted) != 1 {
+		t.Fatalf("ACK=%t, admitted=%+v", msg.isAcknowledged(), admitted)
+	}
 
-    want := []forwardingRecipient{{"healthy", "run", healthy}}
-    if !slices.Equal(admitted[0].Recipients, want) {
-        t.Fatalf("recipients = %+v, want only healthy waiter %+v", admitted[0].Recipients, want)
-    }
+	want := []forwardingRecipient{{"healthy", "run", healthy}}
+	if !slices.Equal(admitted[0].Recipients, want) {
+		t.Fatalf("recipients = %+v, want only healthy waiter %+v", admitted[0].Recipients, want)
+	}
 }
