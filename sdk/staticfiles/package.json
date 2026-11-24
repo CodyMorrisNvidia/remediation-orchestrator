@@ -1,4 +1,17 @@
 {
+    "name": "@nvidia/remediation-orchestrator-frontend",
+    "version": "0.0.0",
+    "private": true,
     "license": "Apache-2.0",
-    "type": "module"
+    "type": "module",
+    "exports": {
+        "./components/*": "./components/*.tsx",
+        "./charts/*": "./components/charts/*.ts",
+        "./styles.css": "./frontend.css",
+        "./types": "./frontend-types.d.ts"
+    },
+    "peerDependencies": {
+        "react": "^19.2.9",
+        "react-dom": "^19.2.9"
+    }
 }

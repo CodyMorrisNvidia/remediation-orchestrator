@@ -2,8 +2,10 @@
 # SPDX-License-Identifier: Apache-2.0
 
 load("@aspect_bazel_lib//lib:copy_to_bin.bzl", "copy_to_bin")
+load("@aspect_bazel_lib//lib:jq.bzl", "jq")
 load("@aspect_rules_jest//jest:defs.bzl", "jest_test")
 load("@aspect_rules_js//js:defs.bzl", "js_library")
+load("@aspect_rules_js//npm:defs.bzl", "npm_package")
 load("@aspect_rules_ts//ts:defs.bzl", "ts_config", "ts_project")
 load("@npm//:vite/package_json.bzl", vite_bin = "bin")
 load("@rules_go//go:def.bzl", "go_library")
@@ -126,6 +128,32 @@ js_library(
 js_library(
     name = "components_css",
     srcs = glob(["components/**/*.css"]),
+    visibility = ["//visibility:public"],
+)
+
+# The assembled package retains repository-relative paths for UI type imports.
+# Rebase its exports while keeping the source manifest valid in this directory.
+jq(
+    name = "package_manifest",
+    srcs = ["package.json"],
+    out = "package_manifest/package.json",
+    filter = ".exports |= with_entries(.value = \"./sdk/staticfiles/\" + .value[2:])",
+)
+
+npm_package(
+    name = "package",
+    srcs = [
+        "third_party/clsx.LICENSE.txt",
+        ":frontend_srcs",
+        ":package_manifest",
+        "//:LICENSE",
+        "//:tsconfig_base_bin",
+    ],
+    data = FRONTEND_NPM_DEPS,
+    include_srcs_packages = ["**"],
+    package = "@nvidia/remediation-orchestrator-frontend",
+    replace_prefixes = {"sdk/staticfiles/package_manifest/": ""},
+    root_paths = [],
     visibility = ["//visibility:public"],
 )
 

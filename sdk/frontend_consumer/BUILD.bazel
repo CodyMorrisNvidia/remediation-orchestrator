@@ -1,0 +1,52 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+load("@aspect_rules_js//js:defs.bzl", "js_test")
+load("@aspect_rules_js//npm:defs.bzl", "npm_link_package")
+load("@npm//:typescript/package_json.bzl", tsc_bin = "bin")
+load("@npm//:vite/package_json.bzl", vite_bin = "bin")
+load("//sdk/staticfiles:frontend_deps.bzl", "FRONTEND_NPM_DEPS")
+
+npm_link_package(
+    name = "node_modules/@nvidia/remediation-orchestrator-frontend",
+    src = "//sdk/staticfiles:package",
+    root_package = "sdk/frontend_consumer",
+)
+
+vite_bin.vite(
+    name = "bundle",
+    srcs = [
+        "consumer.ts",
+        "tsconfig.json",
+        "vite.config.ts",
+        ":node_modules/@nvidia/remediation-orchestrator-frontend",
+    ] + FRONTEND_NPM_DEPS,
+    args = ["build --config vite.config.ts"],
+    chdir = package_name(),
+    out_dirs = ["dist"],
+    tags = ["no-sandbox"],
+)
+
+js_test(
+    name = "bundle_test",
+    size = "small",
+    args = ["$(rootpath :bundle)"],
+    data = [":bundle"],
+    entry_point = "bundle_test.mjs",
+)
+
+tsc_bin.tsc_test(
+    name = "typecheck_test",
+    args = ["--project tsconfig.json"],
+    chdir = package_name(),
+    data = [
+        "bundle_test.mjs",
+        "consumer.ts",
+        "tsconfig.json",
+        "vite.config.ts",
+        ":node_modules/@nvidia/remediation-orchestrator-frontend",
+        "//:node_modules/@types/node",
+        "//:node_modules/@types/react",
+        "//:node_modules/@types/react-dom",
+    ] + FRONTEND_NPM_DEPS,
+)

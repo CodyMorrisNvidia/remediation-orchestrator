@@ -78,3 +78,59 @@ UI tests (Playwright) always run against the **production build**, not the dev s
 ```sh
 bazel test //ui-test
 ```
+
+## Reusing frontend components
+
+The `//sdk/staticfiles:package` Bazel target provides the source package
+`@nvidia/remediation-orchestrator-frontend`. It is built from the same source
+revision as the consuming workspace's Remediation Orchestrator dependency and
+is not published to an npm registry. Vite compiles its TypeScript and JSX with
+the consuming application.
+
+Link the package from the consuming Bazel package, replacing `@nv_maestro` with
+the repository's module name in that workspace:
+
+```starlark
+load("@aspect_rules_js//npm:defs.bzl", "npm_link_package")
+
+npm_link_package(
+    name = "node_modules/@nvidia/remediation-orchestrator-frontend",
+    root_package = "path/to/application",
+    src = "@nv_maestro//sdk/staticfiles:package",
+)
+```
+
+Include that link in the Vite and TypeScript targets' inputs. The package
+propagates its existing frontend npm dependencies through Bazel. The consuming
+application also supplies its own React dependencies; configure Vite's
+`resolve.dedupe` with `react`, `react-dom`, and `chart.js` so shared components
+use the application's instances.
+
+Use the exported entry points:
+
+```tsx
+import { TagsInput } from '@nvidia/remediation-orchestrator-frontend/components/TagsInput'
+import ThemeSwitcher from '@nvidia/remediation-orchestrator-frontend/components/ThemeSwitcher'
+import { ChartLegend } from '@nvidia/remediation-orchestrator-frontend/components/charts/ChartLegend'
+import { formatBound } from '@nvidia/remediation-orchestrator-frontend/charts/chart-utils'
+import '@nvidia/remediation-orchestrator-frontend/styles.css'
+```
+
+The `components/*` export selects TSX components, including nested chart
+components. The `charts/*` export selects chart utility and type modules.
+Include `@nvidia/remediation-orchestrator-frontend/types` in TypeScript's
+`compilerOptions.types` for the shared custom-element and browser declarations.
+
+The stylesheet requires the Tailwind Vite plugin and scans the shared
+components. Add explicit Tailwind `@source` directives for the consuming
+application's templates: Tailwind does not automatically scan npm dependencies.
+Custom elements also require their runtime registrations, as in the main
+application; importing TypeScript declarations does not register them.
+
+The package's internal directories are implementation details. Consumers do
+not need source-path aliases or paths into Bazel output directories.
+Application entry points, the main application's Vite configuration, and asset
+manifest conventions are not exported by this component package.
+
+`//sdk/frontend_consumer:bundle_test` builds a separate consumer and
+checks its generated JavaScript and extracted component styles.
