@@ -19,9 +19,12 @@ from pathlib import Path
 
 VERSION = r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
 TAG = re.compile(rf"v{VERSION}(?:-rc\.([1-9][0-9]*))?\Z")
+TRUSTED_ROOT = Path(__file__).absolute().parents[2] / "tools/release/trusted_root.json"
 ISSUER = "https://token.actions.githubusercontent.com"
 IDENTITY = "https://github.com/dsx-ai-factory/remediation-orchestrator/.github/workflows/release.yml@refs/heads/main"
 FILES = ("nro-source.tar.gz", "nro-source-sbom.cdx.json", "SHA256SUMS", "provenance.json")
+
+ATTACHMENTS = set(FILES) | {name + ".sigstore.json" for name in FILES}
 
 BRANCH = re.compile(rf"release/{VERSION}\Z")
 
@@ -70,6 +73,18 @@ class GitHub:
             if missing_ok and error.code == 404:
                 return None
             raise RuntimeError(f"GitHub {method} {path}: HTTP {error.code}") from error
+
+    def upload_asset(self, draft_id, asset):
+        query = urllib.parse.urlencode({"name": asset.name})
+        url = f"https://uploads.github.com/repos/{self.repo}/releases/{int(draft_id)}/assets?{query}"
+        with asset.open("rb") as contents:
+            request = urllib.request.Request(url, data=contents, method="POST")
+            request.add_unredirected_header("Authorization", f"Bearer {self.token}")
+            request.add_header("Content-Type", "application/octet-stream")
+            request.add_header("Content-Length", str(asset.stat().st_size))
+            with urllib.request.urlopen(request, timeout=60) as response:
+                if response.status != 201:
+                    raise RuntimeError(f"GitHub rejected asset {asset.name}: HTTP {response.status}")
 
     def ref(self, name):
         value = self.request("GET", "/git/ref/" + urllib.parse.quote(name, safe="/"), missing_ok=True)
@@ -152,8 +167,7 @@ def prepare(api, tag):
 
 def select_candidate(api, tag):
     version, sha = validate_candidate(api, tag)
-    if any(r["tag_name"] == "v" + version and not r["draft"] for r in api.pages("/releases")):
-        raise ValueError("this version has already been published")
+    draft_for_tag(api, "v" + version)
     custom_notes(version, sha)
     validate_patch_base(api, version)
     verification = api.request("GET", f"/commits/{sha}")["commit"]["verification"]
@@ -248,10 +262,10 @@ def release_notes(api, tag, expected_sha, output):
         f"Use the [verification instructions](https://github.com/{api.repo}/blob/{git('rev-parse', 'HEAD')}/RELEASE.md#verify-a-source-release).\n"
         f"Download `nro-source.tar.gz` to build the signed source.\n\n{notes}\n"
     )
-    # The pinned publication action truncates JavaScript strings at this size.
+    # Keep the existing release body size limit for publication and retries.
     # Count UTF-16 code units so astral characters cannot truncate provenance.
     if len(body.encode("utf-16-le")) // 2 > 124999:
-        raise ValueError("release notes exceed the publication action's 124999-character limit")
+        raise ValueError("release notes exceed the 124999-character limit")
     output = Path(output).resolve()
     output.write_text(body)
     return {"body_path": str(output)}
@@ -285,6 +299,24 @@ def validate_patch_base(api, version):
         raise ValueError("patch candidate must descend from the previous stable release")
 
 
+def tag_publisher_environment():
+    token = os.environ.get("RELEASE_TAG_PUSH_TOKEN")
+    login = os.environ.get("RELEASE_TAG_PUSH_LOGIN")
+    if not token or not login or token == os.environ.get("GH_TOKEN"):
+        raise ValueError("stable tag creation requires the dedicated release account and its token")
+    env = {**os.environ, "GH_TOKEN": token, "GIT_TERMINAL_PROMPT": "0"}
+    account = subprocess.run(
+        ["gh", "api", "--hostname", "github.com", "user", "--jq", ".login"],
+        env=env,
+        check=True,
+        text=True,
+        capture_output=True,
+    ).stdout.strip()
+    if account.casefold() != login.casefold():
+        raise ValueError("stable tag push token belongs to a different release account")
+    return env
+
+
 def signed_tag(api, tag, sha, *, create=True):
     """Create a native SSH-signed annotated tag, or verify the immutable existing one."""
     existing = api.ref("tags/" + tag)
@@ -298,6 +330,7 @@ def signed_tag(api, tag, sha, *, create=True):
         config = ("-c", "gpg.format=ssh")
         auth = ("-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential")
         if existing is None:
+            publisher_env = tag_publisher_environment()
             key = Path(directory) / "key"
             key.touch(mode=0o600)
             key.write_text(os.environ["RELEASE_TAG_SSH_KEY"] + "\n")
@@ -327,11 +360,10 @@ def signed_tag(api, tag, sha, *, create=True):
         if verified_tag_commit(tag, allowed) != sha:
             raise ValueError("signed tag must identify the approved candidate")
         if existing is None:
-            git(
-                *auth,
-                "push",
-                f"https://github.com/{api.repo}.git",
-                f"refs/tags/{tag}:refs/tags/{tag}",
+            subprocess.run(
+                ["git", *auth, "push", f"https://github.com/{api.repo}.git", f"refs/tags/{tag}:refs/tags/{tag}"],
+                env=publisher_env,
+                check=True,
             )
 
 
@@ -415,14 +447,15 @@ def source_assets(sha, tag, directory):
 
 def verify_assets(sha, tag, directory):
     root = Path(directory)
-    expected = set(FILES) | {name + ".sigstore.json" for name in FILES}
-    if {path.name for path in root.iterdir()} != expected:
+    if {path.name for path in root.iterdir()} != ATTACHMENTS:
         raise ValueError("release asset set differs from the signed source release")
     for name in FILES:
         subprocess.run(
             [
                 "cosign",
                 "verify-blob",
+                "--trusted-root",
+                str(TRUSTED_ROOT),
                 "--bundle",
                 str(root / (name + ".sigstore.json")),
                 "--certificate-identity",
@@ -465,17 +498,70 @@ def verify_source_release(stable, directory, allowed_signers):
     verify_assets(sha, tag, directory)
 
 
-def publish(api, tag, sha, release_id, asset_dir):
-    version, _ = parse_tag(tag)
-    stable = "v" + version
-    path = f"/releases/{int(release_id)}"
+def draft_for_tag(api, stable):
+    matches = [r for r in api.pages("/releases") if r["tag_name"] == stable]
+    if any(not r["draft"] for r in matches):
+        raise ValueError(f"{stable} has already been published")
+    if len(matches) > 1:
+        raise ValueError(f"multiple drafts exist for {stable}")
+    return matches[0] if matches else None
+
+
+def require_draft(api, path, stable):
     draft = api.request("GET", path)
     if not draft["draft"] or draft["tag_name"] != stable:
         raise ValueError("expected a draft for the selected stable tag")
 
+
+def release_metadata(stable, notes_file):
+    return {
+        "tag_name": stable,
+        "name": f"Release {stable}",
+        "body": Path(notes_file).read_bytes().decode("utf-8"),
+        "prerelease": False,
+    }
+
+
+def upload(api, tag, sha, asset_dir, notes_file):
+    version, _ = parse_tag(tag)
+    stable = "v" + version
+    if api.ref("tags/" + stable) != sha:
+        raise ValueError("stable tag must identify the approved candidate before upload")
+    root = Path(asset_dir)
+    if {p.name for p in root.iterdir()} != ATTACHMENTS:
+        raise ValueError("local assets differ from the signed source release")
+    draft = draft_for_tag(api, stable)
+    if draft is None:
+        draft = api.request("POST", "/releases", {**release_metadata(stable, notes_file), "draft": True})
+        selected = draft_for_tag(api, stable)
+        if selected is None or selected["id"] != draft["id"]:
+            raise ValueError("created draft does not match the selected release")
+    release_id = int(draft["id"])
+    path = f"/releases/{release_id}"
+    existing = {asset["name"]: asset["id"] for asset in api.pages(path + "/assets")}
+    if existing.keys() - ATTACHMENTS:
+        raise ValueError("unexpected attachment in the release draft")
+    for name in sorted(ATTACHMENTS):
+        if name in existing:
+            require_draft(api, path, stable)
+            api.request("DELETE", f"/releases/assets/{existing[name]}")
+        require_draft(api, path, stable)
+        api.upload_asset(release_id, root / name)
+    return {"id": release_id}
+
+
+def asset_ids(assets):
+    return {(asset["id"], asset["name"]) for asset in assets}
+
+
+def publish(api, tag, sha, release_id, asset_dir, notes_file):
+    version, _ = parse_tag(tag)
+    stable = "v" + version
+    path = f"/releases/{int(release_id)}"
+    require_draft(api, path, stable)
+
     assets = list(api.pages(path + "/assets"))
-    expected = set(FILES) | {name + ".sigstore.json" for name in FILES}
-    if {asset["name"] for asset in assets} != expected or len(assets) != len(expected):
+    if {asset["name"] for asset in assets} != ATTACHMENTS or len(assets) != len(ATTACHMENTS):
         raise ValueError("draft assets differ from the signed source release")
     with tempfile.TemporaryDirectory() as directory:
         for asset in assets:
@@ -494,9 +580,19 @@ def publish(api, tag, sha, release_id, asset_dir):
     if current != sha:
         raise ValueError("candidate changed after upload")
     signed_tag(api, stable, sha, create=False)
-    if {(a["id"], a["name"]) for a in api.pages(path + "/assets")} != {(a["id"], a["name"]) for a in assets}:
+    verified_ids = asset_ids(assets)
+    if asset_ids(api.pages(path + "/assets")) != verified_ids:
         raise ValueError("draft assets changed during verification")
-    api.request("PATCH", path, {"tag_name": stable, "draft": False, "make_latest": "legacy"})
+    selected = draft_for_tag(api, stable)
+    if selected is None or selected["id"] != int(release_id):
+        raise ValueError("verified draft does not match the selected release")
+    require_draft(api, path, stable)
+    metadata = release_metadata(stable, notes_file)
+    published = api.request("PATCH", path, {**metadata, "draft": False, "make_latest": "legacy"})
+    if published["draft"] or not published["immutable"] or any(published[k] != v for k, v in metadata.items()):
+        raise ValueError("published release does not match the approved immutable release")
+    if asset_ids(api.pages(path + "/assets")) != verified_ids:
+        raise ValueError("published release attachments changed during publication")
     return {}
 
 
@@ -576,7 +672,7 @@ def source_sbom(sha, tag, trivy, output):
 def main():
     parser = argparse.ArgumentParser()
     commands = parser.add_subparsers(dest="command", required=True)
-    for name in ("check", "select", "promote", "candidate", "sbom", "notes", "assets", "verify", "publish"):
+    for name in ("check", "select", "promote", "candidate", "sbom", "notes", "assets", "verify", "upload", "publish"):
         commands.add_parser(name)
     verify = commands.add_parser("verify-release", help="verify a downloaded source release")
     verify.add_argument("version")
@@ -602,8 +698,17 @@ def main():
         result = source_assets(os.environ["APPROVED_SHA"], tag, os.environ["ASSET_DIR"])
     elif args.command == "verify":
         result = verify_assets(os.environ["APPROVED_SHA"], tag, os.environ["ASSET_DIR"])
+    elif args.command == "upload":
+        result = upload(api, tag, os.environ["APPROVED_SHA"], os.environ["ASSET_DIR"], os.environ["NOTES_OUTPUT"])
     elif args.command == "publish":
-        result = publish(api, tag, os.environ["APPROVED_SHA"], os.environ["RELEASE_ID"], os.environ["ASSET_DIR"])
+        result = publish(
+            api,
+            tag,
+            os.environ["APPROVED_SHA"],
+            os.environ["RELEASE_ID"],
+            os.environ["ASSET_DIR"],
+            os.environ["NOTES_OUTPUT"],
+        )
     else:
         result = candidate(api, os.environ["RELEASE_BRANCH"], os.environ["SOURCE_SHA"])
     with Path(os.environ["GITHUB_OUTPUT"]).open("a") as output:

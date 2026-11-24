@@ -177,8 +177,8 @@ review Markdown content and rendering; the script does not parse it.
 Candidate checks validate the file when present, before starting the other CI
 workflows. A missing file is allowed during stabilization, but promotion requires
 a nonempty regular file. There is no fallback to generated notes. The complete
-release body must fit the publication action's 124999 UTF-16 code-unit limit;
-oversized bodies fail before stable-tag creation.
+release body must fit the workflow's 124999 UTF-16 code-unit limit. Oversized
+bodies fail before stable-tag creation.
 
 Later edits on `main` or a newer release-branch tip do not change the selected
 RC's notes. Before the stable tag is created, revise them by committing the edit
@@ -205,15 +205,20 @@ link to the catalog at the workflow revision.
 The workflow signs and verifies the release files, then creates an SSH-signed
 tag at the approved commit. It uploads the files and signature bundles to a
 draft. Before publication, it downloads each attachment, compares it with the
-copy from this run and verifies the signatures and provenance. If publication
-fails, retry with the same RC. Investigate any unexpected draft attachment
-before removing it. See [Retry and Recovery](#retry-and-recovery).
+copy from this run and verifies the signatures and provenance. It sets the
+release title, reviewed notes and stable release status when it publishes the
+draft. If the workflow fails, check whether the release is public before
+retrying. Investigate any unexpected draft attachment before removing it. Leave draft edits and
+publication to the workflow while it runs. After publishing, it checks that
+the locked attachments match the ones it verified. See
+[Retry and Recovery](#retry-and-recovery).
 
 ### Verify a source release
 
-NRO ships source. Build from `nro-source.tar.gz` after verification. GitHub
-also generates zip and tar archives for every tag. The release signatures
-cover the files below.
+NRO ships source. Use the verified `nro-source.tar.gz` for an unstamped
+build. For a build that includes the release version and Git revision, use
+a clean checkout of the verified stable tag. GitHub also generates zip and tar
+archives for every tag. The release signatures cover the files below.
 
 | File | Contents |
 | --- | --- |
@@ -224,9 +229,9 @@ cover the files below.
 
 Each file has a matching `.sigstore.json` signature bundle. To verify a
 release, install Git with SSH signing support, GitHub CLI, Python 3 and
-Cosign v3.0.2. Obtain the maintainer's SSH allowed-signers entry through a
-trusted channel and confirm the key fingerprint. Save the entry outside the
-download directory.
+Cosign v3.0.2 from a trusted source. Obtain the maintainer's SSH
+allowed-signers entry through a trusted channel and confirm the key
+fingerprint. Save the entry outside the download directory.
 
 Run these commands from a trusted checkout of `main`. Set `version` to the
 stable tag and `signers` to the file containing the trusted entry.
@@ -246,7 +251,26 @@ it shares with the RC. It checks the complete set of files, their checksums
 and the signed provenance. Cosign must report the issuer
 `https://token.actions.githubusercontent.com` and the signing identity
 `https://github.com/dsx-ai-factory/remediation-orchestrator/.github/workflows/release.yml@refs/heads/main`.
-A failed check exits with an error.
+A failed check exits with an error. The helper reads the Sigstore production
+trusted root from the trusted checkout. Keep the release downloads in the
+separate directory shown above.
+
+For a version-stamped build, fetch the verified tag into a clean checkout.
+Fetching just that tag selects the requested version even when another
+stable tag points to the same commit.
+
+```sh
+build=$(mktemp -d)
+git init -q "$build"
+git -C "$build" fetch --no-tags "$PWD" "refs/tags/$version:refs/tags/$version"
+cd "$build"
+git switch --detach "refs/tags/$version"
+bazel build //:charts_with_image_bundle --config=stamp
+```
+
+The workspace status script reads the tag and commit from Git. An extracted
+source archive lacks this information, so Helm falls back to the digest version
+and omits the Git revision annotation. See [Build release artifacts](helm/docs/operations/artifacts-build.md).
 
 ### Source provenance
 
@@ -307,12 +331,21 @@ releases must continue from pre-conversion revisions with their original terms.
 
 - Enable the actions used by the release and CI workflows. The candidate job
   uses `actions: write` to start checks. The promotion job uses `contents: write`
-  to push the stable tag and publish the release, and `id-token: write` for Cosign.
+  to upload and publish the release, and `id-token: write` for Cosign. A
+  dedicated release account pushes the stable tag.
 - Require signed commits on `main`. Protect `main` and `release/**` with
-  required reviews and CI checks. Allow the workflow to create a release branch before its first checks.
-  Require NVIDIA maintainer review for signing workflow and helper changes.
-- Protect release tags from updates and deletion. Allow maintainers to create
-  RC tags and restrict stable tag creation to the release publisher.
+  required reviews and CI checks. Allow the workflow to create a release
+  branch before its first checks. Require NVIDIA maintainer review for the
+  signing workflow, its helpers and this verification guide.
+- Protect release tags from updates and deletion. Add a separate active tag
+  ruleset that restricts creation of stable tags. Include `v*` and exclude
+  `v*-rc.*` for this repository's tag scheme. Give the creation bypass only
+  to a team containing the dedicated release account. Keep that team subject
+  to the rules against moving and deleting tags. Candidate automation still
+  needs permission to create RC tags.
+- Enable immutable releases in the repository before the first promotion.
+  The workflow checks this setting before creating the stable tag. GitHub
+  locks published attachments, including during a concurrent upload retry.
 
 #### Signing setup
 
@@ -320,19 +353,37 @@ Create the `release-signing` environment. Restrict deployments to `main`,
 require NVIDIA maintainer approval and prevent self-approval.
 
 Use a dedicated SSH key for stable tags. Register its public key as a signing
-key on the release account. Configure these values in GitHub.
+key on the release account. Create a fine-grained token for that account
+limited to this repository, with **Contents: read and write** for the tag
+push and **Administration: read** to check release immutability. Configure
+these values in GitHub.
 
 | Setting | Value |
 | --- | --- |
+| Environment secret `RELEASE_TAG_PUSH_TOKEN` | Dedicated release account token |
+| Repository variable `RELEASE_TAG_PUSH_LOGIN` | GitHub login that owns the token |
 | Environment secret `RELEASE_TAG_SSH_KEY` | Private SSH signing key |
 | Repository variable `RELEASE_TAG_SIGNER_EMAIL` | Verified email on the release account |
 | Repository variable `RELEASE_TAG_ALLOWED_SIGNERS` | Public key entry in the form `signer@example.com ssh-ed25519 <public-key>`, using the same verified email |
+
+Before rollout, exercise the tag creation rule in a staging repository with
+the same rulesets. Use a workflow with ordinary candidate permissions to try
+to create a disposable stable-format tag. Confirm GitHub denies the push and
+the tag does not exist. Use the release account to create the same tag and
+record both outcomes. Check that production has the same active creation rule
+and publisher-only bypass.
 
 Give users the allowed-signers entry and fingerprint through a trusted
 channel. Record the release owner, approval, workflow identity, SSH fingerprint
 and verification run with the release. A change to the repository or workflow
 name changes the Cosign identity. Coordinate that change with the signing
 owner and publish updated verification instructions before the next release.
+
+To update `tools/release/trusted_root.json`, run `cosign initialize` with
+the official Cosign binary and its default Sigstore production mirror. Copy
+the authenticated `trusted_root.json` target from the local TUF cache.
+Verify an existing signed release bundle with the new root and submit the
+change for release-maintainer review.
 
 ### Retry and Recovery
 
@@ -347,12 +398,13 @@ that queue.
 - Rerun **Release candidate** on its release branch to recover tag creation or
   check dispatches. An existing RC tag at that commit is reused. Stale events
   cannot number a candidate behind the latest RC.
-- Retry manual promotion with the same RC if stable-tag creation succeeded but
-  publication failed. The stable tag closes the candidate cycle and must keep
-  pointing to that RC. Retries replace the draft body, including any manual edits.
-  For wording-only corrections, finish the retry and then edit the published
-  GitHub release notes; another promotion is rejected after publication. If the
-  corrected notes must be included in the committed source, prepare a new release
-  version instead.
+- If the stable tag exists and the release is still unpublished, retry promotion
+  with the same RC. The stable tag must keep pointing to that RC. Publication
+  restores the approved notes even if someone edited the draft.
+- If the release is already public, follow the consumer verification instructions
+  and compare the attachments with the publishing run's files when available.
+  Report any mismatch to the release maintainers. Correcting published assets
+  requires a new version. Maintainers can edit the published release notes for
+  wording changes. Corrections to notes in the source require a new version.
 - A conflicting existing tag fails. Resolve the version choice rather than
   moving a release tag.

@@ -24,5 +24,6 @@
 /.github/scripts/release.py @dsx-ai-factory/remediation-orchestrator-maintainers @dsx-ai-factory/remediation-orchestrator-admins
 /tools/release/ @dsx-ai-factory/remediation-orchestrator-maintainers @dsx-ai-factory/remediation-orchestrator-admins
 /.github/CODEOWNERS @dsx-ai-factory/remediation-orchestrator-maintainers @dsx-ai-factory/remediation-orchestrator-admins
+/RELEASE.md @dsx-ai-factory/remediation-orchestrator-maintainers @dsx-ai-factory/remediation-orchestrator-admins
 /tools/license_check/install_trivy.sh @dsx-ai-factory/remediation-orchestrator-maintainers @dsx-ai-factory/remediation-orchestrator-admins
 /tools/license_check/trivy.yaml @dsx-ai-factory/remediation-orchestrator-maintainers @dsx-ai-factory/remediation-orchestrator-admins

@@ -4,6 +4,7 @@
 
 """Exercise release-note selection and publication retries against real Git trees."""
 
+import base64
 import importlib.util
 import json
 import os
@@ -278,27 +279,29 @@ class ReleaseNotesTest(unittest.TestCase):
         positions = [
             workflow.index(text)
             for text in (
+                "immutable-releases",
                 "release.py notes",
                 "release.py sbom",
                 "release.py assets",
                 "cosign sign-blob",
                 "release.py verify",
                 "release.py promote",
-                "uses: softprops/action-gh-release@",
+                "release.py upload",
                 "release.py publish",
             )
         ]
         self.assertEqual(positions, sorted(positions))
-        self.assertIn("body_path: ${{ steps.notes.outputs.body_path }}", workflow)
-        self.assertIn("append_body: false", workflow)
-        self.assertIn("generate_release_notes: false", workflow)
-        self.assertIn("files: ${{ runner.temp }}/release-assets/*", workflow)
+        preflight = workflow.split("      - name: Require immutable releases\n")[1].split("      - name:")[0]
+        self.assertIn("GH_TOKEN: ${{ secrets.RELEASE_TAG_PUSH_TOKEN }}", preflight)
+        self.assertIn('if [[ "$enabled" != true ]]', preflight)
+        self.assertEqual(workflow.count("NOTES_OUTPUT: ${{ steps.notes.outputs.body_path }}"), 2)
         self.assertNotIn("runner.temp", workflow.split("\n  promote:\n")[1].split("    steps:")[0])
         self.assertIn("RELEASE_ID: ${{ steps.draft.outputs.id }}", workflow)
-        self.assertIn("draft: true", workflow)
         self.assertIn("github.ref == 'refs/heads/main'", workflow)
         self.assertIn("id-token: write", workflow)
-        self.assertIn("fail_on_unmatched_files: true", workflow)
+        promote_step = workflow.split("      - name: Promote the selected candidate\n")[1].split("      - name:")[0]
+        self.assertIn("RELEASE_TAG_PUSH_TOKEN: ${{ secrets.RELEASE_TAG_PUSH_TOKEN }}", promote_step)
+        self.assertIn("GH_TOKEN: ${{ github.token }}", promote_step)
 
 
 class SigningTest(unittest.TestCase):
@@ -361,6 +364,46 @@ class SigningTest(unittest.TestCase):
         for call in verify.call_args_list:
             self.assertIn(release.IDENTITY, call.args[0])
             self.assertIn(release.ISSUER, call.args[0])
+            self.assertEqual(
+                Path(call.args[0][call.args[0].index("--trusted-root") + 1]), ROOT / "tools/release/trusted_root.json"
+            )
+        self.assertTrue(release.TRUSTED_ROOT.is_file())
+
+    @unittest.skipUnless(os.environ.get("TEST_RELEASE_COSIGN") == "1", "requires the pinned release binary")
+    def test_cosign_rejects_legacy_bundle(self):
+        root = self.assets()
+        bundle = root / (release.FILES[0] + ".sigstore.json")
+        env = dict(os.environ, COSIGN_PASSWORD="")
+        subprocess.run(["cosign", "generate-key-pair"], env=env, check=True, capture_output=True)
+        subprocess.run(
+            [
+                "cosign",
+                "sign-blob",
+                "--key",
+                "cosign.key",
+                "--use-signing-config=false",
+                "--new-bundle-format=false",
+                "--tlog-upload=false",
+                "--bundle",
+                str(bundle),
+                str(root / release.FILES[0]),
+            ],
+            env=env,
+            check=True,
+            capture_output=True,
+        )
+        # A legacy bundle can embed a bare public key in its certificate field.
+        legacy = json.loads(bundle.read_text())
+        legacy["cert"] = base64.b64encode(Path("cosign.pub").read_bytes()).decode("ascii")
+        bundle.write_text(json.dumps(legacy))
+        result = subprocess.run(
+            ["python3", "-I", str(ROOT / ".github/scripts/release.py"), "verify"],
+            env=dict(os.environ, ASSET_DIR=str(root), APPROVED_SHA=self.sha, RELEASE_TAG=self.tag),
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("--trusted-root only supported with --new-bundle-format", result.stderr)
 
     def test_signature_failure_is_fatal(self):
         root = self.assets()
@@ -495,6 +538,28 @@ class SigningTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "descend from the previous stable release"):
             release.validate_patch_base(LocalGitHub(), "1.2.1")
 
+    def test_tag_creation_rejects_missing_shared_or_wrong_account_credentials(self):
+        api = LocalGitHub()
+        with (
+            patch.object(api, "ref", return_value=None),
+            patch.dict(
+                os.environ, GH_TOKEN="workflow", RELEASE_TAG_ALLOWED_SIGNERS="test", RELEASE_TAG_PUSH_LOGIN="publisher"
+            ),
+            patch.object(subprocess, "run") as run,
+        ):
+            for token in ("", "workflow"):
+                with self.subTest(token=token), patch.dict(os.environ, RELEASE_TAG_PUSH_TOKEN=token):
+                    with self.assertRaisesRegex(ValueError, "dedicated release account"):
+                        release.signed_tag(api, "v1.2.0", self.sha)
+            run.assert_not_called()
+            run.return_value.stdout = "other-account\n"
+            with patch.dict(os.environ, RELEASE_TAG_PUSH_TOKEN="dedicated"):
+                with self.assertRaisesRegex(ValueError, "different release account"):
+                    release.signed_tag(api, "v1.2.0", self.sha)
+            run.assert_called_once()
+            self.assertEqual(run.call_args.args[0], ["gh", "api", "--hostname", "github.com", "user", "--jq", ".login"])
+            self.assertEqual(run.call_args.kwargs["env"]["GH_TOKEN"], "dedicated")
+
     def test_native_ssh_tag_sign_verify_and_retry(self):
         key = Path("signing-key").resolve()
         subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key)], check=True)
@@ -504,22 +569,35 @@ class SigningTest(unittest.TestCase):
         self.addCleanup(os.environ.pop, "RELEASE_TAG_ALLOWED_SIGNERS", None)
         api = LocalGitHub()
         real_git = release.git
+        real_run = subprocess.run
         remote = {}
 
-        def transport(*args):
+        def transport(args, **kwargs):
+            if args[0] == "gh":
+                self.assertEqual(kwargs["env"]["GH_TOKEN"], "dedicated")
+                return subprocess.CompletedProcess(args, 0, "publisher\n")
             if "push" in args:
+                self.assertEqual(kwargs["env"]["GH_TOKEN"], "dedicated")
+                self.assertIn("credential.helper=!gh auth git-credential", args)
+                self.assertNotIn("dedicated", " ".join(args))
                 remote["sha"] = self.sha
-                return ""
+                return subprocess.CompletedProcess(args, 0)
             if "fetch" in args:
-                return ""
-            return real_git(*args)
+                self.assertEqual(os.environ["GH_TOKEN"], "workflow")
+                self.assertNotIn("env", kwargs)
+                return subprocess.CompletedProcess(args, 0, "")
+            return real_run(args, **kwargs)
 
         with (
+            patch.dict(
+                os.environ, GH_TOKEN="workflow", RELEASE_TAG_PUSH_TOKEN="dedicated", RELEASE_TAG_PUSH_LOGIN="publisher"
+            ),
             patch.object(api, "ref", side_effect=lambda name: remote.get("sha")),
-            patch.object(release, "git", side_effect=transport),
+            patch.object(subprocess, "run", side_effect=transport),
         ):
             release.signed_tag(api, "v1.2.0", self.sha)
             original = real_git("rev-parse", "v1.2.0")
+            del os.environ["RELEASE_TAG_PUSH_TOKEN"]
             release.signed_tag(api, "v1.2.0", self.sha)
             self.assertEqual(real_git("rev-parse", "v1.2.0"), original)
             real_git("tag", self.tag)
@@ -528,8 +606,6 @@ class SigningTest(unittest.TestCase):
             root = self.assets()
             with patch.object(release, "verify_assets", wraps=release.verify_assets) as verify:
                 # Exercise real Git verification. Only the Cosign subprocess is stubbed.
-                real_run = subprocess.run
-
                 def verify_blob(args, **kwargs):
                     if args[0] == "cosign":
                         return
@@ -561,6 +637,103 @@ class SigningTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "annotated and signed"):
                 release.signed_tag(LocalGitHub(), "v1.2.0", self.sha)
         self.assertEqual(release.git("cat-file", "-t", "v1.2.0"), "commit")
+
+    def test_upload_asset_uses_the_draft_id_and_streams_the_exact_file(self):
+        api = LocalGitHub()
+        api.token = "test-token"
+        asset = Path("nro-source.tar.gz")
+        asset.write_bytes(b"\x00\xffarchive\x00")
+        seen = []
+
+        def upload(request, timeout):
+            self.assertEqual(request.get_method(), "POST")
+            self.assertEqual(
+                request.full_url, f"https://uploads.github.com/repos/{api.repo}/releases/42/assets?name={asset.name}"
+            )
+            self.assertEqual(request.get_header("Authorization"), "Bearer test-token")
+            self.assertNotIn("Authorization", request.headers)
+            self.assertEqual(request.get_header("Content-length"), str(asset.stat().st_size))
+            seen.append(request.data.read())
+            response = unittest.mock.MagicMock()
+            response.__enter__.return_value.status = 201
+            return response
+
+        with patch.object(release.urllib.request, "urlopen", side_effect=upload):
+            api.upload_asset(42, asset)
+        self.assertEqual(seen, [asset.read_bytes()])
+
+    def test_upload_rejects_published_or_duplicate_releases_without_touching_assets(self):
+        root = self.assets()
+        release.git("tag", "v1.2.0")
+        draft = {"id": 42, "tag_name": "v1.2.0", "draft": True}
+        for releases, error in (
+            ([{**draft, "draft": False}], "already been published"),
+            ([draft, {**draft, "id": 43}], "multiple drafts"),
+        ):
+            api = LocalGitHub()
+            api.releases = releases
+            with self.subTest(error=error), patch.object(api, "upload_asset") as upload:
+                with self.assertRaisesRegex(ValueError, error):
+                    release.upload(api, self.tag, self.sha, root, "notes.md")
+                self.assertEqual(api.requests, [])
+                upload.assert_not_called()
+
+    def test_upload_rechecks_draft_before_replacing_an_existing_asset(self):
+        root = self.assets()
+        release.git("tag", "v1.2.0")
+        api = LocalGitHub()
+        draft = {"id": 42, "tag_name": "v1.2.0", "draft": True}
+        api.pages = unittest.mock.Mock(side_effect=[[draft], [{"name": "SHA256SUMS", "id": 77}]])
+        api.request = unittest.mock.Mock(return_value={**draft, "draft": False})
+        with patch.object(api, "upload_asset") as upload:
+            with self.assertRaisesRegex(ValueError, "expected a draft"):
+                release.upload(api, self.tag, self.sha, root, "notes.md")
+            api.request.assert_called_once_with("GET", "/releases/42")
+            upload.assert_not_called()
+
+    def test_upload_creates_or_recovers_a_single_draft_by_id(self):
+        root = self.assets()
+        release.git("tag", "v1.2.0")
+        notes = Path("notes.md")
+        notes.write_text("Approved notes")
+        api = LocalGitHub()
+        draft = {"id": 42, "tag_name": "v1.2.0", "draft": True}
+        for retry in (False, True):
+            existing = [{"name": "SHA256SUMS", "id": 77}] if retry else []
+            api.pages = unittest.mock.Mock(side_effect=[[draft], existing] if retry else [[], [draft], existing])
+            api.request = unittest.mock.Mock(return_value=draft)
+            with (
+                self.subTest(retry=retry),
+                patch("sys.argv", ["release.py", "upload"]),
+                patch.dict(
+                    os.environ,
+                    RELEASE_TAG=self.tag,
+                    APPROVED_SHA=self.sha,
+                    ASSET_DIR=str(root),
+                    NOTES_OUTPUT=str(notes),
+                    GITHUB_OUTPUT="output",
+                ),
+                patch.object(release, "GitHub", return_value=api),
+                patch.object(api, "upload_asset") as upload,
+            ):
+                release.main()
+                self.assertIn("id=42", Path("output").read_text().splitlines())
+                self.assertEqual({call.args for call in upload.call_args_list}, {(42, p) for p in root.iterdir()})
+                if retry:
+                    api.request.assert_any_call("DELETE", "/releases/assets/77")
+                    self.assertNotIn("POST", [call.args[0] for call in api.request.call_args_list])
+                else:
+                    api.request.assert_any_call(
+                        "POST",
+                        "/releases",
+                        {
+                            "tag_name": "v1.2.0",
+                            "name": "Release v1.2.0",
+                            "prerelease": False,
+                            "body": "Approved notes",
+                            "draft": True,
+                        },
+                    )
 
     def test_publish_rejects_previous_attempt_files_for_same_candidate(self):
         previous = self.assets().rename("previous")
@@ -597,6 +770,7 @@ class SigningTest(unittest.TestCase):
                     APPROVED_SHA=self.sha,
                     RELEASE_ID="42",
                     ASSET_DIR=str(current),
+                    NOTES_OUTPUT="notes.md",
                     GITHUB_RUN_ATTEMPT="2",
                     GITHUB_OUTPUT="output",
                 ),
@@ -614,7 +788,25 @@ class SigningTest(unittest.TestCase):
         api = LocalGitHub()
         root = self.assets()
         assets = [{"name": p.name, "id": n} for n, p in enumerate(sorted(root.iterdir()), 1)]
-        api.request = unittest.mock.Mock(return_value={"draft": True, "id": 42, "tag_name": "v1.2.0"})
+        draft = {"draft": True, "id": 42, "tag_name": "v1.2.0", "prerelease": True, "name": "Edited", "body": "Edited"}
+        notes = Path("notes.md")
+        notes.write_bytes(b"Approved notes\r\n")
+        expected = {
+            "tag_name": "v1.2.0",
+            "name": "Release v1.2.0",
+            "body": "Approved notes\r\n",
+            "prerelease": False,
+            "draft": False,
+            "make_latest": "legacy",
+        }
+
+        def request(method, path, payload=None):
+            if method == "GET":
+                return draft
+            self.assertEqual((method, path, payload), ("PATCH", "/releases/42", expected))
+            return {**expected, "immutable": True}
+
+        api.request = unittest.mock.Mock(side_effect=request)
         api.pages = unittest.mock.Mock(return_value=assets)
 
         def download(args, stdout, check):
@@ -630,7 +822,7 @@ class SigningTest(unittest.TestCase):
             patch.object(release, "verify_assets", side_effect=ValueError("invalid signature")) as verify,
         ):
             with self.assertRaisesRegex(ValueError, "invalid signature"):
-                release.publish(api, self.tag, self.sha, "42", root)
+                release.publish(api, self.tag, self.sha, "42", root, notes)
             api.request.assert_called_once_with("GET", "/releases/42")
             verify_tag.assert_not_called()
 
@@ -643,10 +835,15 @@ class SigningTest(unittest.TestCase):
             verify.side_effect = verify_download
             api.pages.side_effect = [assets, assets[:-1]]
             with self.assertRaisesRegex(ValueError, "changed during verification"):
-                release.publish(api, self.tag, self.sha, "42", root)
+                release.publish(api, self.tag, self.sha, "42", root, notes)
             self.assertNotIn("PATCH", [call.args[0] for call in api.request.call_args_list])
 
-            api.pages.side_effect = None
+            replaced = [*assets[:-1], {**assets[-1], "id": 100}]
+            api.pages.side_effect = [assets, assets, [draft], replaced]
+            with self.assertRaisesRegex(ValueError, "changed during publication"):
+                release.publish(api, self.tag, self.sha, "42", root, notes)
+
+            api.pages.side_effect = lambda path: [draft] if path == "/releases" else assets
             with (
                 patch("sys.argv", ["release.py", "publish"]),
                 patch.object(release, "GitHub", return_value=api),
@@ -656,15 +853,14 @@ class SigningTest(unittest.TestCase):
                     APPROVED_SHA=self.sha,
                     RELEASE_ID="42",
                     ASSET_DIR=str(root),
+                    NOTES_OUTPUT=str(notes),
                     GITHUB_OUTPUT="output",
                 ),
             ):
                 release.main()
             verify_tag.assert_called_with(api, "v1.2.0", self.sha, create=False)
-        api.pages.assert_called_with("/releases/42/assets")
-        api.request.assert_called_with(
-            "PATCH", "/releases/42", {"tag_name": "v1.2.0", "draft": False, "make_latest": "legacy"}
-        )
+        api.pages.assert_any_call("/releases/42/assets")
+        api.request.assert_called_with("PATCH", "/releases/42", expected)
 
 
 if __name__ == "__main__":

@@ -86,6 +86,15 @@ jobs:
       contents: write
       id-token: write
     steps:
+      - name: Require immutable releases
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_TAG_PUSH_TOKEN }}
+        run: |
+          enabled=$(gh api "repos/$GITHUB_REPOSITORY/immutable-releases" --jq .enabled)
+          if [[ "$enabled" != true ]]; then
+            echo "Enable immutable releases before promoting a candidate." >&2
+            exit 1
+          fi
       - name: Check out trusted workflow helpers
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -107,6 +116,13 @@ jobs:
         uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
         with:
           cosign-release: v3.0.2
+      - name: Verify the installed Cosign binary
+        run: |
+          echo "46dbdcb5467a3dfec2526923d0b3365e40c8d9dc00ec23d5aca3437449e8cbfd  $(command -v cosign)" | sha256sum --check -
+      - name: Check that Cosign rejects legacy signature bundles
+        env:
+          TEST_RELEASE_COSIGN: "1"
+        run: python3 -I tools/release/release_test.py SigningTest.test_cosign_rejects_legacy_bundle
       - name: Install Trivy
         run: bash tools/license_check/install_trivy.sh
       - name: Generate release source SBOM
@@ -128,29 +144,21 @@ jobs:
       - name: Verify signatures and candidate provenance
         run: python3 -I .github/scripts/release.py verify
       - name: Promote the selected candidate
-        id: release
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG_PUSH_LOGIN: ${{ vars.RELEASE_TAG_PUSH_LOGIN }}
+          RELEASE_TAG_PUSH_TOKEN: ${{ secrets.RELEASE_TAG_PUSH_TOKEN }}
           RELEASE_TAG_SSH_KEY: ${{ secrets.RELEASE_TAG_SSH_KEY }}
         run: python3 -I .github/scripts/release.py promote
       - name: Upload signed assets to draft release
         id: draft
-        uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3.0.3
-        with:
-          tag_name: ${{ steps.release.outputs.tag }}
-          target_commitish: ${{ steps.release.outputs.sha }}
-          name: Release ${{ steps.release.outputs.tag }}
-          draft: true
-          overwrite_files: true
-          prerelease: false
-          files: ${{ runner.temp }}/release-assets/*
-          fail_on_unmatched_files: true
-          body_path: ${{ steps.notes.outputs.body_path }}
-          append_body: false
-          generate_release_notes: false
-          make_latest: legacy
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NOTES_OUTPUT: ${{ steps.notes.outputs.body_path }}
+        run: python3 -I .github/scripts/release.py upload
       - name: Verify uploaded draft and publish
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_ID: ${{ steps.draft.outputs.id }}
+          NOTES_OUTPUT: ${{ steps.notes.outputs.body_path }}
         run: python3 -I .github/scripts/release.py publish

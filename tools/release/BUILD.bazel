@@ -8,6 +8,7 @@ py_test(
     size = "small",
     srcs = ["release_test.py"],
     data = [
+        "trusted_root.json",
         "//:.github/scripts/release.py",
         "//:.github/workflows/release.yml",
     ],
