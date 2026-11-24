@@ -473,6 +473,30 @@ class SigningTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, fix):
                 release.verify_release_commits(api, tag, release.git("rev-parse", tag))
 
+    def test_patch_at_previous_stable_commit_checks_selected_signature(self):
+        tag = "v1.2.1-rc.1"
+        Path("release-notes").mkdir()
+        Path("release-notes/v1.2.1.md").write_text("Patch release notes")
+        release.git("add", "release-notes")
+        release.git("commit", "-qm", "docs: prepare patch notes")
+        sha = release.git("rev-parse", "HEAD")
+        release.git("tag", "v1.2.0", sha)
+        release.git("tag", tag, sha)
+        release.git("branch", "release/1.2.1", sha)
+        api = LocalGitHub()
+        for verified in (False, True):
+            status = {"verified": verified, "reason": "valid" if verified else "unsigned"}
+            with (
+                self.subTest(verified=verified),
+                patch.object(api, "request", return_value={"commit": {"verification": status}}) as request,
+            ):
+                if verified:
+                    self.assertEqual(release.select_candidate(api, tag)["sha"], sha)
+                else:
+                    with self.assertRaisesRegex(ValueError, sha):
+                        release.select_candidate(api, tag)
+                request.assert_called_once_with("GET", f"/commits/{sha}")
+
     def test_native_ssh_tag_sign_verify_and_retry(self):
         key = Path("signing-key").resolve()
         subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key)], check=True)
@@ -540,6 +564,54 @@ class SigningTest(unittest.TestCase):
                 release.signed_tag(LocalGitHub(), "v1.2.0", self.sha)
         self.assertEqual(release.git("cat-file", "-t", "v1.2.0"), "commit")
 
+    def test_publish_rejects_previous_attempt_files_for_same_candidate(self):
+        previous = self.assets().rename("previous")
+        with patch.dict(os.environ, GITHUB_RUN_ATTEMPT="2"):
+            current = self.assets()
+            sbom_path = current / "nro-source-sbom.cdx.json"
+            sbom = json.loads(sbom_path.read_text())
+            sbom["components"].append({"name": "newly detected dependency"})
+            sbom_path.write_text(json.dumps(sbom))
+            release.source_assets(self.sha, self.tag, current)
+        bundle = "nro-source.tar.gz.sigstore.json"
+        (current / bundle).write_text("new signature bundle for the same archive")
+        names = sorted(p.name for p in current.iterdir())
+        api = LocalGitHub()
+        api.pages = unittest.mock.Mock(return_value=[{"name": name, "id": i} for i, name in enumerate(names, 1)])
+        api.request = unittest.mock.Mock(return_value={"draft": True, "tag_name": "v1.2.0"})
+
+        for stale in (set(names), {bundle}):
+
+            def run(args, stale=stale, **kwargs):
+                if args[0] == "cosign":
+                    return  # Model a valid signature from either attempt.
+                self.assertEqual(args[:2], ["gh", "api"])
+                name = names[int(args[-1].rsplit("/", 1)[1]) - 1]
+                source = previous if name in stale else current
+                kwargs["stdout"].write((source / name).read_bytes())
+
+            with (
+                self.subTest(stale=stale),
+                patch("sys.argv", ["release.py", "publish"]),
+                patch.dict(
+                    os.environ,
+                    RELEASE_TAG=self.tag,
+                    APPROVED_SHA=self.sha,
+                    RELEASE_ID="42",
+                    ASSET_DIR=str(current),
+                    GITHUB_RUN_ATTEMPT="2",
+                    GITHUB_OUTPUT="output",
+                ),
+                patch.object(release, "GitHub", return_value=api),
+                patch.object(release.subprocess, "run", side_effect=run),
+                patch.object(release, "validate_candidate", return_value=("1.2.0", self.sha)),
+                patch.object(release, "signed_tag"),
+            ):
+                api.request.reset_mock()
+                with self.assertRaisesRegex(ValueError, "differs from this run"):
+                    release.main()
+                api.request.assert_called_once_with("GET", "/releases/42")
+
     def test_draft_stays_unpublished_on_download_verification_failure_and_retry(self):
         api = LocalGitHub()
         root = self.assets()
@@ -560,7 +632,7 @@ class SigningTest(unittest.TestCase):
             patch.object(release, "verify_assets", side_effect=ValueError("invalid signature")) as verify,
         ):
             with self.assertRaisesRegex(ValueError, "invalid signature"):
-                release.publish(api, self.tag, self.sha, "42")
+                release.publish(api, self.tag, self.sha, "42", root)
             api.request.assert_called_once_with("GET", "/releases/42")
             verify_tag.assert_not_called()
 
@@ -573,7 +645,7 @@ class SigningTest(unittest.TestCase):
             verify.side_effect = verify_download
             api.pages.side_effect = [assets, assets[:-1]]
             with self.assertRaisesRegex(ValueError, "changed during verification"):
-                release.publish(api, self.tag, self.sha, "42")
+                release.publish(api, self.tag, self.sha, "42", root)
             self.assertNotIn("PATCH", [call.args[0] for call in api.request.call_args_list])
 
             api.pages.side_effect = None
@@ -581,7 +653,12 @@ class SigningTest(unittest.TestCase):
                 patch("sys.argv", ["release.py", "publish"]),
                 patch.object(release, "GitHub", return_value=api),
                 patch.dict(
-                    os.environ, RELEASE_TAG=self.tag, APPROVED_SHA=self.sha, RELEASE_ID="42", GITHUB_OUTPUT="output"
+                    os.environ,
+                    RELEASE_TAG=self.tag,
+                    APPROVED_SHA=self.sha,
+                    RELEASE_ID="42",
+                    ASSET_DIR=str(root),
+                    GITHUB_OUTPUT="output",
                 ),
             ):
                 release.main()

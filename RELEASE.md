@@ -195,8 +195,9 @@ it enters the release queue. A maintainer approves signing through the
 The workflow checks GitHub's commit signatures from the first RC through the
 approved candidate. For a patch release it checks every new commit since the
 previous stable tag in that minor series, including fixes made before the
-first RC. An unsigned commit blocks promotion. Signing it changes its SHA and
-requires a new candidate and QA approval.
+first RC. If a patch reuses the previous stable commit, the workflow checks
+that commit again. An unsigned commit blocks promotion. Signing it changes
+its SHA and requires a new candidate and QA approval.
 
 The workflow reads the release notes and `MODULES.md` from the approved commit.
 It adds the project lifecycle, candidate tag, commit and workflow run to the
@@ -204,8 +205,9 @@ notes. On a publication retry for an older tag without a catalog, the notes
 link to the catalog at the workflow revision.
 
 The workflow signs and verifies the release files, then creates an SSH-signed
-tag at the approved commit. It uploads the files to a draft, downloads them
-from that draft and verifies them again before publication. If publication
+tag at the approved commit. It uploads the files and signature bundles to a
+draft. Before publication, it downloads each attachment, compares it with the
+copy from this run and verifies the signatures and provenance. If publication
 fails, retry with the same RC. Investigate any unexpected draft attachment
 before removing it. See [Retry and Recovery](#retry-and-recovery).
 

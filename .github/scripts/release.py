@@ -282,7 +282,7 @@ def verify_release_commits(api, tag, sha):
         baseline = api.ref("tags/" + max(previous)[1]) if previous else None
         if not baseline or not ancestor(baseline, first):
             raise ValueError("patch candidate must descend from the previous stable release")
-        commits = git("rev-list", f"{baseline}..{sha}").splitlines()
+        commits = git("rev-list", f"{baseline}..{sha}").splitlines() or [sha]
     else:
         commits = [first, *git("rev-list", f"{first}..{sha}").splitlines()]
     for commit in commits:
@@ -471,7 +471,7 @@ def verify_source_release(stable, directory, allowed_signers):
     verify_assets(sha, tag, directory)
 
 
-def publish(api, tag, sha, release_id):
+def publish(api, tag, sha, release_id, asset_dir):
     version, _ = parse_tag(tag)
     stable = "v" + version
     path = f"/releases/{int(release_id)}"
@@ -486,10 +486,14 @@ def publish(api, tag, sha, release_id):
     with tempfile.TemporaryDirectory() as directory:
         for asset in assets:
             endpoint = f"repos/{api.repo}/releases/assets/{asset['id']}"
-            with (Path(directory) / asset["name"]).open("wb") as output:
+            name = asset["name"]
+            downloaded = Path(directory) / name
+            with downloaded.open("wb") as output:
                 subprocess.run(
                     ["gh", "api", "-H", "Accept: application/octet-stream", endpoint], stdout=output, check=True
                 )
+            if digest(downloaded) != digest(Path(asset_dir) / name):
+                raise ValueError(f"draft asset {name} differs from this run")
         verify_assets(sha, tag, directory)
 
     _, current = validate_candidate(api, tag)
@@ -605,7 +609,7 @@ def main():
     elif args.command == "verify":
         result = verify_assets(os.environ["APPROVED_SHA"], tag, os.environ["ASSET_DIR"])
     elif args.command == "publish":
-        result = publish(api, tag, os.environ["APPROVED_SHA"], os.environ["RELEASE_ID"])
+        result = publish(api, tag, os.environ["APPROVED_SHA"], os.environ["RELEASE_ID"], os.environ["ASSET_DIR"])
     else:
         result = candidate(api, os.environ["RELEASE_BRANCH"], os.environ["SOURCE_SHA"])
     with Path(os.environ["GITHUB_OUTPUT"]).open("a") as output:
