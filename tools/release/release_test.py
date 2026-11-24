@@ -5,6 +5,7 @@
 """Exercise release-note selection and publication retries against real Git trees."""
 
 import importlib.util
+import json
 import os
 import subprocess
 import tempfile
@@ -58,6 +59,12 @@ class ReleaseNotesTest(unittest.TestCase):
         release.git("config", "user.email", "maintainer@example.com")
         release.git("config", "commit.gpgsign", "false")
         self.api = LocalGitHub()
+        signatures = patch.object(release, "verify_release_commits")
+        signatures.start()
+        self.addCleanup(signatures.stop)
+        tags = patch.object(release, "signed_tag", side_effect=lambda api, tag, sha: api.ensure_ref("tags/" + tag, sha))
+        tags.start()
+        self.addCleanup(tags.stop)
         self.env = patch.dict(os.environ, {"GITHUB_SERVER_URL": "https://github.com", "GITHUB_RUN_ID": "123"})
         self.env.start()
         self.addCleanup(self.env.stop)
@@ -274,16 +281,242 @@ class ReleaseNotesTest(unittest.TestCase):
             for text in (
                 "release.py notes",
                 "release.py sbom",
+                "release.py assets",
+                "cosign sign-blob",
+                "release.py verify",
                 "release.py promote",
                 "uses: softprops/action-gh-release@",
+                "release.py publish",
             )
         ]
         self.assertEqual(positions, sorted(positions))
         self.assertIn("body_path: ${{ steps.notes.outputs.body_path }}", workflow)
         self.assertIn("append_body: false", workflow)
         self.assertIn("generate_release_notes: false", workflow)
-        self.assertIn("files: ${{ steps.sbom.outputs.sbom }}", workflow)
+        self.assertIn("files: ${{ runner.temp }}/release-assets/*", workflow)
+        self.assertIn("draft: true", workflow)
+        self.assertIn("github.ref == 'refs/heads/main'", workflow)
+        self.assertIn("id-token: write", workflow)
         self.assertIn("fail_on_unmatched_files: true", workflow)
+
+
+class SigningTest(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        cwd = Path.cwd()
+        os.chdir(directory.name)
+        self.addCleanup(os.chdir, cwd)
+        release.git("init", "-q", "-b", "main")
+        release.git("config", "user.name", "Example")
+        release.git("config", "user.email", "example@example.com")
+        release.git("config", "commit.gpgsign", "false")
+        Path("README.md").write_text("Approved source")
+        release.git("add", ".")
+        release.git("commit", "-qm", "test: candidate")
+        self.sha = release.git("rev-parse", "HEAD")
+        self.tag = "v1.2.0-rc.1"
+        self.env = patch.dict(
+            os.environ,
+            {
+                "GITHUB_REPOSITORY": "dsx-ai-factory/remediation-orchestrator",
+                "GITHUB_RUN_ID": "123",
+                "GITHUB_RUN_ATTEMPT": "1",
+                "RELEASE_TAG_SIGNER_EMAIL": "signer@example.com",
+                "GITHUB_SHA": self.sha,
+            },
+        )
+        self.env.start()
+        self.addCleanup(self.env.stop)
+
+    def assets(self):
+        root = Path("assets")
+        root.mkdir()
+        sbom = {
+            "bomFormat": "CycloneDX",
+            "components": [{"name": "example"}],
+            "metadata": {
+                "component": {"version": "1.2.0", "properties": [{"name": "nro:source:revision", "value": self.sha}]}
+            },
+        }
+        (root / release.FILES[1]).write_text(json.dumps(sbom))
+        release.source_assets(self.sha, self.tag, root)
+        for name in release.FILES:
+            (root / (name + ".sigstore.json")).write_text("test bundle")
+        return root
+
+    def test_archive_uses_approved_tree_and_provenance_binds_all_payloads(self):
+        Path("README.md").write_text("Unapproved working tree")
+        root = self.assets()
+        archive = subprocess.run(
+            ["tar", "-xOzf", str(root / release.FILES[0]), "remediation-orchestrator-1.2.0/README.md"],
+            check=True,
+            capture_output=True,
+        )
+        self.assertEqual(archive.stdout, b"Approved source")
+        with patch.object(release.subprocess, "run") as verify:
+            release.verify_assets(self.sha, self.tag, root)
+        self.assertEqual(verify.call_count, 4)
+        for call in verify.call_args_list:
+            self.assertIn(release.IDENTITY, call.args[0])
+            self.assertIn(release.ISSUER, call.args[0])
+
+    def test_signature_failure_is_fatal(self):
+        root = self.assets()
+        with patch.object(release.subprocess, "run", side_effect=subprocess.CalledProcessError(1, "cosign")):
+            with self.assertRaises(subprocess.CalledProcessError):
+                release.verify_assets(self.sha, self.tag, root)
+
+    def test_wrong_candidate_and_tampering_fail_even_with_valid_signatures(self):
+        root = self.assets()
+        with patch.object(release.subprocess, "run"):
+            with self.assertRaisesRegex(ValueError, "provenance"):
+                release.verify_assets("a" * 40, self.tag, root)
+            with self.assertRaisesRegex(ValueError, "provenance"):
+                release.verify_assets(self.sha, "v1.2.0-rc.2", root)
+            (root / release.FILES[0]).write_bytes(b"tampered")
+            with self.assertRaisesRegex(ValueError, "provenance"):
+                release.verify_assets(self.sha, self.tag, root)
+
+    def test_signed_but_inconsistent_checksums_are_rejected(self):
+        root = self.assets()
+        (root / "SHA256SUMS").write_text("incorrect checksum manifest\n")
+        statement = json.loads((root / "provenance.json").read_text())
+        statement["subject"][2]["digest"]["sha256"] = release.digest(root / "SHA256SUMS")
+        (root / "provenance.json").write_text(json.dumps(statement))
+        with patch.object(release.subprocess, "run"):
+            with self.assertRaisesRegex(ValueError, "checksum mismatch"):
+                release.verify_assets(self.sha, self.tag, root)
+
+    def test_missing_bundle_and_stale_retry_asset_are_rejected(self):
+        root = self.assets()
+        extra = root / "old-unsigned.zip"
+        extra.touch()
+        with self.assertRaisesRegex(ValueError, "asset set"):
+            release.verify_assets(self.sha, self.tag, root)
+        extra.unlink()
+        (root / "SHA256SUMS.sigstore.json").unlink()
+        with self.assertRaisesRegex(ValueError, "asset set"):
+            release.verify_assets(self.sha, self.tag, root)
+
+    def test_sbom_scanner_receives_approved_tree_instead_of_working_tree(self):
+        Path("README.md").write_text("Unapproved working tree")
+        real_run = subprocess.run
+        scanner = str(Path("trivy").resolve())
+
+        def scan(args, **kwargs):
+            if args[0] != scanner:
+                return real_run(args, **kwargs)
+            source = Path(kwargs["cwd"]) / args[-1]
+            self.assertEqual((source / "README.md").read_text(), "Approved source")
+            raw = Path(args[args.index("--output") + 1])
+            raw.write_text(
+                json.dumps(
+                    {
+                        "bomFormat": "CycloneDX",
+                        "components": [{"name": "dependency"}],
+                        "metadata": {"component": {"name": "scanner-root"}},
+                    }
+                )
+            )
+
+        with patch.object(release.subprocess, "run", side_effect=scan):
+            release.source_sbom(self.sha, self.tag, scanner, "sbom.json")
+        component = json.loads(Path("sbom.json").read_text())["metadata"]["component"]
+        self.assertEqual(component["version"], "1.2.0")
+        self.assertIn({"name": "nro:source:revision", "value": self.sha}, component["properties"])
+
+    def test_sbom_from_another_candidate_is_rejected(self):
+        root = self.assets()
+        sbom = json.loads((root / release.FILES[1]).read_text())
+        sbom["metadata"]["component"]["properties"][0]["value"] = "a" * 40
+        (root / release.FILES[1]).write_text(json.dumps(sbom))
+        with self.assertRaisesRegex(ValueError, "SBOM"):
+            release.source_assets(self.sha, self.tag, root)
+
+    def test_every_release_branch_commit_requires_verified_signature(self):
+        release.git("tag", self.tag)
+        Path("README.md").write_text("stabilized")
+        release.git("commit", "-qam", "fix: stabilize")
+        tip = release.git("rev-parse", "HEAD")
+        api = LocalGitHub()
+
+        def verification(method, path):
+            return {"commit": {"verification": {"verified": not path.endswith(self.sha), "reason": "unsigned"}}}
+
+        with patch.object(api, "request", side_effect=verification):
+            with self.assertRaisesRegex(ValueError, self.sha):
+                release.verify_release_commits(api, self.tag, tip)
+        with patch.object(
+            api, "request", return_value={"commit": {"verification": {"verified": True, "reason": "valid"}}}
+        ) as calls:
+            release.verify_release_commits(api, self.tag, tip)
+        self.assertEqual({call.args[1] for call in calls.call_args_list}, {f"/commits/{self.sha}", f"/commits/{tip}"})
+
+    def test_native_ssh_tag_sign_verify_and_retry(self):
+        key = Path("signing-key").resolve()
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key)], check=True)
+        os.environ["RELEASE_TAG_SSH_KEY"] = key.read_text()
+        os.environ["RELEASE_TAG_ALLOWED_SIGNERS"] = "signer@example.com " + Path(str(key) + ".pub").read_text()
+        self.addCleanup(os.environ.pop, "RELEASE_TAG_SSH_KEY", None)
+        self.addCleanup(os.environ.pop, "RELEASE_TAG_ALLOWED_SIGNERS", None)
+        api = LocalGitHub()
+        real_git = release.git
+        remote = {}
+
+        def transport(*args):
+            if "push" in args:
+                remote["sha"] = self.sha
+                return ""
+            if "fetch" in args:
+                return ""
+            return real_git(*args)
+
+        with (
+            patch.object(api, "ref", side_effect=lambda name: remote.get("sha")),
+            patch.object(release, "git", side_effect=transport),
+        ):
+            release.signed_tag(api, "v1.2.0", self.sha)
+            original = real_git("rev-parse", "v1.2.0")
+            release.signed_tag(api, "v1.2.0", self.sha)
+            self.assertEqual(real_git("rev-parse", "v1.2.0"), original)
+            os.environ["RELEASE_TAG_ALLOWED_SIGNERS"] = "other@example.com ssh-ed25519 AAAAinvalid"
+            with self.assertRaises(subprocess.CalledProcessError):
+                release.signed_tag(api, "v1.2.0", self.sha)
+
+    def test_unsigned_existing_tag_is_not_replaced(self):
+        release.git("tag", "v1.2.0")
+        with (
+            patch.dict(os.environ, {"RELEASE_TAG_ALLOWED_SIGNERS": "example"}),
+            patch.object(release, "git", wraps=release.git) as commands,
+        ):
+            real_git = commands._mock_wraps
+            commands.side_effect = lambda *args: "" if "fetch" in args else real_git(*args)
+            with self.assertRaisesRegex(ValueError, "annotated and signed"):
+                release.signed_tag(LocalGitHub(), "v1.2.0", self.sha)
+        self.assertEqual(release.git("cat-file", "-t", "v1.2.0"), "commit")
+
+    def test_draft_stays_unpublished_on_download_verification_failure_and_retry(self):
+        api = LocalGitHub()
+        api.request = unittest.mock.Mock(return_value={"draft": True, "id": 42})
+        with (
+            patch.object(release, "promote"),
+            patch.object(release.subprocess, "run"),
+            patch.object(release, "verify_assets", side_effect=ValueError("invalid signature")),
+        ):
+            with self.assertRaisesRegex(ValueError, "invalid signature"):
+                release.publish(api, self.tag, self.sha)
+        self.assertEqual(api.request.call_count, 1)
+        with (
+            patch.object(release, "promote"),
+            patch.object(release.subprocess, "run"),
+            patch.object(release, "verify_assets") as verify,
+        ):
+            release.publish(api, self.tag, self.sha)
+        self.assertEqual(verify.call_args.args[:2], (self.sha, self.tag))
+        self.assertEqual(
+            api.request.call_args.args, ("PATCH", "/releases/42", {"draft": False, "make_latest": "legacy"})
+        )
 
 
 if __name__ == "__main__":

@@ -18,3 +18,10 @@
 
 /modules/screentest/ @dsx-ai-factory/remediation-orchestrator-screen-test @dsx-ai-factory/remediation-orchestrator-maintainers @dsx-ai-factory/remediation-orchestrator-admins
 /validation/schemas/ @dsx-ai-factory/remediation-orchestrator-screen-test @dsx-ai-factory/remediation-orchestrator-bma @dsx-ai-factory/remediation-orchestrator-maintainers @dsx-ai-factory/remediation-orchestrator-admins
+
+# Signing workflows and helpers require NVIDIA release maintainer review.
+/.github/workflows/ @dsx-ai-factory/remediation-orchestrator-maintainers @dsx-ai-factory/remediation-orchestrator-admins
+/.github/scripts/release.py @dsx-ai-factory/remediation-orchestrator-maintainers @dsx-ai-factory/remediation-orchestrator-admins
+/tools/release/ @dsx-ai-factory/remediation-orchestrator-maintainers @dsx-ai-factory/remediation-orchestrator-admins
+/.github/CODEOWNERS @dsx-ai-factory/remediation-orchestrator-maintainers @dsx-ai-factory/remediation-orchestrator-admins
+/tools/license_check/install_trivy.sh @dsx-ai-factory/remediation-orchestrator-maintainers @dsx-ai-factory/remediation-orchestrator-admins

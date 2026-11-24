@@ -5,6 +5,7 @@
 """Release candidates and source publication for the projected GitHub repository."""
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -18,6 +19,10 @@ from pathlib import Path
 
 VERSION = r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
 TAG = re.compile(rf"v{VERSION}(?:-rc\.([1-9][0-9]*))?\Z")
+ISSUER = "https://token.actions.githubusercontent.com"
+IDENTITY = "https://github.com/dsx-ai-factory/remediation-orchestrator/.github/workflows/release.yml@refs/heads/main"
+FILES = ("nro-source.tar.gz", "nro-source-sbom.cdx.json", "SHA256SUMS", "provenance.json")
+
 BRANCH = re.compile(rf"release/{VERSION}\Z")
 
 
@@ -150,6 +155,7 @@ def select_candidate(api, tag):
     if any(r["tag_name"] == "v" + version and not r["draft"] for r in api.pages("/releases")):
         raise ValueError("this version has already been published")
     custom_notes(version, sha)
+    verify_release_commits(api, tag, sha)
     return {"version": version, "sha": sha}
 
 
@@ -234,7 +240,12 @@ def release_notes(api, tag, expected_sha, output):
         f"{lifecycle}\n\n### Promotion\n\n"
         f"- Approved release candidate: `{tag}`\n"
         f"- Approved source revision: `{sha}`\n"
-        f"- Promotion run: {run_url}\n\n{notes}\n"
+        f"- Promotion run: {run_url}\n\n"
+        "### Verify the source release\n\n"
+        f"Use the [verification instructions](https://github.com/{api.repo}/blob/{git('rev-parse', 'HEAD')}/RELEASE.md#signed-assets-and-consumer-verification).\n"
+        "Only the explicit `nro-source.tar.gz`, SBOM, checksums, and provenance assets are signed; "
+        "GitHub's generated Source code archives are not covered.\n"
+        f"Expected issuer: `{ISSUER}`. Expected artifact identity: `{IDENTITY}`.\n\n{notes}\n"
     )
     # The pinned publication action truncates JavaScript strings at this size.
     # Count UTF-16 code units so astral characters cannot truncate provenance.
@@ -252,10 +263,185 @@ def promote(api, tag, expected_sha):
         raise ValueError("candidate changed after it was selected for promotion")
     stable = "v" + version
     catalog_ref = catalog_reference(api, version, sha)
-    api.ensure_ref("tags/" + stable, sha)
+    signed_tag(api, stable, sha)
     result = prepare(api, stable)
     result["catalog_ref"] = catalog_ref
     return result
+
+
+def verify_release_commits(api, tag, sha):
+    """Check the branch point and every commit introduced during stabilization."""
+    version, _ = parse_tag(tag)
+    first = api.ref(f"tags/v{version}-rc.1")
+    commits = [first, *git("rev-list", f"{first}..{sha}").splitlines()]
+    for commit in commits:
+        verification = api.request("GET", f"/commits/{commit}")["commit"]["verification"]
+        if not verification.get("verified") or verification.get("reason") != "valid":
+            raise ValueError(f"release commit {commit} lacks a verified signature; changing it requires new approval")
+
+
+def signed_tag(api, tag, sha):
+    """Create a native SSH-signed annotated tag, or verify the immutable existing one."""
+    existing = api.ref("tags/" + tag)
+    if existing is not None and existing != sha:
+        raise ValueError(f"tags/{tag} already points to a different commit")
+    with tempfile.TemporaryDirectory() as directory:
+        allowed = Path(directory) / "allowed_signers"
+        allowed.write_text(os.environ["RELEASE_TAG_ALLOWED_SIGNERS"])
+        config = ("-c", "gpg.format=ssh", "-c", f"gpg.ssh.allowedSignersFile={allowed}")
+        auth = ("-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential")
+        if existing is None:
+            key = Path(directory) / "key"
+            key.touch(mode=0o600)
+            key.write_text(os.environ["RELEASE_TAG_SSH_KEY"] + "\n")
+            git(
+                *config,
+                "-c",
+                f"user.signingkey={key}",
+                "-c",
+                "user.name=NRO Release",
+                "-c",
+                f"user.email={os.environ['RELEASE_TAG_SIGNER_EMAIL']}",
+                "tag",
+                "-s",
+                tag,
+                sha,
+                "-m",
+                f"Release {tag}",
+            )
+        else:
+            # Fetch by name without force: a differing local tag must fail closed.
+            git(
+                *auth,
+                "fetch",
+                "origin",
+                f"refs/tags/{tag}:refs/tags/{tag}",
+            )
+        if git("cat-file", "-t", f"refs/tags/{tag}") != "tag":
+            raise ValueError("release tag must be annotated and signed")
+        if git("rev-parse", f"refs/tags/{tag}^{{commit}}") != sha:
+            raise ValueError("signed tag must identify the approved candidate")
+        headers = git("cat-file", "tag", f"refs/tags/{tag}").split("\n\n", 1)[0].splitlines()
+        if headers[:3] != [f"object {sha}", "type commit", f"tag {tag}"]:
+            raise ValueError("signed tag name and direct target must match the release")
+        git(*config, "verify-tag", tag)
+        if existing is None:
+            git(
+                *auth,
+                "push",
+                f"https://github.com/{api.repo}.git",
+                f"refs/tags/{tag}:refs/tags/{tag}",
+            )
+
+
+def digest(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def source_assets(sha, tag, directory):
+    version, _ = parse_tag(tag)
+    if not re.fullmatch(r"[0-9a-f]{40}", sha):
+        raise ValueError("assets require the approved commit SHA")
+    root = Path(directory).resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    archive = root / FILES[0]
+    with archive.open("wb") as output:
+        subprocess.run(
+            ["git", "archive", "--format=tar.gz", f"--prefix=remediation-orchestrator-{version}/", sha],
+            stdout=output,
+            check=True,
+        )
+    sbom = json.loads((root / FILES[1]).read_text())
+    component = sbom["metadata"]["component"]
+    if (
+        sbom.get("bomFormat") != "CycloneDX"
+        or not sbom.get("components")
+        or component.get("version") != version
+        or {"name": "nro:source:revision", "value": sha} not in component.get("properties", [])
+    ):
+        raise ValueError("SBOM does not identify the approved candidate")
+    (root / "SHA256SUMS").write_text("".join(f"{digest(root / name)}  {name}\n" for name in FILES[:2]))
+    statement = {
+        "_type": "https://in-toto.io/Statement/v1",
+        "subject": [{"name": name, "digest": {"sha256": digest(root / name)}} for name in FILES[:3]],
+        "predicateType": "https://slsa.dev/provenance/v1",
+        "predicate": {
+            "buildDefinition": {
+                "buildType": "https://github.com/dsx-ai-factory/remediation-orchestrator/blob/main/RELEASE.md#source-provenance",
+                "externalParameters": {"candidate": tag, "source": sha},
+                "internalParameters": {},
+                "resolvedDependencies": [
+                    {
+                        "uri": "git+https://github.com/dsx-ai-factory/remediation-orchestrator",
+                        "digest": {"gitCommit": sha},
+                    }
+                ],
+            },
+            "runDetails": {
+                "builder": {"id": IDENTITY},
+                "metadata": {
+                    "invocationId": f"https://github.com/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{os.environ['GITHUB_RUN_ID']}/attempts/{os.environ['GITHUB_RUN_ATTEMPT']}"
+                },
+                "byproducts": [{"name": "trusted-workflow", "digest": {"gitCommit": os.environ["GITHUB_SHA"]}}],
+            },
+        },
+    }
+    (root / "provenance.json").write_text(json.dumps(statement, indent=2) + "\n")
+    return {"assets": str(root)}
+
+
+def verify_assets(sha, tag, directory):
+    root = Path(directory)
+    expected = set(FILES) | {name + ".sigstore.json" for name in FILES}
+    if {path.name for path in root.iterdir()} != expected:
+        raise ValueError("release asset set differs from the signed source release")
+    for name in FILES:
+        subprocess.run(
+            [
+                "cosign",
+                "verify-blob",
+                "--bundle",
+                str(root / (name + ".sigstore.json")),
+                "--certificate-identity",
+                IDENTITY,
+                "--certificate-oidc-issuer",
+                ISSUER,
+                str(root / name),
+            ],
+            check=True,
+        )
+    statement = json.loads((root / "provenance.json").read_text())
+    expected_subjects = [{"name": name, "digest": {"sha256": digest(root / name)}} for name in FILES[:3]]
+    definition = statement["predicate"]["buildDefinition"]
+    if (
+        statement.get("_type") != "https://in-toto.io/Statement/v1"
+        or statement.get("predicateType") != "https://slsa.dev/provenance/v1"
+        or statement["subject"] != expected_subjects
+        or definition["externalParameters"] != {"candidate": tag, "source": sha}
+        or definition["resolvedDependencies"]
+        != [{"uri": "git+https://github.com/dsx-ai-factory/remediation-orchestrator", "digest": {"gitCommit": sha}}]
+        or statement["predicate"]["runDetails"]["builder"]["id"] != IDENTITY
+    ):
+        raise ValueError("provenance does not bind the assets to the approved candidate")
+    checksums = "".join(f"{digest(root / name)}  {name}\n" for name in FILES[:2])
+    if (root / "SHA256SUMS").read_text() != checksums:
+        raise ValueError("release checksum mismatch")
+    return {}
+
+
+def publish(api, tag, sha):
+    # Recheck approval and immutable signed tag after upload, including on retries.
+    promote(api, tag, sha)
+    version, _ = parse_tag(tag)
+    stable = "v" + version
+    draft = api.request("GET", f"/releases/tags/{stable}")
+    if not draft["draft"]:
+        raise ValueError("release must remain a draft until verification completes")
+    with tempfile.TemporaryDirectory() as directory:
+        subprocess.run(["gh", "release", "download", stable, "--repo", api.repo, "--dir", directory], check=True)
+        verify_assets(sha, tag, directory)
+    api.request("PATCH", f"/releases/{draft['id']}", {"draft": False, "make_latest": "legacy"})
+    return {}
 
 
 def candidate(api, branch, sha):
@@ -333,9 +519,11 @@ def source_sbom(sha, tag, trivy, output):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("command", choices=["check", "select", "promote", "candidate", "sbom", "notes"])
+    parser.add_argument(
+        "command", choices=["check", "select", "promote", "candidate", "sbom", "notes", "assets", "verify", "publish"]
+    )
     args = parser.parse_args()
-    api = None if args.command == "sbom" else GitHub()
+    api = None if args.command in {"sbom", "assets", "verify"} else GitHub()
     tag = os.environ.get("RELEASE_TAG", "")
     if args.command == "check":
         result = check_candidate(api, tag)
@@ -347,6 +535,12 @@ def main():
         result = release_notes(api, tag, os.environ.get("APPROVED_SHA", ""), os.environ["NOTES_OUTPUT"])
     elif args.command == "sbom":
         result = source_sbom(os.environ["APPROVED_SHA"], tag, os.environ["TRIVY_PATH"], os.environ["SBOM_OUTPUT"])
+    elif args.command == "assets":
+        result = source_assets(os.environ["APPROVED_SHA"], tag, os.environ["ASSET_DIR"])
+    elif args.command == "verify":
+        result = verify_assets(os.environ["APPROVED_SHA"], tag, os.environ["ASSET_DIR"])
+    elif args.command == "publish":
+        result = publish(api, tag, os.environ["APPROVED_SHA"])
     else:
         result = candidate(api, os.environ["RELEASE_BRANCH"], os.environ["SOURCE_SHA"])
     with Path(os.environ["GITHUB_OUTPUT"]).open("a") as output:
