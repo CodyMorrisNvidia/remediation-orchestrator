@@ -102,6 +102,86 @@ def release_tags():
     return tags
 
 
+def candidate_workflow(api):
+    if "CANDIDATE_RUN_ID" in os.environ:
+        expected = f"{api.repo}/.github/workflows/sign-candidate.yml@refs/heads/main"
+        if os.environ.get("GITHUB_WORKFLOW_REF") != expected:
+            raise ValueError("candidate signing must run from the signing workflow on main")
+        return sign_candidate_run(api, os.environ["CANDIDATE_RUN_ID"])
+
+    # Older release branches run this command from their checkout of main.
+    api.request(
+        "POST",
+        "/actions/workflows/sign-candidate.yml/dispatches",
+        {"ref": "main", "inputs": {"run_id": os.environ["GITHUB_RUN_ID"]}},
+    )
+    return {}
+
+
+def sign_candidate_run(api, run_id):
+    if not re.fullmatch(r"[1-9][0-9]*", run_id):
+        raise ValueError("expected a candidate workflow run ID")
+    run = api.request("GET", f"/actions/runs/{run_id}")
+    if (
+        run["workflow_id"] != api.request("GET", "/actions/workflows/release-candidate.yml")["id"]
+        or run["event"] not in ("push", "workflow_dispatch")
+        or (run["head_repository"] or {}).get("full_name") != api.repo
+    ):
+        raise ValueError("expected a release candidate run from this repository")
+    branch, sha = run["head_branch"], run["head_sha"]
+    if not branch or not BRANCH.fullmatch(branch) or not re.fullmatch(r"[0-9a-f]{40}", sha):
+        raise ValueError("expected a release branch and its full source SHA")
+    return candidate(api, branch, sha)
+
+
+def sign_candidate_tag(tag, sha, *, existing):
+    ref = "refs/tags/" + tag
+    auth = ("-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential")
+    with tempfile.TemporaryDirectory() as directory:
+        allowed = Path(directory) / "allowed_signers"
+        allowed.write_text(os.environ["RC_TAG_ALLOWED_SIGNERS"] + "\n")
+        if existing:
+            git(*auth, "fetch", "--no-tags", "origin", f"{ref}:{ref}")
+        else:
+            key = Path(directory) / "key"
+            key.touch(mode=0o600)
+            key.write_text(os.environ["RC_TAG_SSH_KEY"].rstrip() + "\n")
+            git(
+                "-c",
+                "gpg.format=ssh",
+                "-c",
+                f"user.signingkey={key}",
+                "-c",
+                "user.name=NRO Release Candidate",
+                "-c",
+                f"user.email={os.environ['RC_TAG_SIGNER_EMAIL']}",
+                "tag",
+                "-s",
+                "-m",
+                f"Release candidate {tag}",
+                tag,
+                sha,
+            )
+        if git("cat-file", "-t", ref) != "tag" or git("cat-file", "tag", ref).splitlines()[:3] != [
+            f"object {sha}",
+            "type commit",
+            f"tag {tag}",
+        ]:
+            raise ValueError("expected an annotated candidate tag with the requested name and commit")
+        git(
+            "-c",
+            "gpg.openpgp.program=false",
+            "-c",
+            "gpg.x509.program=false",
+            "-c",
+            f"gpg.ssh.allowedSignersFile={allowed}",
+            "verify-tag",
+            ref,
+        )
+        if not existing:
+            git(*auth, "push", "origin", f"{ref}:{ref}")
+
+
 def validate_candidate(api, tag):
     version, rc = parse_tag(tag)
     if rc is None:
@@ -273,16 +353,20 @@ def candidate(api, branch, sha):
     if not tip or not ancestor(first, sha) or not ancestor(sha, tip):
         raise ValueError("branch must be initialized by its rc.1 tag")
     tags = [(name, number) for name, base, number in release_tags() if base == version and number is not None]
-    for name, _ in tags:
+    for name, number in sorted(tags, key=lambda item: item[1], reverse=True):
         if api.ref("tags/" + name) == sha:
+            if number > 1:
+                sign_candidate_tag(name, sha, existing=True)
             return {"tag": name}
     latest = max(tags, key=lambda item: item[1])
     previous_sha = api.ref("tags/" + latest[0])
     if not ancestor(previous_sha, sha):
         return {}
+    if sha not in git("rev-list", "--first-parent", f"{previous_sha}..{tip}").splitlines():
+        raise ValueError("candidate revision must be on the release branch first-parent history")
     number = latest[1] + 1
     tag = f"v{version}-rc.{number}"
-    api.ensure_ref("tags/" + tag, sha)
+    sign_candidate_tag(tag, sha, existing=False)
     return {"tag": tag}
 
 
@@ -348,7 +432,7 @@ def main():
     elif args.command == "sbom":
         result = source_sbom(os.environ["APPROVED_SHA"], tag, os.environ["TRIVY_PATH"], os.environ["SBOM_OUTPUT"])
     else:
-        result = candidate(api, os.environ["RELEASE_BRANCH"], os.environ["SOURCE_SHA"])
+        result = candidate_workflow(api)
     with Path(os.environ["GITHUB_OUTPUT"]).open("a") as output:
         for key, value in result.items():
             print(f"{key}={value}", file=output)

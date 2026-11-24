@@ -46,6 +46,149 @@ class LocalGitHub(release.GitHub):
         raise AssertionError(f"Unexpected request: {method} {path}")
 
 
+class CandidateSigningTest(unittest.TestCase):
+    branch = "release/0.12.0"
+    tag = "v0.12.0-rc.7"
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        cwd = Path.cwd()
+        os.chdir(directory.name)
+        self.addCleanup(os.chdir, cwd)
+        release.git("init", "-q", "-b", self.branch)
+        release.git("config", "user.name", "QA")
+        release.git("config", "user.email", "qa@example.com")
+        release.git("config", "commit.gpgsign", "false")
+        for n in range(1, 7):
+            release.git("commit", "--allow-empty", "-qm", f"candidate {n}")
+            release.git("tag", f"v0.12.0-rc.{n}")
+        release.git("commit", "--allow-empty", "-qm", "reviewed merge")
+        self.sha = release.git("rev-parse", "HEAD")
+        release.git("init", "--bare", "-q", "remote.git")
+        release.git("remote", "add", "origin", str(Path("remote.git").resolve()))
+        release.git("push", "-q", "--tags", "origin", "HEAD")
+        self.api = LocalGitHub()
+        self.run = {
+            "workflow_id": 137,
+            "event": "push",
+            "head_branch": self.branch,
+            "head_sha": self.sha,
+            "head_repository": {"full_name": self.api.repo},
+        }
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", "rc-key"], check=True)
+        env = patch.dict(
+            os.environ,
+            {
+                "RC_TAG_SIGNER_EMAIL": "rc@example.com",
+                "RC_TAG_SSH_KEY": Path("rc-key").read_text(),
+                "RC_TAG_ALLOWED_SIGNERS": "rc@example.com " + Path("rc-key.pub").read_text(),
+            },
+        )
+        env.start()
+        self.addCleanup(env.stop)
+
+    def sign(self):
+        with (
+            patch.object(self.api, "request", side_effect=[self.run, {"id": 137}]) as request,
+            patch.dict(
+                os.environ,
+                GITHUB_WORKFLOW_REF=f"{self.api.repo}/.github/workflows/sign-candidate.yml@refs/heads/main",
+                CANDIDATE_RUN_ID="123",
+            ),
+        ):
+            result = release.candidate_workflow(self.api)
+        self.assertEqual(
+            [call.args for call in request.call_args_list],
+            [
+                ("GET", "/actions/runs/123"),
+                ("GET", "/actions/workflows/release-candidate.yml"),
+            ],
+        )
+        return result
+
+    def test_dispatch_sign_verify_and_retry_after_branch_advances(self):
+        with patch.dict(os.environ, GITHUB_RUN_ID="123"):
+            self.assertEqual(release.candidate_workflow(self.api), {})
+        self.assertEqual(
+            self.api.requests,
+            [
+                (
+                    "POST",
+                    "/actions/workflows/sign-candidate.yml/dispatches",
+                    {"ref": "main", "inputs": {"run_id": "123"}},
+                )
+            ],
+        )
+        release.git("commit", "--allow-empty", "-qm", "later merge")
+        self.assertEqual(self.sign(), {"tag": self.tag})
+        ref = "refs/tags/" + self.tag
+        oid = release.git("rev-parse", ref)
+        self.assertEqual(release.git("cat-file", "-t", ref), "tag")
+        self.assertEqual(release.git("rev-parse", ref + "^{commit}"), self.sha)
+        self.assertEqual(release.git("ls-remote", "--refs", "origin", ref).split()[0], oid)
+        Path("allowed").write_text(os.environ["RC_TAG_ALLOWED_SIGNERS"])
+        release.git("-c", "gpg.ssh.allowedSignersFile=allowed", "verify-tag", ref)
+        del os.environ["RC_TAG_SSH_KEY"]
+        self.assertEqual(self.sign(), {"tag": self.tag})
+        self.assertEqual(release.git("rev-parse", ref), oid)
+        self.assertEqual(release.check_candidate(self.api, self.tag)["sha"], self.sha)
+        self.assertEqual(
+            sum(
+                path.endswith("/dispatches") and payload == {"ref": self.tag} for _, path, payload in self.api.requests
+            ),
+            7,
+        )
+        os.environ["RC_TAG_ALLOWED_SIGNERS"] = ""
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.sign()
+
+    def test_release_branch_workflow_cannot_enter_signing_mode(self):
+        with (
+            patch.dict(
+                os.environ,
+                CANDIDATE_RUN_ID="123",
+                GITHUB_WORKFLOW_REF=f"{self.api.repo}/.github/workflows/sign-candidate.yml@refs/heads/{self.branch}",
+            ),
+            self.assertRaisesRegex(ValueError, "signing workflow on main"),
+        ):
+            release.candidate_workflow(self.api)
+        self.assertEqual(self.api.requests, [])
+
+    def test_unsigned_retry_fails_without_replacing_the_tag(self):
+        release.git("tag", self.tag, self.sha)
+        release.git("push", "origin", "refs/tags/" + self.tag)
+        with self.assertRaisesRegex(ValueError, "annotated candidate"):
+            self.sign()
+        self.assertEqual(release.git("cat-file", "-t", self.tag), "commit")
+
+    def test_rejects_untrusted_run_input_and_unmerged_revisions(self):
+        for field, value in (
+            ("event", "pull_request"),
+            ("workflow_id", 234),
+            ("head_repository", {"full_name": "fork/example"}),
+            ("head_repository", None),
+            ("head_branch", "main"),
+            ("head_sha", "HEAD"),
+        ):
+            with (
+                self.subTest(field=field, value=value),
+                patch.dict(self.run, {field: value}),
+                self.assertRaises(ValueError),
+            ):
+                self.sign()
+        release.git("switch", "-qc", "topic")
+        release.git("commit", "--allow-empty", "-qm", "unmerged change")
+        self.run["head_sha"] = release.git("rev-parse", "HEAD")
+        with self.assertRaisesRegex(ValueError, "initialized"):
+            self.sign()
+        release.git("switch", "-q", self.branch)
+        release.git("merge", "-q", "--no-ff", "--no-edit", "topic")
+        with self.assertRaisesRegex(ValueError, "first-parent"):
+            self.sign()
+        self.assertFalse(release.git("ls-remote", "origin", "refs/tags/" + self.tag))
+
+
 class ReleaseNotesTest(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()

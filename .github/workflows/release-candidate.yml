@@ -15,11 +15,11 @@ permissions:
 
 jobs:
   candidate:
-    if: github.repository == 'dsx-ai-factory/remediation-orchestrator'
+    if: github.repository == 'dsx-ai-factory/remediation-orchestrator' && github.ref_type == 'branch' && startsWith(github.ref_name, 'release/')
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
-      contents: write
+      contents: read
       actions: write
     concurrency:
       group: release-automation
@@ -32,7 +32,7 @@ jobs:
           ref: ${{ github.event.repository.default_branch }}
           fetch-depth: 0
           persist-credentials: false
-      - name: Tag the next release candidate
+      - name: Request the next release candidate
         id: release
         env:
           GH_TOKEN: ${{ github.token }}

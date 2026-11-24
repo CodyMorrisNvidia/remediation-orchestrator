@@ -127,17 +127,60 @@ into `main` first where applicable. These workflows do not open backport PRs.
 Maintainers decide which changes belong in the release, including features and
 breaking changes, and review compatibility and migration needs before promotion.
 
-After `rc.1` exists, **Release candidate** creates the next sequential RC tag for
+After `rc.1` exists, **Release candidate** requests the next sequential RC tag for
 each new release-branch revision delivered by a push. Commit titles, PR metadata,
 and changed file paths do not determine eligibility. Documentation-only and
 test-only pushes also create candidates. A push containing several commits creates
-one candidate at its tip; retrying the same revision reuses its existing tag.
+one candidate at its tip. A delayed push already covered by a newer candidate
+is skipped. **Sign release candidate** runs on `main`, reads the
+branch and commit from the requesting workflow run and pushes an SSH-signed
+annotated tag. On retry it verifies the existing tag before starting checks.
 
 Each generated tag starts candidate checks. For example, two changes merged
 separately can produce `v0.11.0-rc.2` and `v0.11.0-rc.3`. Maintainers may
 also push RC tags explicitly. Candidate checks require the preceding RC number
 to exist and be an ancestor. An invalid sequence fails the workflow after the
 tag is pushed.
+
+### Candidate tag signing
+
+Before the next merge into the release branch, create the GitHub Actions
+environment `rc-signing`. Allow deployments from the `main` branch only and
+require code owner review for workflow changes on `main`.
+Generate a dedicated SSH signing key without a passphrase for the unattended
+job and configure these environment settings.
+
+| Setting | Value |
+| --- | --- |
+| Secret `RC_TAG_SSH_KEY` | Private SSH signing key |
+| Variable `RC_TAG_SIGNER_EMAIL` | Email to record on the tag |
+| Variable `RC_TAG_ALLOWED_SIGNERS` | Trusted entry in the form `signer@example.com ssh-ed25519 <public-key>` |
+
+The signer pushes with the built-in workflow token. To have GitHub display
+**Verified**, register the public signing key on the account that owns the
+verified tagger email. Maintainers can verify the signature locally with the
+public key and fingerprint obtained through a trusted channel.
+
+For example, after the merge that creates `v0.12.0-rc.7`, fetch and verify the
+tag. Check that the first three lines identify the merge SHA, `type commit`
+and `tag v0.12.0-rc.7`.
+
+```sh
+set -e
+tag=v0.12.0-rc.7
+signers=/path/to/rc_allowed_signers
+git fetch origin "refs/tags/$tag:refs/tags/$tag"
+git cat-file tag "refs/tags/$tag" | sed -n '1,3p'
+git -c gpg.openpgp.program=false -c gpg.x509.program=false \
+    -c gpg.ssh.allowedSignersFile="$signers" verify-tag "refs/tags/$tag"
+git rev-parse "refs/tags/$tag^{commit}"
+```
+
+The branch workflow loads the candidate helper from the default branch.
+Existing release branches pick up signing on the next merge after this change
+lands on `main`. The first tag that starts each cycle still comes from a
+maintainer. To rerun checks for a historical unsigned candidate, run
+**Release** with its tag and `promote=false`.
 
 ### Candidate Checks
 
