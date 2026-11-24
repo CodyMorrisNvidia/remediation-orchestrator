@@ -35,6 +35,32 @@ js_test(
     entry_point = "bundle_test.mjs",
 )
 
+vite_bin.vite(
+    name = "extension_bundle",
+    srcs = [
+        "extension.tsx",
+        "extension-template.html",
+        "vite.extension.config.ts",
+        ":node_modules/@nvidia/remediation-orchestrator-frontend",
+    ] + FRONTEND_NPM_DEPS,
+    args = ["build --config vite.extension.config.ts"],
+    chdir = package_name(),
+    out_dirs = ["extension-dist"],
+    tags = ["no-sandbox"],
+)
+
+js_test(
+    name = "extension_test",
+    size = "small",
+    args = ["$(rootpath :extension_bundle)"],
+    data = [
+        "extension.tsx",
+        ":extension_bundle",
+        ":node_modules/@nvidia/remediation-orchestrator-frontend",
+    ] + FRONTEND_NPM_DEPS,
+    entry_point = "extension_test.mjs",
+)
+
 tsc_bin.tsc_test(
     name = "typecheck_test",
     args = ["--project tsconfig.json"],
@@ -42,8 +68,11 @@ tsc_bin.tsc_test(
     data = [
         "bundle_test.mjs",
         "consumer.ts",
+        "extension.tsx",
+        "extension_test.mjs",
         "tsconfig.json",
         "vite.config.ts",
+        "vite.extension.config.ts",
         ":node_modules/@nvidia/remediation-orchestrator-frontend",
         "//:node_modules/@types/node",
         "//:node_modules/@types/react",

@@ -144,6 +144,7 @@ npm_package(
     name = "package",
     srcs = [
         "third_party/clsx.LICENSE.txt",
+        ":all_templates",
         ":frontend_srcs",
         ":package_manifest",
         "//:LICENSE",
@@ -361,7 +362,9 @@ filegroup(
     srcs = [
         ":js_copy_to_bin",
         "//moduleloader:templates_copy_to_bin",
+        "//modules/agent:tailwind_srcs",
         "//modules/agent:templates_copy_to_bin",
+        "//modules/featureflags:templates_copy_to_bin",
         "//modules/history:templates_copy_to_bin",
         "//modules/insights:templates_copy_to_bin",
         "//modules/screentest:templates_copy_to_bin",
@@ -371,6 +374,8 @@ filegroup(
         "//sdk/htmlutil:templates_copy_to_bin",
         "//sdk/replserver:templates_copy_to_bin",
         "//sdk/scriptserver:templates_copy_to_bin",
+        "//sdk/tenant:tailwind_srcs",
+        "//sdk/workflowserver:tailwind_srcs",
         "//sdk/workflowserver:templates_copy_to_bin",
         "//ui/webcomponents:ts_copy_to_bin",
     ],

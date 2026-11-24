@@ -12,5 +12,5 @@
         "noEmit": true,
         "types": ["node", "@nvidia/remediation-orchestrator-frontend/types"]
     },
-    "include": ["consumer.ts", "vite.config.ts", "bundle_test.mjs"]
+    "include": ["*.ts", "*.tsx", "*.mjs"]
 }

@@ -152,6 +152,13 @@ copy_to_bin(
     visibility = ["//visibility:public"],
 )
 
+# Agent details also render styled markup from Go.
+copy_to_bin(
+    name = "tailwind_srcs",
+    srcs = ["agent_ui.go"],
+    visibility = ["//visibility:public"],
+)
+
 filegroup(
     name = "templates",
     srcs = [

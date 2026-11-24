@@ -129,8 +129,52 @@ application; importing TypeScript declarations does not register them.
 
 The package's internal directories are implementation details. Consumers do
 not need source-path aliases or paths into Bazel output directories.
-Application entry points, the main application's Vite configuration, and asset
-manifest conventions are not exported by this component package.
+Use the build helper below to extend the shared application itself.
 
 `//sdk/frontend_consumer:bundle_test` builds a separate consumer and
 checks its generated JavaScript and extracted component styles.
+
+## Extending the shared application
+
+The `/vite` export provides `createFrontendConfig(env, options)` for applications
+that build the shared frontend together with their own entries. It is native
+JavaScript with TypeScript declarations so Vite can load it from a linked package
+without transpiling dependencies. Importing it does not install packages or read
+the standalone application's development environment variables.
+
+```ts
+import { defineConfig, mergeConfig } from 'vite'
+import { resolve } from 'node:path'
+import { createFrontendConfig } from '@nvidia/remediation-orchestrator-frontend/vite'
+
+export default defineConfig((env) => {
+    return mergeConfig(
+        createFrontendConfig(env, {
+            entries: {
+                'extensions/status.tsx': resolve(__dirname, 'status.tsx'),
+            },
+            tailwindSources: [resolve(__dirname, 'templates/**/*.html')],
+        }),
+        { build: { outDir: resolve(__dirname, 'dist') } }
+    )
+})
+```
+
+Entry values and Tailwind source paths must be absolute; Tailwind paths can
+include globs. Entry names must be relative JavaScript or TypeScript filenames
+and cannot replace shared entries. The shared application's existing manifest
+keys, such as `bundle.js` and `charts/index.ts`, remain available. Additional
+entries gain manifest keys matching their configured names, while the original
+manifest graph is preserved for stylesheet lookup.
+
+In this example, templates use `extensions/status.tsx` with the existing
+`staticBundle` and `staticEntry` helpers. The same name resolves at
+`/extensions/status.tsx` in the dev server. Output assets still have content
+hashes. Additional Vite settings, including deployment-specific server options,
+can be supplied with `mergeConfig`.
+
+Include the linked package, consumer source files, and every template matched by
+`tailwindSources` in the Bazel Vite target's inputs. The package includes the
+shared template sources for Tailwind scanning. Use `//sdk/frontend_consumer` as
+a build example; its `extension_test` checks a combined production build and the
+corresponding development entry URL.

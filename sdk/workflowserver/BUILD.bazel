@@ -61,6 +61,13 @@ copy_to_bin(
     visibility = ["//visibility:public"],
 )
 
+# Status styles are chosen in Go before the template is rendered.
+copy_to_bin(
+    name = "tailwind_srcs",
+    srcs = ["workflows_ui.go"],
+    visibility = ["//visibility:public"],
+)
+
 filegroup(
     name = "templates",
     srcs = [

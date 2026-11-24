@@ -5,6 +5,7 @@
     "license": "Apache-2.0",
     "type": "module",
     "exports": {
+        "./vite": "./frontend-config.js",
         "./components/*": "./components/*.tsx",
         "./charts/*": "./components/charts/*.ts",
         "./styles.css": "./frontend.css",
