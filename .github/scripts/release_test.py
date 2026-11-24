@@ -52,21 +52,23 @@ class CatalogPromotion(unittest.TestCase):
                     helper_sha = git("rev-parse", "HEAD")
                     api = Mock()
                     api.ref.return_value = sha if retry else None
+                    sign = Mock()
                     with patch.dict(
                         PROMOTE.__globals__,
                         select_candidate=lambda *_: {"version": "1.2.3", "sha": sha},
+                        signed_tag=sign,
                         prepare=lambda *_: {"sha": sha},
                     ):
                         if kind not in {"file", "executable"} and not retry:
                             with self.assertRaisesRegex(ValueError, "regular MODULES.md"):
                                 PROMOTE(api, "v1.2.3-rc.1", sha)
-                            api.ensure_ref.assert_not_called()
+                            sign.assert_not_called()
                         else:
                             result = PROMOTE(api, "v1.2.3-rc.1", sha)
                             self.assertEqual(
                                 result["catalog_ref"], sha if kind in {"file", "executable"} else helper_sha
                             )
-                            api.ensure_ref.assert_called_once_with("tags/v1.2.3", sha)
+                            sign.assert_called_once_with(api, "v1.2.3", sha)
                     os.chdir(previous)
 
 

@@ -187,131 +187,74 @@ and approving a new RC. Once that tag exists, follow
 
 ### Final Publication
 
-Run **Release** from the default branch with `tag=vX.Y.Z-rc.N` and `promote=true`.
-This manual action records that QA approval was obtained outside GitHub. The
-`release-signing` environment separately requires maintainer approval for signing.
+After QA approves a candidate, run **Release** from `main` with its
+`vX.Y.Z-rc.N` tag and `promote=true`. The workflow records the commit before
+it enters the release queue. A maintainer approves signing through the
+`release-signing` environment.
 
-The selected RC must belong to the matching release branch; it need not be the
-latest RC. The workflow records its SHA before entering the release queue and
-rejects a moved tag or an already published version. It creates stable tag
-`vX.Y.Z` at that exact SHA, never at an implicitly selected branch tip.
+The workflow checks GitHub's commit signatures from the first RC through the
+approved candidate. For a patch release it checks every new commit since the
+previous stable tag in that minor series, including fixes made before the
+first RC. An unsigned commit blocks promotion. Signing it changes its SHA and
+requires a new candidate and QA approval.
 
-The GitHub release contains an explicitly generated source archive, checksums,
-a signed CycloneDX source dependency SBOM, signed provenance, and the selected
-version's notes. The workflow reads the notes from the approved
-source SHA and prepares the complete body before creating the stable tag.
-Trusted workflow helpers come from the default branch. The body includes an
-Experimental project notice and a Promotion section recording the approved RC
-tag, source SHA, and promotion-run URL. See
-[SECURITY.md](SECURITY.md#release-dependency-sbom) for the SBOM's coverage.
+The workflow reads the release notes and `MODULES.md` from the approved commit.
+It adds the project lifecycle, candidate tag, commit and workflow run to the
+notes. On a publication retry for an older tag without a catalog, the notes
+link to the catalog at the workflow revision.
 
-Archive and SBOM generation use the approved commit. The workflow runs from
-`main` and pins its trusted helper checkout to that workflow's commit, independently
-of the candidate. It signs the final files with keyless Cosign, verifies every
-signature and provenance subject, then creates and verifies an SSH-signed stable
-tag. It checks GitHub's signature verification for the first RC commit and every
-commit introduced on the release branch through the approved SHA. A failed or
-unsigned commit blocks promotion. Signing such a commit changes its SHA: the
-publisher cannot repair it, preserve the approved SHA, and meet the signed-commit
-requirement at the same time. Obtain a newly approved signed candidate history or
-an explicit policy exception before proceeding; never rewrite approved history
-as part of publication.
+The workflow signs and verifies the release files, then creates an SSH-signed
+tag at the approved commit. It uploads the files to a draft, downloads them
+from that draft and verifies them again before publication. If publication
+fails, retry with the same RC. Investigate any unexpected draft attachment
+before removing it. See [Retry and Recovery](#retry-and-recovery).
 
-The release stays a draft during upload. Before publishing, the workflow downloads
-all draft attachments, rejects missing or unexpected assets, and repeats signature,
-checksum, source-SHA, candidate-tag, and provenance-subject verification. Any failure
-leaves the draft unpublished. Retries regenerate and replace the complete asset
-set and body, reuse and reverify the same signed tag, and reject conflicting,
-lightweight, unsigned, or untrusted existing stable tags. No retry moves a tag.
-An unexpected attachment must be investigated and removed from the draft before
-retrying; it is never silently included in a signed release.
+### Verify a source release
 
-### Signed assets and consumer verification
+NRO ships source. Build from `nro-source.tar.gz` after verification. GitHub
+also generates zip and tar archives for every tag. The release signatures
+cover the files below.
 
-Exactly these four files have a corresponding `<filename>.sigstore.json` bundle:
+| File | Contents |
+| --- | --- |
+| `nro-source.tar.gz` | Source tree at the approved commit |
+| `nro-source-sbom.cdx.json` | [CycloneDX source dependency inventory](SECURITY.md#release-dependency-sbom) |
+| `SHA256SUMS` | SHA-256 checksums for the archive and SBOM |
+| `provenance.json` | Candidate tag, source commit and digests of the other files |
 
-- `nro-source.tar.gz`: `git archive` of the approved SHA, with a versioned prefix.
-- `nro-source-sbom.cdx.json`: the CycloneDX source dependency inventory.
-- `SHA256SUMS`: SHA-256 digests of the archive and SBOM.
-- `provenance.json`: an in-toto statement with SLSA v1 provenance for those three files.
+Each file has a matching `.sigstore.json` signature bundle. To verify a
+release, install Git with SSH signing support, GitHub CLI, Python 3 and
+Cosign v3.0.2. Obtain the maintainer's SSH allowed-signers entry through a
+trusted channel and confirm the key fingerprint. Save the entry outside the
+download directory.
 
-The bundles are verification evidence, not recursively signed payloads. Release
-notes are presentation metadata; the selected candidate's reviewed notes remain
-in the signed source archive. GitHub's automatically generated **Source code
-(zip)** and **Source code (tar.gz)** links are separate, unsigned archive products.
-They are not the signed `nro-source.tar.gz`, are not in `SHA256SUMS` or provenance,
-and must not be substituted for it. Consumers requiring authenticated archive
-bytes must download the explicit asset. The signed Git tag authenticates the Git
-revision, not GitHub's generated archive bytes. No binaries or images are published.
-
-With GitHub CLI, Cosign v3.0.2, and `sha256sum` installed, run from a trusted
-clone of main with no existing `release-assets` directory (change `version`
-to the release being verified):
+Run these commands from a trusted checkout of `main`. Set `version` to the
+stable tag and `signers` to the file containing the trusted entry.
 
 ```sh
+set -e
 version=v0.12.0
-repo=dsx-ai-factory/remediation-orchestrator
-mkdir release-assets
-cd release-assets
-gh release download "$version" --repo "$repo"
-for name in nro-source.tar.gz nro-source-sbom.cdx.json SHA256SUMS provenance.json; do
-  cosign verify-blob \
-    --bundle "$name.sigstore.json" \
-    --certificate-oidc-issuer https://token.actions.githubusercontent.com \
-    --certificate-identity https://github.com/dsx-ai-factory/remediation-orchestrator/.github/workflows/release.yml@refs/heads/main \
-    "$name" || exit 1
-done
-sha256sum --check SHA256SUMS
+signers=/path/to/allowed_signers
+assets=$(mktemp -d)
+git fetch origin --tags
+gh release download "$version" --repo dsx-ai-factory/remediation-orchestrator --dir "$assets"
+python3 -I .github/scripts/release.py verify-release "$version" "$assets" "$signers"
 ```
 
-The identity is `release.yml@refs/heads/main`, because promotion runs on main;
-it is independent of the source RC and stable tag. Never replace it with a
-wildcard or `@refs/tags/...`. A repository or workflow rename is a signing identity
-migration requiring consumer notification and a supported-release transition.
-
-Verify the native Git tag separately. Obtain the approved release signer's public
-SSH key and fingerprint from the maintainers through a trusted channel, and save
-its allowed-signers entry as `../allowed_signers` before running:
-
-```sh
-git fetch origin "refs/tags/$version:refs/tags/$version"
-git -c gpg.format=ssh -c gpg.ssh.allowedSignersFile="$PWD/../allowed_signers" verify-tag "$version"
-git rev-parse "$version^{commit}"
-```
-
-Compare that commit with the approved source revision in the release notes.
-The source revision in provenance, not the main workflow commit, is the revision
-to build. After the signature checks above, repeat the publisher's provenance and
-exact-asset checks using the trusted helper from your main checkout:
-
-```sh
-approved_sha=$(git rev-parse "$version^{commit}")
-candidate=$(python3 -c 'import json; print(json.load(open("provenance.json"))["predicate"]["buildDefinition"]["externalParameters"]["candidate"])')
-git fetch origin "refs/tags/$candidate:refs/tags/$candidate"
-test "$(git rev-parse "$candidate^{commit}")" = "$approved_sha" || exit 1
-APPROVED_SHA="$approved_sha" RELEASE_TAG="$candidate" \
-  ASSET_DIR="$PWD" GITHUB_OUTPUT=/dev/null \
-  python3 ../.github/scripts/release.py verify
-```
+The verifier checks the stable tag's SSH signature, its name and the commit
+it shares with the RC. It checks the complete set of files, their checksums
+and the signed provenance. Cosign must report the issuer
+`https://token.actions.githubusercontent.com` and the signing identity
+`https://github.com/dsx-ai-factory/remediation-orchestrator/.github/workflows/release.yml@refs/heads/main`.
+A failed check exits with an error.
 
 ### Source provenance
 
-This is source-packaging provenance, not a claim of SLSA Build Level 3 or evidence
-about a compiled binary. The build type is this section's URL. The recipe archives
-the approved Git tree, inventories source dependencies with Trivy, and computes
-checksums. The statement subjects bind the archive, SBOM, and checksum bytes.
-External parameters identify the approved candidate tag and source SHA;
-`resolvedDependencies` identifies the source repository and commit. The builder
-is the exact main release workflow identity. Run metadata records the GitHub run
-and attempt; `trusted-workflow` records the main workflow/helper commit separately.
-Cosign signs the final statement as a blob using the same identity and transparency
-infrastructure as the other assets. The publisher verifies its signature, subjects,
-and candidate binding before publication.
-
-The candidate must contain a regular `MODULES.md` file before a new stable tag
-is created. When retrying an older tag without that file, the catalog link uses
-the trusted workflow helper revision; it describes that revision rather than
-the older release.
+The release workflow packages the approved Git tree and runs Trivy against
+that source. The signed in-toto statement records the digests of the source
+archive, SBOM and checksum file. Its SLSA provenance identifies the candidate
+tag and commit used for packaging. The run details identify the workflow
+revision and the GitHub Actions attempt that produced the files.
 
 ## Which Version Should I Use?
 
@@ -362,54 +305,34 @@ distribution remains governed by its existing contribution policy. Apache source
 preparation does not announce public availability. Earlier evaluation-only
 releases must continue from pre-conversion revisions with their original terms.
 
-- Enable GitHub Actions and allow the actions referenced by the release and CI
-  workflows. Automation uses the built-in `GITHUB_TOKEN`; no additional release
-  token is required. Existing CI credentials are still needed. Native tag signing
-  additionally requires the protected SSH signing secret described below.
-- Protect `main` and `release/**` with required signed commits, reviews, and existing CI checks. Allow
-  release-branch creation before checks have run on the new branch.
-- Protect release tags against updates/deletions. Creation rules must allow
-  maintainers to push RC tags and workflows to create release branches and tags.
+- Enable the actions used by the release and CI workflows. The candidate job
+  uses `actions: write` to start checks. The promotion job uses `contents: write`
+  to push the stable tag and publish the release, and `id-token: write` for Cosign.
+- Protect `main` and `release/**` with signed commits, required reviews and CI
+  checks. Allow the workflow to create a release branch before its first checks.
+  Require NVIDIA maintainer review for signing workflow and helper changes.
+- Protect release tags from updates and deletion. Allow maintainers to create
+  RC tags and restrict stable tag creation to the release publisher.
 
-#### Signing prerequisites
+#### Signing setup
 
-Before enabling publication, maintainers must configure and record:
+Create the `release-signing` environment. Restrict deployments to `main`,
+require NVIDIA maintainer approval and prevent self-approval.
 
-- A `release-signing` environment restricted to protected `main`, with required
-  NVIDIA maintainer approval and prevention of self-approval. Store the native
-  tag-signing private SSH key as environment secret `RELEASE_TAG_SSH_KEY`. Store
-  its trusted public-key entry as repository variable `RELEASE_TAG_ALLOWED_SIGNERS`
-  (for example `signer@example.com ssh-ed25519 <public-key>`). Set repository
-  variable `RELEASE_TAG_SIGNER_EMAIL` to the signing account's verified email;
-  use that same email as the allowed-signers principal. Publish that
-  public key and fingerprint through a trusted maintainer channel. Consumers
-  need the public entry, never the private secret. Use a dedicated approved
-  release identity; register its public signing key with the owning GitHub account.
-- Protect `.github/workflows/`, `.github/scripts/release.py`, and signing identity
-  configuration with required CODEOWNERS review by NVIDIA maintainers. Protect
-  `main`, `release/**`, and release tags against force updates and deletions;
-  permit only the approved release actors to create stable tags. Do not grant
-  signing secrets or OIDC permissions to untrusted PR jobs. Permit `contents: write`
-  for tag/draft publication and `id-token: write` for the promotion job only.
-- Accept the exact repository/workflow identity above for the supported artifact
-  lifetime. If a shared corporate identity, non-NVIDIA workflow approval, a
-  repository move, or an ecosystem-native signature changes that assumption,
-  obtain Product Security/Secure Signing approval for the replacement approach.
-- Record the release scope, nSpect/release evidence, responsible owner, expected
-  issuer/identity, approved SSH fingerprint, approval, and successful signing and
-  verification run. Existing unsigned release-branch commits are a release
-  blocker even when the final tip is signed. Existing lightweight RC tags remain
-  immutable internal candidate selectors; they are not published releases or
-  artifact signatures. New published stable tags must be native signed tags.
+Use a dedicated SSH key for stable tags. Register its public key as a signing
+key on the release account. Configure these values in GitHub.
 
-Keyless artifact signing does not replace native Git tag signing. The signing
-requirements cover release commits, published tags, every distributed payload,
-and the CycloneDX SBOM. RC signing parity and the broader branching/cadence
-recommendations are not prerequisites for this source-only publication change;
-RCs continue to dispatch validation without publishing assets.
+| Setting | Value |
+| --- | --- |
+| Environment secret `RELEASE_TAG_SSH_KEY` | Private SSH signing key |
+| Repository variable `RELEASE_TAG_SIGNER_EMAIL` | Verified email on the release account |
+| Repository variable `RELEASE_TAG_ALLOWED_SIGNERS` | Public key entry in the form `signer@example.com ssh-ed25519 <public-key>`, using the same verified email |
 
-Candidate checks use explicit dispatches with `actions: write`, rather than
-relying on workflow-created branch or tag pushes to trigger another workflow.
+Give users the allowed-signers entry and fingerprint through a trusted
+channel. Record the release owner, approval, workflow identity, SSH fingerprint
+and verification run with the release. A change to the repository or workflow
+name changes the Cosign identity. Coordinate that change with the signing
+owner and publish updated verification instructions before the next release.
 
 ### Retry and Recovery
 

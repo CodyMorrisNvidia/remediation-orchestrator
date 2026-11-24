@@ -43,7 +43,7 @@ jobs:
         id: ref
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 .github/scripts/release.py select
+        run: python3 -I .github/scripts/release.py select
 
   check:
     if: github.repository == 'dsx-ai-factory/remediation-orchestrator' && !inputs.promote
@@ -66,13 +66,12 @@ jobs:
       - name: Prepare release branch and start candidate checks
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 .github/scripts/release.py check
+        run: python3 -I .github/scripts/release.py check
 
   promote:
     environment: release-signing
     env:
       APPROVED_SHA: ${{ needs.select.outputs.sha }}
-      ASSET_DIR: ${{ runner.temp }}/release-assets
       RELEASE_TAG_ALLOWED_SIGNERS: ${{ vars.RELEASE_TAG_ALLOWED_SIGNERS }}
       RELEASE_TAG_SIGNER_EMAIL: ${{ vars.RELEASE_TAG_SIGNER_EMAIL }}
     needs: select
@@ -99,9 +98,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           APPROVED_SHA: ${{ needs.select.outputs.sha }}
           NOTES_OUTPUT: ${{ runner.temp }}/release-notes.md
-        run: python3 .github/scripts/release.py notes
+        run: python3 -I .github/scripts/release.py notes
       - name: Create asset directory
-        run: mkdir -p "$ASSET_DIR"
+        run: |
+          mkdir "$RUNNER_TEMP/release-assets"
+          echo "ASSET_DIR=$RUNNER_TEMP/release-assets" >> "$GITHUB_ENV"
       - name: Install Cosign
         uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
         with:
@@ -116,23 +117,24 @@ jobs:
           SBOM_OUTPUT: ${{ runner.temp }}/release-assets/nro-source-sbom.cdx.json
         # Archive the approved commit before creating the stable tag. The current
         # checkout supplies trusted helpers, not the source being inventoried.
-        run: python3 .github/scripts/release.py sbom
+        run: python3 -I .github/scripts/release.py sbom
       - name: Prepare source archive, checksums, and provenance
-        run: python3 .github/scripts/release.py assets
+        run: python3 -I .github/scripts/release.py assets
       - name: Sign release files
         run: |
           for name in nro-source.tar.gz nro-source-sbom.cdx.json SHA256SUMS provenance.json; do
             cosign sign-blob --yes --bundle "$ASSET_DIR/$name.sigstore.json" "$ASSET_DIR/$name"
           done
       - name: Verify signatures and candidate provenance
-        run: python3 .github/scripts/release.py verify
+        run: python3 -I .github/scripts/release.py verify
       - name: Promote the selected candidate
         id: release
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG_SSH_KEY: ${{ secrets.RELEASE_TAG_SSH_KEY }}
-        run: python3 .github/scripts/release.py promote
+        run: python3 -I .github/scripts/release.py promote
       - name: Upload signed assets to draft release
+        id: draft
         uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3.0.3
         with:
           tag_name: ${{ steps.release.outputs.tag }}
@@ -150,4 +152,5 @@ jobs:
       - name: Verify uploaded draft and publish
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 .github/scripts/release.py publish
+          RELEASE_ID: ${{ steps.draft.outputs.id }}
+        run: python3 -I .github/scripts/release.py publish

@@ -294,6 +294,8 @@ class ReleaseNotesTest(unittest.TestCase):
         self.assertIn("append_body: false", workflow)
         self.assertIn("generate_release_notes: false", workflow)
         self.assertIn("files: ${{ runner.temp }}/release-assets/*", workflow)
+        self.assertNotIn("runner.temp", workflow.split("\n  promote:\n")[1].split("    steps:")[0])
+        self.assertIn("RELEASE_ID: ${{ steps.draft.outputs.id }}", workflow)
         self.assertIn("draft: true", workflow)
         self.assertIn("github.ref == 'refs/heads/main'", workflow)
         self.assertIn("id-token: write", workflow)
@@ -409,6 +411,8 @@ class SigningTest(unittest.TestCase):
                 return real_run(args, **kwargs)
             source = Path(kwargs["cwd"]) / args[-1]
             self.assertEqual((source / "README.md").read_text(), "Approved source")
+            config = Path(args[args.index("--config") + 1])
+            self.assertEqual(config, Path(release.__file__).resolve().parents[2] / "tools/license_check/trivy.yaml")
             raw = Path(args[args.index("--output") + 1])
             raw.write_text(
                 json.dumps(
@@ -453,6 +457,22 @@ class SigningTest(unittest.TestCase):
             release.verify_release_commits(api, self.tag, tip)
         self.assertEqual({call.args[1] for call in calls.call_args_list}, {f"/commits/{self.sha}", f"/commits/{tip}"})
 
+    def test_unsigned_patch_fix_before_first_candidate_blocks_promotion(self):
+        release.git("tag", "v1.2.0")
+        release.git("commit", "--allow-empty", "-qm", "fix: patch change")
+        fix = release.git("rev-parse", "HEAD")
+        release.git("commit", "--allow-empty", "-qm", "docs: release notes")
+        tag = "v1.2.1-rc.1"
+        release.git("tag", tag)
+        api = LocalGitHub()
+
+        def verification(method, path):
+            return {"commit": {"verification": {"verified": not path.endswith(fix), "reason": "valid"}}}
+
+        with patch.object(api, "request", side_effect=verification):
+            with self.assertRaisesRegex(ValueError, fix):
+                release.verify_release_commits(api, tag, release.git("rev-parse", tag))
+
     def test_native_ssh_tag_sign_verify_and_retry(self):
         key = Path("signing-key").resolve()
         subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key)], check=True)
@@ -480,6 +500,30 @@ class SigningTest(unittest.TestCase):
             original = real_git("rev-parse", "v1.2.0")
             release.signed_tag(api, "v1.2.0", self.sha)
             self.assertEqual(real_git("rev-parse", "v1.2.0"), original)
+            real_git("tag", self.tag)
+            allowed = Path("allowed")
+            allowed.write_text(os.environ["RELEASE_TAG_ALLOWED_SIGNERS"])
+            root = self.assets()
+            with patch.object(release, "verify_assets", wraps=release.verify_assets) as verify:
+                # Exercise real Git verification. Only the Cosign subprocess is stubbed.
+                real_run = subprocess.run
+
+                def verify_blob(args, **kwargs):
+                    if args[0] == "cosign":
+                        return
+                    return real_run(args, **kwargs)
+
+                with patch.object(subprocess, "run", side_effect=verify_blob):
+                    release.verify_source_release("v1.2.0", root, allowed)
+                    verify.assert_called_once_with(self.sha, self.tag, root)
+                    real_git("update-ref", "refs/tags/v1.2.1", original)
+                    with self.assertRaisesRegex(ValueError, "signed tag name"):
+                        release.verify_source_release("v1.2.1", root, allowed)
+                    statement = json.loads((root / "provenance.json").read_text())
+                    statement["predicate"]["buildDefinition"]["externalParameters"]["candidate"] = "v1.3.0-rc.1"
+                    (root / "provenance.json").write_text(json.dumps(statement))
+                    with self.assertRaisesRegex(ValueError, "version and commit"):
+                        release.verify_source_release("v1.2.0", root, allowed)
             os.environ["RELEASE_TAG_ALLOWED_SIGNERS"] = "other@example.com ssh-ed25519 AAAAinvalid"
             with self.assertRaises(subprocess.CalledProcessError):
                 release.signed_tag(api, "v1.2.0", self.sha)
@@ -498,24 +542,53 @@ class SigningTest(unittest.TestCase):
 
     def test_draft_stays_unpublished_on_download_verification_failure_and_retry(self):
         api = LocalGitHub()
-        api.request = unittest.mock.Mock(return_value={"draft": True, "id": 42})
+        root = self.assets()
+        assets = [{"name": p.name, "id": n} for n, p in enumerate(sorted(root.iterdir()), 1)]
+        api.request = unittest.mock.Mock(return_value={"draft": True, "id": 42, "tag_name": "v1.2.0"})
+        api.pages = unittest.mock.Mock(return_value=assets)
+
+        def download(args, stdout, check):
+            asset_id = int(args[-1].rsplit("/", 1)[1])
+            asset = assets[asset_id - 1]
+            self.assertEqual(args[-1], f"repos/{api.repo}/releases/assets/{asset_id}")
+            stdout.write((root / asset["name"]).read_bytes())
+
         with (
-            patch.object(release, "promote"),
-            patch.object(release.subprocess, "run"),
-            patch.object(release, "verify_assets", side_effect=ValueError("invalid signature")),
+            patch.object(release, "validate_candidate", return_value=("1.2.0", self.sha)),
+            patch.object(release, "signed_tag") as verify_tag,
+            patch.object(release.subprocess, "run", side_effect=download),
+            patch.object(release, "verify_assets", side_effect=ValueError("invalid signature")) as verify,
         ):
             with self.assertRaisesRegex(ValueError, "invalid signature"):
-                release.publish(api, self.tag, self.sha)
-        self.assertEqual(api.request.call_count, 1)
-        with (
-            patch.object(release, "promote"),
-            patch.object(release.subprocess, "run"),
-            patch.object(release, "verify_assets") as verify,
-        ):
-            release.publish(api, self.tag, self.sha)
-        self.assertEqual(verify.call_args.args[:2], (self.sha, self.tag))
-        self.assertEqual(
-            api.request.call_args.args, ("PATCH", "/releases/42", {"draft": False, "make_latest": "legacy"})
+                release.publish(api, self.tag, self.sha, "42")
+            api.request.assert_called_once_with("GET", "/releases/42")
+            verify_tag.assert_not_called()
+
+            def verify_download(sha, tag, directory):
+                self.assertEqual((sha, tag), (self.sha, self.tag))
+                for asset in assets:
+                    name = asset["name"]
+                    self.assertEqual((Path(directory) / name).read_bytes(), (root / name).read_bytes())
+
+            verify.side_effect = verify_download
+            api.pages.side_effect = [assets, assets[:-1]]
+            with self.assertRaisesRegex(ValueError, "changed during verification"):
+                release.publish(api, self.tag, self.sha, "42")
+            self.assertNotIn("PATCH", [call.args[0] for call in api.request.call_args_list])
+
+            api.pages.side_effect = None
+            with (
+                patch("sys.argv", ["release.py", "publish"]),
+                patch.object(release, "GitHub", return_value=api),
+                patch.dict(
+                    os.environ, RELEASE_TAG=self.tag, APPROVED_SHA=self.sha, RELEASE_ID="42", GITHUB_OUTPUT="output"
+                ),
+            ):
+                release.main()
+            verify_tag.assert_called_with(api, "v1.2.0", self.sha, create=False)
+        api.pages.assert_called_with("/releases/42/assets")
+        api.request.assert_called_with(
+            "PATCH", "/releases/42", {"tag_name": "v1.2.0", "draft": False, "make_latest": "legacy"}
         )
 
 
