@@ -50,6 +50,10 @@ named controller field, return it from the accessor, and forward its
 The module passes its orchestration type, `LaunchLifecycle`, worker, and
 `ControllerConfig` to `NewController`. Embedding the controller also supplies
 `ScheduleSpecs()`; the module loader installs the declared polling schedule.
+
+`controller.go` supplies `Controller.SetIngestionDecision` and its shared activity for
+recording acceptance or skipping from a workflow. Concrete modules retain their
+admission policy and wrap the returned run in their own context.
 Construction registers the polling workflow and reconciliation activity on the
 worker, without creating schedules or starting execution. The declared schedule
 uses the `SKIP` overlap policy; the loader scopes its ID by tenant. Each scheduled
@@ -97,9 +101,11 @@ to at most half the remaining parent-context time. These per-operation limits
 share the reconciliation activity's overall timeout.
 
 Concrete modules preserve the controller's bindings and `StarTypes()` when adding
-their own. They implement read-only launch preparation and admission activities; no
-subject schema or subject-resolution method is required. This branch does not
-wire a concrete Break-Fix module or a Slurm catalog into the loader.
+their own. They implement read-only launch preparation and module-specific admission
+policy; no subject schema or subject-resolution method is required. The
+[Break-Fix module](../breakfix/README.md) uses the shared admission activity.
+Providers expose their own catalogs. Slurm registers `slurm.facts.node_state`
+for its published node-state observations.
 
 ## Storing orchestration runs
 
@@ -127,10 +133,29 @@ the observed blocked version. If acceptance also creates a module-specific recor
 both changes must commit in the same database transaction. A separate
 module-specific record is optional.
 
-`TransitionIngestion` records the supplied decision without enforcing the deadline.
-Admission activities should lock the run with `GetForUpdate`, check its deadline
-and eligibility, and commit their decision in the same transaction. Reconciliation
-uses conditional transitions so a concurrent committed decision is preserved.
+Concrete modules must ensure their workflows record `ACCEPTED` before performing
+module-specific work, or `SKIPPED` when declining an observation. Launching a
+workflow does not accept its run. Reconciliation marks runs without a decision
+as failed or timed out.
+
+`Controller.SetIngestionDecision(ctx, state, reason)` is the workflow-facing helper
+for modules that only need to record admission. It schedules the
+`<orchestration_type>/transition_ingestion` activity with the current workflow and
+Temporal run IDs. The activity permits only `ACCEPTED` or `SKIPPED`, requires a
+nonblank reason, locks the tenant- and module-scoped run, and checks its ingestion
+deadline. It records the execution identity and decision in one transaction,
+returning `*Run` for the concrete module to wrap in its own context. Identical
+retries preserve the committed outcome, including after the deadline; conflicting
+decisions or execution IDs are rejected. Both execution and metadata-only
+controllers register this activity.
+
+`RunStore.TransitionIngestion` records the supplied decision without enforcing
+the deadline. Modules that must create domain records atomically with acceptance
+can implement their own activity using a transaction-backed `RunStore`: lock the
+run with `GetForUpdate`, check its deadline and eligibility, and commit the domain
+record and decision together. Do not create the domain record separately from
+`SetIngestionDecision`. Reconciliation uses conditional transitions so a concurrent
+committed decision is preserved.
 
 ## Controlling workflow launch
 
@@ -265,8 +290,7 @@ without importing orchestration. A selector contains `System` and fixed
 key, or validity timestamps. Those fields belong to individual observations.
 Catalog names are labels; they do not implicitly add graph filters.
 
-For example, a provider whose observations include a `fact_type` property can
-publish this catalog:
+The Slurm module registers this catalog during construction:
 
 ```go
 catalog, err := knowledgestar.NewFactCatalog(map[string]*knowledge.Fact{
@@ -286,19 +310,30 @@ inputs. Its Starlark adapter exposes `name`, `system`, and
 `properties` (property names mapped to lists of fixed values), preserving the
 underlying `*knowledge.Fact` for registration.
 
-`fact_type` is an ordinary graph property, not a required discriminator. The
-current Slurm publisher does not emit it. A catalog for that publisher would use
-`"node_state": {System: "slurm"}` to select Slurm observations without a property
-filter. Adding `fact_type` to a selector requires publishing that property too.
-An empty fixed-property list selects all observations from the system.
+`fact_type` is an ordinary graph property, not a required discriminator for all
+providers. Slurm publishes `fact_type="node_state"` alongside `hostname`, repeated
+`state` values, optional `reason` and `reason_set_by_user`, and repeated
+`reservation` values. Its `SystemKey` is the Slurm node ID. The catalog name and
+fixed property both use `node_state`; the fixed property supplies the graph filter.
+
+Live synchronization and seeded Slurm data use the same publisher. Existing
+observations receive the discriminator on the next successful Slurm sync; until
+then, observations without it do not match this selector. The catalog itself
+performs no database reads or writes.
 
 ### Registration API
 
 Scripts select one provider selector and additional match conditions:
 
 ```python
-def repair_drained_node():
-    pass
+def repair_drained_node(repair):
+    """Process a drained Slurm node.
+
+    Args:
+        repair: breakfix.RepairContext, The triggering observation and run.
+    """
+    repair = breakfix.accept(repair, reason="drained node selected for repair")
+    # Perform diagnosis and repair after accepting the observation.
 
 repair_workflow = register_workflow(repair_drained_node)
 
@@ -311,9 +346,9 @@ breakfix.on_fact(
 )
 ```
 
-The provider catalog in this example is illustrative; this increment does not
-wire a catalog into the Slurm module. Each matching observation is considered
-independently, so several drained nodes can produce separate runs.
+The loaded Slurm module exposes the catalog used in this example. Each matching
+observation is considered independently, so several drained nodes can produce
+separate runs.
 
 | Argument | Meaning |
 | --- | --- |
