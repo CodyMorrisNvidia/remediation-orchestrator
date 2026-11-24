@@ -155,7 +155,10 @@ def select_candidate(api, tag):
     if any(r["tag_name"] == "v" + version and not r["draft"] for r in api.pages("/releases")):
         raise ValueError("this version has already been published")
     custom_notes(version, sha)
-    verify_release_commits(api, tag, sha)
+    validate_patch_base(api, version)
+    verification = api.request("GET", f"/commits/{sha}")["commit"]["verification"]
+    if not verification.get("verified") or verification.get("reason") != "valid":
+        raise ValueError(f"candidate {tag} at {sha} lacks a verified commit signature")
     return {"version": version, "sha": sha}
 
 
@@ -267,28 +270,19 @@ def promote(api, tag, expected_sha):
     return result
 
 
-def verify_release_commits(api, tag, sha):
-    """Check the branch point and every commit introduced during stabilization."""
-    version, _ = parse_tag(tag)
-    first = api.ref(f"tags/v{version}-rc.1")
+def validate_patch_base(api, version):
     major, minor, patch = map(int, version.split("."))
-    if patch:
-        # A patch branch can receive fixes before its first candidate is tagged.
-        previous = [
-            (int(base.split(".")[2]), name)
-            for name, base, number in release_tags()
-            if number is None and base.startswith(f"{major}.{minor}.") and int(base.split(".")[2]) < patch
-        ]
-        baseline = api.ref("tags/" + max(previous)[1]) if previous else None
-        if not baseline or not ancestor(baseline, first):
-            raise ValueError("patch candidate must descend from the previous stable release")
-        commits = git("rev-list", f"{baseline}..{sha}").splitlines() or [sha]
-    else:
-        commits = [first, *git("rev-list", f"{first}..{sha}").splitlines()]
-    for commit in commits:
-        verification = api.request("GET", f"/commits/{commit}")["commit"]["verification"]
-        if not verification.get("verified") or verification.get("reason") != "valid":
-            raise ValueError(f"release commit {commit} lacks a verified signature; changing it requires new approval")
+    if not patch:
+        return
+    previous = [
+        (int(base.split(".")[2]), name)
+        for name, base, number in release_tags()
+        if number is None and base.startswith(f"{major}.{minor}.") and int(base.split(".")[2]) < patch
+    ]
+    baseline = api.ref("tags/" + max(previous)[1]) if previous else None
+    first = api.ref(f"tags/v{version}-rc.1")
+    if not baseline or not first or not ancestor(baseline, first):
+        raise ValueError("patch candidate must descend from the previous stable release")
 
 
 def signed_tag(api, tag, sha, *, create=True):

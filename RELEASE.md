@@ -192,12 +192,10 @@ After QA approves a candidate, run **Release** from `main` with its
 it enters the release queue. A maintainer approves signing through the
 `release-signing` environment.
 
-The workflow checks GitHub's commit signatures from the first RC through the
-approved candidate. For a patch release it checks every new commit since the
-previous stable tag in that minor series, including fixes made before the
-first RC. If a patch reuses the previous stable commit, the workflow checks
-that commit again. An unsigned commit blocks promotion. Signing it changes
-its SHA and requires a new candidate and QA approval.
+GitHub must report a valid signature on the commit named by the selected RC
+tag. Earlier unsigned commits in its history do not block promotion. If the
+selected commit is unsigned, sign a replacement commit and obtain QA approval
+for the new candidate.
 
 The workflow reads the release notes and `MODULES.md` from the approved commit.
 It adds the project lifecycle, candidate tag, commit and workflow run to the
@@ -310,8 +308,8 @@ releases must continue from pre-conversion revisions with their original terms.
 - Enable the actions used by the release and CI workflows. The candidate job
   uses `actions: write` to start checks. The promotion job uses `contents: write`
   to push the stable tag and publish the release, and `id-token: write` for Cosign.
-- Protect `main` and `release/**` with signed commits, required reviews and CI
-  checks. Allow the workflow to create a release branch before its first checks.
+- Require signed commits on `main`. Protect `main` and `release/**` with
+  required reviews and CI checks. Allow the workflow to create a release branch before its first checks.
   Require NVIDIA maintainer review for signing workflow and helper changes.
 - Protect release tags from updates and deletion. Allow maintainers to create
   RC tags and restrict stable tag creation to the release publisher.

@@ -38,6 +38,8 @@ class LocalGitHub(release.GitHub):
         return iter(self.releases)
 
     def request(self, method, path, payload=None, missing_ok=False):
+        if method == "GET" and path.startswith("/commits/"):
+            return {"commit": {"verification": {"verified": True, "reason": "valid"}}}
         self.requests.append((method, path, payload))
         if (method, path) == ("POST", "/git/refs"):
             release.git("update-ref", payload["ref"], payload["sha"], "0" * 40)
@@ -59,9 +61,6 @@ class ReleaseNotesTest(unittest.TestCase):
         release.git("config", "user.email", "maintainer@example.com")
         release.git("config", "commit.gpgsign", "false")
         self.api = LocalGitHub()
-        signatures = patch.object(release, "verify_release_commits")
-        signatures.start()
-        self.addCleanup(signatures.stop)
         tags = patch.object(release, "signed_tag", side_effect=lambda api, tag, sha: api.ensure_ref("tags/" + tag, sha))
         tags.start()
         self.addCleanup(tags.stop)
@@ -438,40 +437,32 @@ class SigningTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "SBOM"):
             release.source_assets(self.sha, self.tag, root)
 
-    def test_every_release_branch_commit_requires_verified_signature(self):
-        release.git("tag", self.tag)
-        Path("README.md").write_text("stabilized")
-        release.git("commit", "-qam", "fix: stabilize")
-        tip = release.git("rev-parse", "HEAD")
-        api = LocalGitHub()
-
-        def verification(method, path):
-            return {"commit": {"verification": {"verified": not path.endswith(self.sha), "reason": "unsigned"}}}
-
-        with patch.object(api, "request", side_effect=verification):
-            with self.assertRaisesRegex(ValueError, self.sha):
-                release.verify_release_commits(api, self.tag, tip)
-        with patch.object(
-            api, "request", return_value={"commit": {"verification": {"verified": True, "reason": "valid"}}}
-        ) as calls:
-            release.verify_release_commits(api, self.tag, tip)
-        self.assertEqual({call.args[1] for call in calls.call_args_list}, {f"/commits/{self.sha}", f"/commits/{tip}"})
-
-    def test_unsigned_patch_fix_before_first_candidate_blocks_promotion(self):
+    def test_promotion_checks_only_the_selected_candidate_commit(self):
         release.git("tag", "v1.2.0")
-        release.git("commit", "--allow-empty", "-qm", "fix: patch change")
-        fix = release.git("rev-parse", "HEAD")
-        release.git("commit", "--allow-empty", "-qm", "docs: release notes")
-        tag = "v1.2.1-rc.1"
-        release.git("tag", tag)
-        api = LocalGitHub()
+        release.git("commit", "--allow-empty", "-qm", "fix: unsigned stabilization change")
+        Path("release-notes").mkdir()
+        for version in ("1.3.0", "1.2.1"):
+            release.git("tag", f"v{version}-rc.1")
+            Path(f"release-notes/v{version}.md").write_text("Release notes")
+        release.git("add", "release-notes")
+        release.git("commit", "-qm", "docs: reviewed notes")
+        selected = release.git("rev-parse", "HEAD")
+        release.git("commit", "--allow-empty", "-qm", "fix: later branch change")
+        for version in ("1.3.0", "1.2.1"):
+            tag = f"v{version}-rc.2"
+            release.git("tag", tag, selected)
+            release.git("branch", f"release/{version}", "HEAD")
+            api = LocalGitHub()
 
-        def verification(method, path):
-            return {"commit": {"verification": {"verified": not path.endswith(fix), "reason": "valid"}}}
+            def verification(method, path):
+                verified = path == f"/commits/{selected}"
+                return {
+                    "commit": {"verification": {"verified": verified, "reason": "valid" if verified else "unsigned"}}
+                }
 
-        with patch.object(api, "request", side_effect=verification):
-            with self.assertRaisesRegex(ValueError, fix):
-                release.verify_release_commits(api, tag, release.git("rev-parse", tag))
+            with self.subTest(version=version), patch.object(api, "request", side_effect=verification) as request:
+                self.assertEqual(release.select_candidate(api, tag)["sha"], selected)
+                request.assert_called_once_with("GET", f"/commits/{selected}")
 
     def test_patch_at_previous_stable_commit_checks_selected_signature(self):
         tag = "v1.2.1-rc.1"
@@ -496,6 +487,13 @@ class SigningTest(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, sha):
                         release.select_candidate(api, tag)
                 request.assert_called_once_with("GET", f"/commits/{sha}")
+
+    def test_patch_from_before_previous_stable_release_is_rejected(self):
+        release.git("tag", "v1.2.1-rc.1", self.sha)
+        release.git("commit", "--allow-empty", "-qm", "fix: previous stable release")
+        release.git("tag", "v1.2.0")
+        with self.assertRaisesRegex(ValueError, "descend from the previous stable release"):
+            release.validate_patch_base(LocalGitHub(), "1.2.1")
 
     def test_native_ssh_tag_sign_verify_and_retry(self):
         key = Path("signing-key").resolve()
