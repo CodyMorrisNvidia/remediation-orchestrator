@@ -5,8 +5,11 @@ package mqtt
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
+	"net/url"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -42,6 +45,39 @@ func newRuntime(cfg *ModuleConfig, sc signalstore.Client, logger *slog.Logger) *
 	return &Runtime{cfg: cfg, sc: sc, logger: logger}
 }
 
+// brokerSessionURL identifies a broker without persisting URL userinfo in
+// activity results, heartbeats or the next workflow run's input.
+func brokerSessionURL(raw string) (string, error) {
+	address := raw
+	if strings.HasPrefix(address, ":") {
+		address = "127.0.0.1" + address
+	}
+	if !strings.Contains(address, "://") {
+		address = "tcp://" + address
+	}
+	parsed, err := url.Parse(address)
+	if err != nil || parsed.Host == "" {
+		return "", errors.New("invalid MQTT broker URL")
+	}
+	parsed.User = nil
+	return parsed.String(), nil
+}
+
+func brokerConnectionError(err error, raw, safe string) error {
+	message := strings.ReplaceAll(err.Error(), raw, safe)
+	address := raw
+	if !strings.Contains(address, "://") {
+		address = "tcp://" + address
+	}
+	if parsed, parseErr := url.Parse(address); parseErr == nil && parsed.User != nil {
+		message = strings.ReplaceAll(message, parsed.User.String(), "[redacted]")
+		if password, ok := parsed.User.Password(); ok && password != "" {
+			message = strings.ReplaceAll(message, password, "[redacted]")
+		}
+	}
+	return errors.New(message)
+}
+
 func (r *Runtime) collect(ctx context.Context, previous collectorState) (collectorState, error) {
 	var connected atomic.Pointer[topicRegistry]
 	cfg, err := r.cfg.connectionConfig(ctx)
@@ -57,10 +93,15 @@ func (r *Runtime) collect(ctx context.Context, previous collectorState) (collect
 			return collectorState{}, fmt.Errorf("restore MQTT broker subscriptions: %w", restoreErr)
 		}
 	}
+	brokerURL, err := brokerSessionURL(cfg.BrokerURL)
+	if err != nil {
+		return collectorState{}, err
+	}
+	previous.BrokerURL, _ = brokerSessionURL(previous.BrokerURL)
 
 	getCheckpointState := func() collectorState {
 		if registry := connected.Load(); registry != nil {
-			return collectorState{BrokerURL: cfg.BrokerURL, ClientID: cfg.MQTTClientID, Topics: registry.brokerTopicsSnapshot()}
+			return collectorState{BrokerURL: brokerURL, ClientID: cfg.MQTTClientID, Topics: registry.brokerTopicsSnapshot()}
 		}
 		return previous
 	}
@@ -119,7 +160,7 @@ func (r *Runtime) collect(ctx context.Context, previous collectorState) (collect
 	}()
 	registry.setClient(mqttClient)
 	var previousTopics []string
-	sameSession := previous.BrokerURL == cfg.BrokerURL && previous.ClientID == cfg.MQTTClientID
+	sameSession := previous.BrokerURL == brokerURL && previous.ClientID == cfg.MQTTClientID
 	if sameSession {
 		previousTopics = previous.Topics
 	}
@@ -200,6 +241,10 @@ func newCollectorCallbacks(ctx context.Context, registry *topicRegistry) (pahomq
 }
 
 func connectBroker(cfg *ModuleConfig, defaultHandler pahomqtt.MessageHandler, lost chan<- error, logger *slog.Logger) (pahomqtt.Client, bool, error) {
+	brokerURL, err := brokerSessionURL(cfg.BrokerURL)
+	if err != nil {
+		return nil, false, err
+	}
 	opts := pahomqtt.NewClientOptions().
 		SetProtocolVersion(4).
 		AddBroker(cfg.BrokerURL).
@@ -211,7 +256,7 @@ func connectBroker(cfg *ModuleConfig, defaultHandler pahomqtt.MessageHandler, lo
 		SetDefaultPublishHandler(defaultHandler).
 		SetConnectionLostHandler(func(_ pahomqtt.Client, err error) {
 			select {
-			case lost <- err:
+			case lost <- brokerConnectionError(err, cfg.BrokerURL, brokerURL):
 			default:
 			}
 		})
@@ -256,12 +301,12 @@ func connectBroker(cfg *ModuleConfig, defaultHandler pahomqtt.MessageHandler, lo
 	token := mqttClient.Connect()
 	token.Wait()
 	if err := token.Error(); err != nil {
-		return nil, false, fmt.Errorf("mqtt connect to %s: %w", cfg.BrokerURL, err)
+		return nil, false, fmt.Errorf("mqtt connect to %s: %w", brokerURL, brokerConnectionError(err, cfg.BrokerURL, brokerURL))
 	}
 	connectToken, ok := token.(*pahomqtt.ConnectToken)
 	if !ok {
 		mqttClient.Disconnect(disconnectQuiesceMillis)
-		return nil, false, fmt.Errorf("mqtt connect to %s: missing broker session status", cfg.BrokerURL)
+		return nil, false, fmt.Errorf("mqtt connect to %s: missing broker session status", brokerURL)
 	}
 	return mqttClient, connectToken.SessionPresent(), nil
 }

@@ -44,7 +44,10 @@ the collector subscribes on a later discovery pass, nominally every ten
 seconds. Messages before that subscription may be missed. This wait does not
 fail immediately when the broker is unavailable or rejects a filter. Invalid
 filters are logged and skipped without stopping healthy subscriptions; use a
-workflow timeout when a bounded wait is required.
+workflow timeout when a bounded wait is required. Filters must be valid UTF-8,
+1 to 65,535 encoded bytes, with `+` occupying a whole level and `#` the final
+whole level. Invalid stored waiters remain pending and do not receive through
+another valid subscription.
 
 ## Requirements
 
@@ -179,8 +182,9 @@ waiter changes do not alter an accepted delivery. It signals the captured runs
 in order; Temporal retries transient transport failures before a signal
 resolves. Missing or rejected recipients are logged and skipped. A waiter whose
 workflow ended without signalstore cleanup is captured and skipped on every
-matching message. A later collector start attempts to remove the stale row; a
-failed cleanup leaves it in place. Accepted work survives removal of MQTT from
+matching message. A collector start attempts to remove the stale row; if
+cleanup fails, a later discovery pass retries without stopping healthy
+subscriptions. Accepted work survives removal of MQTT from
 the tenant config but requires a worker to continue. As its history grows, the
 forwarder carries unfinished work into new runs.
 
@@ -223,18 +227,22 @@ or interruption after admission but before ACK can duplicate an accepted
 message; the forwarder does not deduplicate it. Activating a different tenant
 config version restarts an unpinned collector, even when MQTT settings are
 unchanged. QoS 0 messages published during that gap may be lost. Changing the
-broker URL or client ID uses a different session. Messages queued in the old
-session do not transfer to the new one. The ordered callback waits for bounded
-admission and machine-state starts, so a burst can delay PINGRESP and SUBACK
+broker endpoint or client ID uses a different session; changing only URL
+credentials retains the same session identity. Messages queued in the old
+session do not transfer to a different session. The ordered callback waits for
+bounded admission and machine-state starts, so a burst can delay PINGRESP and SUBACK
 past the client's ten-second ping or subscribe timeout, ending the collector
 attempt and redelivering unacknowledged QoS 1 messages; impact is unmeasured.
 
 The collector logs admitted recipient counts; the forwarder logs each
 recipient's identity and outcome. MQTT delivery logs use payload byte counts
 rather than payload bodies. Accepted payloads and recipient identities persist
-in Temporal history and checkpoints. Topics, identifiers and errors may still
-contain sensitive data; restrict log and namespace access and retention
-accordingly. For diagnosis, check the `schedule_mqtt_ensure_connected` schedule,
+in Temporal history and checkpoints. The collector uses URL credentials to
+connect but omits URL userinfo from new checkpoint identities and connection
+errors. This does not scrub older recorded histories. Topics, identifiers and
+other errors may still contain
+sensitive data; restrict log and namespace access and retention accordingly.
+For diagnosis, check the `schedule_mqtt_ensure_connected` schedule,
 the `mqtt/collect` workflow and the `MQTT subscription rejected by broker` or
 `MQTT subscription rejected by client` warnings. The
 `maestro_mqtt_consumer_health_checks_total` counter records collector activity

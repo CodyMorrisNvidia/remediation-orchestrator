@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	pahomqtt "github.com/eclipse/paho.mqtt.golang"
 	"go.opentelemetry.io/otel"
@@ -113,7 +114,8 @@ func (r *topicRegistry) rebuildFromStore(ctx context.Context) error {
 	var rebuildErrs []error
 	for _, sig := range signals {
 		topic, _ := sig.Metadata["topic"].(string)
-		if topic == "" {
+		if !validMQTTFilter(topic) {
+			r.logger.Warn("skipping invalid stored MQTT filter", "signal_id", sig.ID.String(), "topic_bytes", len(topic))
 			continue
 		}
 		if current, ok := known[sig.ID.String()]; ok && current.WorkflowID == sig.WorkflowID && current.RunID == sig.RunID && current.topic == topic {
@@ -143,6 +145,9 @@ func (r *topicRegistry) rebuildFromStore(ctx context.Context) error {
 			removeCtx, cancelRemove := context.WithTimeout(ctx, storeOperationTimeout)
 			removeErr := r.sc.Remove(removeCtx, sig.ID.String())
 			cancelRemove()
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			if removeErr != nil {
 				r.logger.Warn("failed to remove stale MQTT signal",
 					"signal_id", sig.ID.String(),
@@ -150,7 +155,6 @@ func (r *topicRegistry) rebuildFromStore(ctx context.Context) error {
 					"topic", topic,
 					"error", removeErr,
 				)
-				rebuildErrs = append(rebuildErrs, fmt.Errorf("remove stale MQTT signal %q: %w", sig.ID.String(), removeErr))
 			}
 			continue
 		}
@@ -225,7 +229,9 @@ func (r *topicRegistry) reconcileBrokerSession(ctx context.Context, previousTopi
 		r.brokerTopics = make(map[string]bool)
 		if sessionPresent {
 			for _, topic := range previousTopics {
-				r.brokerTopics[topic] = false
+				if validMQTTFilter(topic) {
+					r.brokerTopics[topic] = false
+				}
 			}
 		}
 	}
@@ -299,6 +305,13 @@ func (r *topicRegistry) topicsLocked() []string {
 func (r *topicRegistry) subscribe(ctx context.Context, topic string) error {
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if !validMQTTFilter(topic) {
+		r.mu.Lock()
+		delete(r.brokerTopics, topic)
+		r.mu.Unlock()
+		r.logger.Warn("skipping invalid MQTT subscription filter", "topic_bytes", len(topic))
+		return nil
 	}
 	// The broker may install the filter before we receive SUBACK. Keep a
 	// cleanup hint across cancellation, timeouts and reconnects.
@@ -384,7 +397,23 @@ func (r *topicRegistry) unsubscribe(ctx context.Context, topic string) error {
 	return nil
 }
 
+func validMQTTFilter(topic string) bool {
+	if len(topic) == 0 || len(topic) > 65535 || !utf8.ValidString(topic) || strings.ContainsRune(topic, 0) {
+		return false
+	}
+	parts := strings.Split(topic, "/")
+	for i, part := range parts {
+		if strings.ContainsAny(part, "+#") && part != "+" && (part != "#" || i != len(parts)-1) {
+			return false
+		}
+	}
+	return true
+}
+
 func mqttTopicMatch(pattern, topic string) bool {
+	if !validMQTTFilter(pattern) {
+		return false
+	}
 	if strings.HasPrefix(topic, "$") && (strings.HasPrefix(pattern, "#") || strings.HasPrefix(pattern, "+")) {
 		return false
 	}

@@ -282,11 +282,119 @@ func TestRegistryInvalidFilterDoesNotBlockHealthySubscriptions(t *testing.T) {
 		t.Fatal("rejected filter lost its waiter or prevented the healthy subscription")
 	}
 	mqtt.subscribeErrors["a/#/b"] = errors.New("broker transport failed")
-	if err := r.reconcileBrokerSession(t.Context(), nil, true); err == nil {
-		t.Fatal("non-topic broker failure must remain fatal")
+	if err := r.reconcileBrokerSession(t.Context(), nil, true); err != nil {
+		t.Fatalf("invalid filter reached broker again: %v", err)
 	}
-	if got := r.brokerTopicsSnapshot(); !slices.Equal(got, []string{"a/#/b", "z/healthy"}) {
+	r.brokerTopics["z/healthy"] = false
+	mqtt.subscribeErrors["z/healthy"] = errors.New("broker transport failed")
+	if err := r.reconcileBrokerSession(t.Context(), nil, true); err == nil {
+		t.Fatal("healthy filter transport failure must remain fatal")
+	}
+	if got := r.brokerTopicsSnapshot(); !slices.Equal(got, []string{"z/healthy"}) {
 		t.Fatalf("uncertain subscribe lost its cleanup hint: %v", got)
+	}
+}
+
+func TestRegistrySkipsUnencodableStoredFiltersWithoutLosingHealthyDelivery(t *testing.T) {
+	tooLong := "a/" + strings.Repeat("x", 65532) + "é"  // 65,536 UTF-8 bytes
+	boundary := "a/" + strings.Repeat("x", 65531) + "é" // 65,535 UTF-8 bytes
+	for _, invalid := range []string{tooLong, "a/" + string([]byte{0xff}), "a/+suffix", "a/#/tail", "a/\x00tail"} {
+		t.Run(fmt.Sprintf("invalid_%d_%q", len(invalid), invalid[:min(len(invalid), 8)]), func(t *testing.T) {
+			mqtt := newMockMQTTClient()
+			var admitted []forwardingMessage
+			tc := &mockTemporalClient{
+				DescribeWorkflowExecutionFunc: func(context.Context, string, string) (*workflowservice.DescribeWorkflowExecutionResponse, error) {
+					return &workflowservice.DescribeWorkflowExecutionResponse{WorkflowExecutionInfo: &workflow.WorkflowExecutionInfo{Status: enums.WORKFLOW_EXECUTION_STATUS_RUNNING}}, nil
+				},
+				AdmitFunc: func(_ context.Context, _ string, message forwardingMessage, _ client.StartWorkflowOptions) error {
+					admitted = append(admitted, message)
+					return nil
+				},
+			}
+			sc := &mockSignalstoreClient{signals: []signalstore.Signal{
+				{ID: uuid.New(), Kind: signalKind, WorkflowID: "invalid", RunID: "run", Metadata: map[string]any{"topic": invalid}},
+				{ID: uuid.New(), Kind: signalKind, WorkflowID: "healthy", RunID: "run", Metadata: map[string]any{"topic": "a/#"}},
+			}}
+			r := newTestRegistry(t, mqtt, tc, sc)
+			if err := r.rebuildFromStore(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if err := r.reconcileBrokerSession(t.Context(), nil, true); err != nil {
+				t.Fatal(err)
+			}
+			if got := mqtt.subscribedTopics(); !slices.Equal(got, []string{"a/#"}) {
+				t.Fatalf("broker subscriptions = %v, want only healthy filter", got)
+			}
+			if len(sc.signals) != 2 {
+				t.Fatal("invalid waiter was deleted instead of left pending")
+			}
+			msg := mqtt.simulateMessage("a/anything", "payload")
+			if !msg.isAcknowledged() || len(admitted) != 1 || len(admitted[0].Recipients) != 1 || admitted[0].Recipients[0].WorkflowID != "healthy" {
+				t.Fatalf("healthy delivery: ACK=%t, admissions=%+v", msg.isAcknowledged(), admitted)
+			}
+		})
+	}
+	if !mqttTopicMatch(boundary, boundary) || mqttTopicMatch(tooLong, tooLong) {
+		t.Fatal("valid 65,535-byte UTF-8 filter or oversized filter matched incorrectly")
+	}
+}
+
+func TestRegistryStaleRemoveFailureKeepsHealthyDeliveryAndRetries(t *testing.T) {
+	deadID, aliveID := uuid.New(), uuid.New()
+	sc := &mockSignalstoreClient{removeErr: errors.New("store removal unavailable"), signals: []signalstore.Signal{
+		{ID: deadID, Kind: signalKind, WorkflowID: "dead", RunID: "run", Metadata: map[string]any{"topic": "a/dead"}},
+		{ID: aliveID, Kind: signalKind, WorkflowID: "alive", RunID: "run", Metadata: map[string]any{"topic": "a/#"}},
+	}}
+	var admitted []forwardingMessage
+	tc := &mockTemporalClient{
+		DescribeWorkflowExecutionFunc: func(_ context.Context, id, _ string) (*workflowservice.DescribeWorkflowExecutionResponse, error) {
+			if id == "dead" {
+				return nil, serviceerror.NewNotFound("workflow completed")
+			}
+			return &workflowservice.DescribeWorkflowExecutionResponse{WorkflowExecutionInfo: &workflow.WorkflowExecutionInfo{Status: enums.WORKFLOW_EXECUTION_STATUS_RUNNING}}, nil
+		},
+		AdmitFunc: func(_ context.Context, _ string, message forwardingMessage, _ client.StartWorkflowOptions) error {
+			admitted = append(admitted, message)
+			return nil
+		},
+	}
+	mqtt := newMockMQTTClient()
+	r := newTestRegistry(t, mqtt, tc, sc)
+	if err := r.rebuildFromStore(t.Context()); err != nil {
+		t.Fatalf("dead-row cleanup stopped healthy discovery: %v", err)
+	}
+	if err := r.reconcileBrokerSession(t.Context(), nil, true); err != nil {
+		t.Fatal(err)
+	}
+	if got := mqtt.subscribedTopics(); !slices.Equal(got, []string{"a/#"}) {
+		t.Fatalf("subscriptions = %v, want healthy only", got)
+	}
+	msg := mqtt.simulateMessage("a/dead", "payload")
+	if !msg.isAcknowledged() || len(admitted) != 1 || !slices.Equal(admitted[0].Recipients, []forwardingRecipient{{"alive", "run", aliveID.String()}}) {
+		t.Fatalf("dead waiter reached delivery: ACK=%t admissions=%+v", msg.isAcknowledged(), admitted)
+	}
+	sc.removeErr = nil
+	if err := r.rebuildFromStore(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(sc.removed, []string{deadID.String(), deadID.String()}) || len(sc.signals) != 1 {
+		t.Fatalf("later cleanup attempts = %v, rows = %d", sc.removed, len(sc.signals))
+	}
+}
+
+func TestRegistryStaleRemoveCancellationInterruptsDiscovery(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	sc := &mockSignalstoreClient{
+		removeErr: errors.New("store unavailable"),
+		signals:   []signalstore.Signal{{ID: uuid.New(), Kind: signalKind, WorkflowID: "dead", RunID: "run", Metadata: map[string]any{"topic": "a/dead"}}},
+		onRemove:  func(context.Context) { cancel() },
+	}
+	r := newTestRegistry(t, newMockMQTTClient(), &mockTemporalClient{DescribeWorkflowExecutionFunc: func(context.Context, string, string) (*workflowservice.DescribeWorkflowExecutionResponse, error) {
+		return nil, serviceerror.NewNotFound("workflow completed")
+	}}, sc)
+	if err := r.rebuildFromStore(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled cleanup discovery error = %v, want cancellation", err)
 	}
 }
 
@@ -709,10 +817,9 @@ func TestRegistryRebuildFromStore(t *testing.T) {
 			wantErr:     unavailableErr,
 		},
 		{
-			name:        "missing workflow cleanup failure is returned",
+			name:        "missing workflow cleanup failure leaves row for retry",
 			describeErr: serviceerror.NewNotFound("workflow history expired"),
 			removeErr:   removeErr,
-			wantErr:     removeErr,
 			wantRemoved: true,
 		},
 	}
