@@ -184,8 +184,8 @@ resolves. Missing or rejected recipients are logged and skipped. A waiter whose
 workflow ended without signalstore cleanup is captured and skipped on every
 matching message. A collector start attempts to remove the stale row; if
 cleanup fails, a later discovery pass retries without stopping healthy
-subscriptions. Accepted work survives removal of MQTT from
-the tenant config but requires a worker to continue. As its history grows, the
+subscriptions. Accepted work survives removal of MQTT from the tenant
+config but requires a worker to continue. As its history grows, the
 forwarder carries unfinished work into new runs.
 
 Admission needs a running forwarder worker and room in its JSON-encoded pending
@@ -215,24 +215,25 @@ If that session survives a disconnect, leaving a QoS 1 delivery unacknowledged
 lets the broker resend it on reconnect to the same session. Actual delivery QoS
 is the lower of publication QoS and broker-granted subscription QoS; a QoS 0
 delivery has no ACK to withhold or this recovery, even when QoS 1 was requested.
-The collector subscribes wanted filters on every connection, even when resuming
-a session; rejected filters are retried without stopping healthy ones. A
-filter whose SUBACK was lost remains a cleanup hint in the activity checkpoint,
-so the next connection can remove it if no waiter remains. The collector records
-subscription hints every five seconds with a thirty-second activity heartbeat
+The collector subscribes wanted valid filters on every connection, even when
+resuming a session; broker-denied filters are retried without stopping healthy
+ones. A filter whose SUBACK was lost remains a cleanup hint in the activity
+checkpoint, so the next connection can remove it if no waiter remains. The
+collector records subscription hints every five seconds with a thirty-second activity heartbeat
 timeout; the Temporal SDK may batch sends. Heartbeats are best-effort and cannot
-guarantee cleanup after an abrupt crash. Retained
-messages may replay on each reconnect. Publisher retries, uncertain admission
-or interruption after admission but before ACK can duplicate an accepted
-message; the forwarder does not deduplicate it. Activating a different tenant
+guarantee cleanup after an abrupt crash. Retained messages may replay on each
+reconnect. Publisher retries, uncertain admission or interruption after
+admission but before ACK can duplicate an accepted message; the forwarder does
+not deduplicate it. Activating a different tenant
 config version restarts an unpinned collector, even when MQTT settings are
-unchanged. QoS 0 messages published during that gap may be lost. Changing the
-broker endpoint or client ID uses a different session; changing only URL
-credentials retains the same session identity. Messages queued in the old
-session do not transfer to a different session. The ordered callback waits for
-bounded admission and machine-state starts, so a burst can delay PINGRESP and SUBACK
-past the client's ten-second ping or subscribe timeout, ending the collector
-attempt and redelivering unacknowledged QoS 1 messages; impact is unmeasured.
+unchanged. QoS 0 messages published during that gap may be lost. The collector
+keeps prior subscription cleanup hints when the broker endpoint and client ID
+match, even if URL credentials change. The broker reports whether the session
+resumed on connect; messages queued in an old session do not transfer to a
+different one. The ordered callback waits for bounded admission and
+machine-state starts, so a burst can delay PINGRESP and SUBACK past the client's
+ten-second ping or subscribe timeout, ending the collector attempt and
+redelivering unacknowledged QoS 1 messages; impact is unmeasured.
 
 The collector logs admitted recipient counts; the forwarder logs each
 recipient's identity and outcome. MQTT delivery logs use payload byte counts
@@ -240,13 +241,12 @@ rather than payload bodies. Accepted payloads and recipient identities persist
 in Temporal history and checkpoints. The collector uses URL credentials to
 connect but omits URL userinfo from new checkpoint identities and connection
 errors. This does not scrub older recorded histories. Topics, identifiers and
-other errors may still contain
-sensitive data; restrict log and namespace access and retention accordingly.
-For diagnosis, check the `schedule_mqtt_ensure_connected` schedule,
-the `mqtt/collect` workflow and the `MQTT subscription rejected by broker` or
-`MQTT subscription rejected by client` warnings. The
-`maestro_mqtt_consumer_health_checks_total` counter records collector activity
-completions: `outcome=config_changed` when a config change ends an activity
+other errors may still contain sensitive data; restrict log and namespace
+access and retention accordingly. For diagnosis, check the
+`schedule_mqtt_ensure_connected` schedule, the `mqtt/collect` workflow and the
+`skipping invalid stored MQTT filter` or `MQTT subscription rejected by broker`
+warnings. The `maestro_mqtt_consumer_health_checks_total` counter records
+collector activity completions: `outcome=config_changed` when a config change ends an activity
 successfully and `outcome=error` when it fails. It no longer emits the periodic
 `outcome=connected` and `outcome=disconnected` samples, and no label replaces
 them.

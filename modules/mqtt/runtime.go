@@ -56,26 +56,11 @@ func brokerSessionURL(raw string) (string, error) {
 		address = "tcp://" + address
 	}
 	parsed, err := url.Parse(address)
-	if err != nil || parsed.Host == "" {
+	if err != nil || (parsed.Host == "" && parsed.Path == "") {
 		return "", errors.New("invalid MQTT broker URL")
 	}
 	parsed.User = nil
 	return parsed.String(), nil
-}
-
-func brokerConnectionError(err error, raw, safe string) error {
-	message := strings.ReplaceAll(err.Error(), raw, safe)
-	address := raw
-	if !strings.Contains(address, "://") {
-		address = "tcp://" + address
-	}
-	if parsed, parseErr := url.Parse(address); parseErr == nil && parsed.User != nil {
-		message = strings.ReplaceAll(message, parsed.User.String(), "[redacted]")
-		if password, ok := parsed.User.Password(); ok && password != "" {
-			message = strings.ReplaceAll(message, password, "[redacted]")
-		}
-	}
-	return errors.New(message)
 }
 
 func (r *Runtime) collect(ctx context.Context, previous collectorState) (collectorState, error) {
@@ -256,7 +241,7 @@ func connectBroker(cfg *ModuleConfig, defaultHandler pahomqtt.MessageHandler, lo
 		SetDefaultPublishHandler(defaultHandler).
 		SetConnectionLostHandler(func(_ pahomqtt.Client, err error) {
 			select {
-			case lost <- brokerConnectionError(err, cfg.BrokerURL, brokerURL):
+			case lost <- err:
 			default:
 			}
 		})
@@ -301,7 +286,7 @@ func connectBroker(cfg *ModuleConfig, defaultHandler pahomqtt.MessageHandler, lo
 	token := mqttClient.Connect()
 	token.Wait()
 	if err := token.Error(); err != nil {
-		return nil, false, fmt.Errorf("mqtt connect to %s: %w", brokerURL, brokerConnectionError(err, cfg.BrokerURL, brokerURL))
+		return nil, false, fmt.Errorf("mqtt connect to %s: %w", brokerURL, err)
 	}
 	connectToken, ok := token.(*pahomqtt.ConnectToken)
 	if !ok {

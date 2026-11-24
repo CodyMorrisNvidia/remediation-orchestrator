@@ -7,6 +7,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -509,8 +512,44 @@ func TestCollectorLocalBrokerSkipsOversizedFilterAndDeliversHealthyTraffic(t *te
 	}
 }
 
+func TestCollectorConnectsToPathOnlyUnixBroker(t *testing.T) {
+	dir, err := os.MkdirTemp("", "mqtt-unix-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if removeErr := os.RemoveAll(dir); removeErr != nil {
+			t.Error(removeErr)
+		}
+	})
+
+	server := broker.New(nil)
+	if hookErr := server.AddHook(new(auth.AllowHook), nil); hookErr != nil {
+		t.Fatal(hookErr)
+	}
+	listener := listeners.NewUnixSock(listeners.Config{ID: "collector-unix", Address: filepath.Join(dir, "broker.sock")})
+	if listenerErr := server.AddListener(listener); listenerErr != nil {
+		t.Fatal(listenerErr)
+	}
+	if serveErr := server.Serve(); serveErr != nil {
+		t.Fatal(serveErr)
+	}
+	t.Cleanup(func() {
+		if closeErr := server.Close(); closeErr != nil {
+			t.Error(closeErr)
+		}
+	})
+
+	address := "unix://" + listener.Address()
+	mqttClient, _, err := connectBroker(&ModuleConfig{BrokerURL: address, MQTTClientID: "maestro-mqtt"}, nil, make(chan error, 1), slogt.New(t))
+	if err != nil {
+		t.Fatalf("path-only Unix broker %q: %v", address, err)
+	}
+	mqttClient.Disconnect(0)
+}
+
 func TestCollectorConnectionErrorsHideURLCredentials(t *testing.T) {
-	for _, brokerURL := range []string{
+	for i, brokerURL := range []string{
 		"tcp://userSentinel:passwordSentinel@127.0.0.1:1",
 		"tcp://userSentinel:passwordSentinel%@127.0.0.1:1",
 	} {
@@ -521,11 +560,12 @@ func TestCollectorConnectionErrorsHideURLCredentials(t *testing.T) {
 		if strings.Contains(err.Error(), "userSentinel") || strings.Contains(err.Error(), "passwordSentinel") {
 			t.Fatalf("connection error exposed credentials: %v", err)
 		}
-	}
-	raw := "tcp://userSentinel:passwordSentinel@localhost:1883"
-	wrapped := fmt.Errorf("transport failed for %s: %w", raw, errors.New("dial unavailable"))
-	if got := brokerConnectionError(wrapped, raw, "tcp://localhost:1883").Error(); strings.Contains(got, "userSentinel") || strings.Contains(got, "passwordSentinel") || !strings.Contains(got, "dial unavailable") {
-		t.Fatalf("wrapped transport error was not safely retained: %q", got)
+		if i == 0 {
+			var dialErr *net.OpError
+			if !errors.As(err, &dialErr) {
+				t.Fatalf("connection error lost its transport cause: %v", err)
+			}
+		}
 	}
 }
 

@@ -331,13 +331,6 @@ func (r *topicRegistry) subscribe(ctx context.Context, topic string) error {
 		return err
 	}
 	if err := token.Error(); err != nil {
-		if errors.Is(err, pahomqtt.ErrInvalidTopicEmptyString) || errors.Is(err, pahomqtt.ErrInvalidTopicMultilevel) {
-			r.mu.Lock()
-			delete(r.brokerTopics, topic)
-			r.mu.Unlock()
-			r.logger.Warn("MQTT subscription rejected by client", "topic", topic, "error", err)
-			return nil
-		}
 		return fmt.Errorf("mqtt subscribe to %q: %w", topic, err)
 	}
 	// Paho reports a rejected SUBACK in Result, without setting Token.Error.
