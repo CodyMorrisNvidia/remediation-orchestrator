@@ -47,7 +47,7 @@ check_catalog()
 	if loadErr != nil {
 		t.Fatal(loadErr)
 	}
-	bm, constructErr := breakfix.NewModule(&breakfix.ModuleConfig{}, nil, workertest.NewRecordingWorker(), nil)
+	bm, constructErr := breakfix.NewModule(&breakfix.ModuleConfig{}, workertest.NewRecordingWorker(), nil)
 	if constructErr != nil {
 		t.Fatal(constructErr)
 	}

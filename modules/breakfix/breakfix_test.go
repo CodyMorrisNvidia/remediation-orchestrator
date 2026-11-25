@@ -85,15 +85,15 @@ def repair_asset(repair):
     """Admit one candidate.
 
     Args:
-        repair: breakfix.RepairContext, The triggering observation and admission context.
+        repair: breakfix.RepairContext, The triggering provider observation.
 
     Returns:
-        string, The committed admission state.
+        string, The provider record key.
     """
     if repair.source != "inventory" or repair.system_key != "health-001" or repair.properties["hostname"] != ["node-001"] or repair.properties["state"] != ["DOWN", "DRAIN"]:
         fail("fact properties did not reach repair context")
     repair = breakfix.` + tc.decision + `(repair, reason="local policy")
-    return repair.state
+    return repair.system_key
 wf = register_workflow(repair_asset)
 breakfix.on_fact("repair_candidate", wf, "inventory", inventory.facts.asset_health, match={"state": "DRAIN"})
 `}
@@ -107,7 +107,7 @@ breakfix.on_fact("repair_candidate", wf, "inventory", inventory.facts.asset_heal
 				starts++
 				return &testRun{id: req.WorkflowID}, nil
 			}}
-			m, constructErr := NewModule(&ModuleConfig{}, pool, w, runtime)
+			m, constructErr := NewModule(&ModuleConfig{}, w, runtime)
 			if constructErr != nil {
 				t.Fatal(constructErr)
 			}
@@ -121,7 +121,7 @@ breakfix.on_fact("repair_candidate", wf, "inventory", inventory.facts.asset_heal
 				scriptrt.WithBuiltin(workflows.NewModule(nil)), scriptrt.WithModule("breakfix", m),
 				scriptrt.WithModule("inventory", scriptrt.ModuleFunc("Inventory facts", func(*scriptrt.Session, *slog.Logger) scriptrt.StarDict {
 					return scriptrt.StarDict{"facts": scriptrt.MakeStarValue("Facts", catalog)}
-				})),
+				}, knowledgestar.StarTypes()...)),
 			))
 			session, loadErr := rt.LoadScript(&script)
 			if loadErr != nil {
@@ -171,30 +171,52 @@ breakfix.on_fact("repair_candidate", wf, "inventory", inventory.facts.asset_heal
 				t.Fatalf("starts=%d", starts)
 			}
 			repair, ok := request.Args["repair"].(*RepairContext)
-			if !ok || repair.IngestionState != orchestration.Ingesting {
+			if !ok || repair.Fact == nil {
 				t.Fatalf("invalid repair input: %+v", request.Args)
 			}
-			// Temporal serializes workflow arguments; admission must retain the
-			// shared run identity and original observation across that boundary.
-			encoded, marshalErr := json.Marshal(repair)
+			// Exercise the same argument envelope that ExecuteWorkflow sends
+			// to Temporal, including scriptrt.Args' custom JSON serialization.
+			workflowFn, fnErr := session.GetGlobal("repair_asset")
+			if fnErr != nil {
+				t.Fatal(fnErr)
+			}
+			functionArgs, argsErr := scriptrt.NewArgsFromMap(rt, workflowFn.(*starlark.Function), request.Args)
+			if argsErr != nil {
+				t.Fatal(argsErr)
+			}
+			encoded, marshalErr := json.Marshal(&core.ScriptWorkflowArgs{FunctionArgs: functionArgs})
 			if marshalErr != nil {
 				t.Fatal(marshalErr)
 			}
-			var restored RepairContext
+			var restored core.ScriptWorkflowArgs
 			if err := json.Unmarshal(encoded, &restored); err != nil {
 				t.Fatal(err)
 			}
-			if restored.ID != repair.ID || restored.SystemKey != "health-001" || restored.Fact == nil || restored.Fact.SystemKey != repair.Fact.SystemKey || !restored.Fact.ValidFrom.Equal(repair.Fact.ValidFrom) {
-				t.Fatalf("repair input lost observation identity: %+v", restored)
+			repairJSON, repairErr := json.Marshal(restored.FunctionArgs.Positional["repair"])
+			if repairErr != nil {
+				t.Fatal(repairErr)
 			}
-			repair = &restored
+			var payload map[string]json.RawMessage
+			if err := json.Unmarshal(repairJSON, &payload); err != nil {
+				t.Fatal(err)
+			}
+			if len(payload) != 1 || payload["observation"] == nil {
+				t.Fatalf("repair input must contain only the provider observation: %s", repairJSON)
+			}
+			var restoredRepair RepairContext
+			if err := json.Unmarshal(repairJSON, &restoredRepair); err != nil {
+				t.Fatal(err)
+			}
+			if restoredRepair.Fact == nil || restoredRepair.Fact.System != "inventory" || restoredRepair.Fact.SystemKey != "health-001" || !restoredRepair.Fact.ValidFrom.Equal(repair.Fact.ValidFrom) {
+				t.Fatalf("workflow input lost repair context: %+v", restoredRepair)
+			}
 			env := suite.NewTestWorkflowEnvironment()
 			env.SetStartWorkflowOptions(client.StartWorkflowOptions{ID: request.WorkflowID})
 			env.SetWorkerOptions(temporalworker.Options{BackgroundActivityContext: ctx})
 			for name, fn := range w.Activities {
 				env.RegisterActivityWithOptions(fn, activity.RegisterOptions{Name: name})
 			}
-			env.ExecuteWorkflow(func(wctx workflow.Context, input *RepairContext) error {
+			env.ExecuteWorkflow(func(wctx workflow.Context, input *core.ScriptWorkflowArgs) error {
 				s, err := rt.LoadScript(&script, scriptrt.WithWorkflowContext(wctx))
 				if err != nil {
 					return err
@@ -203,13 +225,9 @@ breakfix.on_fact("repair_candidate", wf, "inventory", inventory.facts.asset_heal
 				if err != nil {
 					return err
 				}
-				args, err := scriptrt.NewArgsFromMap(rt, fn.(*starlark.Function), map[string]any{"repair": input})
-				if err != nil {
-					return err
-				}
-				_, err = s.Execute(fn, args, scriptrt.WithTemporalThreadModifier(wctx))
+				_, err = s.Execute(fn, input.FunctionArgs, scriptrt.WithTemporalThreadModifier(wctx))
 				return err
-			}, repair)
+			}, &restored)
 			if err := env.GetWorkflowError(); err != nil {
 				t.Fatal(err)
 			}
@@ -285,7 +303,7 @@ ingestion_timeout = "4m"
 		{ActivityTimeout: -time.Second},
 		{IngestionTimeout: -time.Second},
 	} {
-		if _, err := NewModule(&invalid, nil, workertest.NewRecordingWorker(), nil); err == nil || !strings.Contains(err.Error(), "must not be negative") {
+		if _, err := NewModule(&invalid, workertest.NewRecordingWorker(), nil); err == nil || !strings.Contains(err.Error(), "must not be negative") {
 			t.Fatalf("negative timing accepted: %+v, error=%v", invalid, err)
 		}
 	}

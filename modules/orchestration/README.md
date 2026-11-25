@@ -45,7 +45,7 @@ Every fact-driven workflow module must provide a controller through
 `OrchestrationController()`. Embedding `*orchestration.Controller` supplies that
 method and the common `on_fact()` function. Alternatively, the module can keep a
 named controller field, return it from the accessor, and forward its
-`ToStarDict()`, `StarTypes()`, and `ScheduleSpecs()` methods.
+`ToStarDict()` and `ScheduleSpecs()` methods.
 
 The module passes its orchestration type, `LaunchLifecycle`, worker, and
 `ControllerConfig` to `NewController`. Embedding the controller also supplies
@@ -100,9 +100,12 @@ and reconciliation updates each have an internal fifteen-second timeout, shorten
 to at most half the remaining parent-context time. These per-operation limits
 share the reconciliation activity's overall timeout.
 
-Concrete modules preserve the controller's bindings and `StarTypes()` when adding
-their own. They implement read-only launch preparation and module-specific admission
-policy; no subject schema or subject-resolution method is required. The
+Concrete modules preserve the controller's bindings when adding their own and
+register only their module-specific Starlark types. Providers register their
+catalog and selector types; the controller consumes those values without
+registering copies under the consuming module's namespace. Concrete modules
+implement read-only launch preparation and module-specific admission policy;
+no subject schema or subject-resolution method is required. The
 [Break-Fix module](../breakfix/README.md) uses the shared admission activity.
 Providers expose their own catalogs. Slurm registers `slurm.facts.node_state`
 for its published node-state observations.
@@ -250,13 +253,11 @@ uses the fact's `ValidFrom`, independently of poll time.
 
 ## Extending a flow context
 
-A flow context is a module-defined struct holding data for one workflow
-execution. This illustrative context embeds `orchestration.Run` to include its
-shared fields:
+A flow context is a module-defined struct holding the data a script needs for
+one workflow execution:
 
 ```go
 type RepairFlow struct {
-    orchestration.Run
     AssetSerial string
 }
 ```
@@ -264,10 +265,10 @@ type RepairFlow struct {
 `RepairFlow` is an example type. Each fact-driven workflow module defines its own
 context fields.
 
-Embedding does not save the context automatically. `RunStore` saves the shared
-`Run` fields in `orchestration_runs`; the module decides how to store any extra
-fields. Temporal also serializes a context passed as workflow input through
-`PreparedLaunch.Args` when the workflow starts.
+`RunStore` keeps orchestration metadata in `orchestration_runs`; workflow input
+does not need to include it. Ingestion decisions use the current Temporal
+execution to identify the stored run. Temporal serializes the module context
+passed through `PreparedLaunch.Args` when the workflow starts.
 
 Build the context in memory during preparation. Persist any domain-specific
 records from workflow activities, with the initial record committed atomically
@@ -330,7 +331,7 @@ def repair_drained_node(repair):
     """Process a drained Slurm node.
 
     Args:
-        repair: breakfix.RepairContext, The triggering observation and run.
+        repair: breakfix.RepairContext, The triggering provider observation.
     """
     repair = breakfix.accept(repair, reason="drained node selected for repair")
     # Perform diagnosis and repair after accepting the observation.

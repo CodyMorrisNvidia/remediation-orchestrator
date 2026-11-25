@@ -124,11 +124,6 @@ func (c *Controller) Doc() string {
 	return "Registers fact-triggered workflows for " + c.orchestrationType + "."
 }
 
-// StarTypes allows fact-driven workflow modules to consume provider Knowledge Graph selectors.
-func (c *Controller) StarTypes() []scriptrt.StarType {
-	return knowledgestar.StarTypes()
-}
-
 // ToStarDict exposes on_fact under the fact-driven workflow module's namespace.
 func (c *Controller) ToStarDict(s *scriptrt.Session, _ *slog.Logger) scriptrt.StarDict {
 	return scriptrt.StarDict{

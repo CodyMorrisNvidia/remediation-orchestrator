@@ -32,7 +32,7 @@ func init() {
 				},
 			}
 		}
-		return NewModule(cfg, infra.Pool, w, runtime)
+		return NewModule(cfg, w, runtime)
 	})
 	// Timing settings use the loader's TOML parser; a dedicated onboarding form
 	// can be introduced when repair configuration grows beyond these limits.

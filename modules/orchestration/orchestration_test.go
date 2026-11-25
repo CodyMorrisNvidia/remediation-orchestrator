@@ -85,7 +85,7 @@ func factRuntime(t *testing.T) *scriptrt.Runtime {
 				return scriptrt.StarDict{
 					"facts": scriptrt.MakeStarValue("Published fact selectors.", catalog),
 				}
-			},
+			}, knowledgestar.StarTypes()...,
 		)))
 	}
 	return scriptrt.NewRuntimeWithModules(slogt.New(t), scriptrt.NewModules(options...))

@@ -42,14 +42,14 @@ def repair_asset(repair):
     """Admit a resource for repair.
 
     Args:
-        repair: breakfix.RepairContext, The triggering observation and admission context.
+        repair: breakfix.RepairContext, The triggering provider observation.
     """
     if "maintenance" in repair.properties.get("reservation", []):
         breakfix.skip(repair, reason="node reserved for maintenance")
         return
 
     repair = breakfix.accept(repair, reason="resource meets local repair policy")
-    print(repair.source, repair.system_key, repair.state)
+    print(repair.source, repair.system_key)
     # Run diagnosis and remediation after acceptance.
 
 repair_workflow = register_workflow(repair_asset)
@@ -83,14 +83,15 @@ identical retries of a committed decision still succeed after the deadline. The
 shared controller reconciles expired admissions. No additional database migration
 or Break-Fix storage is required.
 
-The repair context exposes `workflow_id`, `source`, `fact`, `system_key`,
-`observed_at`, `state`, `reason`, and `properties`. `fact` is the provider catalog
-label. Properties group the original fact entries into lists without discarding
-repeated values. The Go context retains the original `*knowledge.Fact`; treat it
-as read-only.
+The repair context exposes only provider data: `source`, `system_key`,
+`observed_at`, and `properties`. Properties group the original fact entries into
+lists without discarding repeated values. The Go context retains the original
+`*knowledge.Fact`; treat it as read-only. Scripts retain any local values they
+need; `accept()` and `skip()` return the original repair context after recording
+the decision.
 
-Preparation only reads the shared run and builds workflow arguments. Launch hooks
-need no additional success or failure bookkeeping. The controller records start
+Preparation snapshots the provider observation without reading the shared run.
+Launch hooks need no additional success or failure bookkeeping. The controller records start
 confirmation. Definite pre-start deferrals retain a `BLOCKED` run; later matching
 fact polling can claim it with a new ingestion deadline and prepare again.
 Uncertain starts remain pending for reconciliation rather than being relaunched.

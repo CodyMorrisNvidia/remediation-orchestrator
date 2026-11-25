@@ -204,7 +204,7 @@ breakfix.on_fact("repair_drain", wf, "slurm", slurm.facts.node_state, match={"st
 		scriptrt.WithModule("other", otherController),
 		scriptrt.WithModule("slurm", scriptrt.ModuleFunc("Slurm facts", func(*scriptrt.Session, *slog.Logger) scriptrt.StarDict {
 			return scriptrt.StarDict{"facts": scriptrt.MakeStarValue("Facts", catalog)}
-		}))))
+		}, knowledgestar.StarTypes()...))))
 	session, err := rt.LoadScript(&script)
 	if err != nil {
 		t.Fatal(err)

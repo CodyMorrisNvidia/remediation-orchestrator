@@ -8,9 +8,9 @@ import (
 	"fmt"
 	"log/slog"
 	"maps"
+	"slices"
 	"time"
 
-	"github.com/jackc/pgx/v5/pgxpool"
 	"go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/workflow"
 
@@ -42,7 +42,6 @@ func (c ModuleConfig) Validate() error {
 // polling and Temporal launch; admission updates the shared orchestration run.
 type Module struct {
 	*orchestration.Controller
-	pool *pgxpool.Pool
 }
 
 var (
@@ -52,17 +51,14 @@ var (
 
 // NewModule builds execution bindings, or metadata-only bindings when runtime is
 // nil. Metadata workers capture handlers without executing database operations.
-func NewModule(config *ModuleConfig, pool *pgxpool.Pool, w worker.Worker, runtime *orchestration.ControllerRuntime) (*Module, error) {
+func NewModule(config *ModuleConfig, w worker.Worker, runtime *orchestration.ControllerRuntime) (*Module, error) {
 	if config == nil {
 		return nil, fmt.Errorf("breakfix config is required")
 	}
 	if err := config.Validate(); err != nil {
 		return nil, err
 	}
-	if runtime != nil && pool == nil {
-		return nil, fmt.Errorf("breakfix database pool is required")
-	}
-	m := &Module{pool: pool}
+	m := &Module{}
 	controller, err := orchestration.NewController(ModuleName, m, w, orchestration.ControllerConfig{
 		PollInterval:    config.PollInterval,
 		ActivityTimeout: config.ActivityTimeout, IngestionTimeout: config.IngestionTimeout, Runtime: runtime,
@@ -77,7 +73,7 @@ func NewModule(config *ModuleConfig, pool *pgxpool.Pool, w worker.Worker, runtim
 func (m *Module) Doc() string { return "Admit physical-asset facts to repair workflows." }
 
 func (m *Module) StarTypes() []scriptrt.StarType {
-	return append(m.Controller.StarTypes(), scriptrt.MakeStarType("One fact-triggered repair admission.", &RepairContext{}))
+	return []scriptrt.StarType{scriptrt.MakeStarType("The provider observation supplied to a repair workflow.", &RepairContext{})}
 }
 
 func (m *Module) ToStarDict(s *scriptrt.Session, logger *slog.Logger) scriptrt.StarDict {
@@ -85,7 +81,7 @@ func (m *Module) ToStarDict(s *scriptrt.Session, logger *slog.Logger) scriptrt.S
 	bindings["accept"] = scriptrt.MakeStarFn(
 		"Accept this repair admission.",
 		[]scriptrt.Param{{Name: "repair", Doc: "Repair context supplied to this workflow."}, {Name: "reason", Doc: "Why this asset is eligible for repair.", Optional: true, Default: "accepted by workflow"}},
-		[]scriptrt.Return{{Name: "repair", Doc: "Repair context with its committed admission decision."}},
+		[]scriptrt.Return{{Name: "repair", Doc: "Original repair context after acceptance commits."}},
 		func(ctx workflow.Context, repair *RepairContext, reason string) (*RepairContext, error) {
 			return m.decide(ctx, repair, orchestration.Accepted, reason)
 		},
@@ -93,7 +89,7 @@ func (m *Module) ToStarDict(s *scriptrt.Session, logger *slog.Logger) scriptrt.S
 	bindings["skip"] = scriptrt.MakeStarFn(
 		"Skip this repair admission.",
 		[]scriptrt.Param{{Name: "repair", Doc: "Repair context supplied to this workflow."}, {Name: "reason", Doc: "Why this asset will not enter repair."}},
-		[]scriptrt.Return{{Name: "repair", Doc: "Skipped repair context."}},
+		[]scriptrt.Return{{Name: "repair", Doc: "Original repair context after skipping commits."}},
 		func(ctx workflow.Context, repair *RepairContext, reason string) (*RepairContext, error) {
 			return m.decide(ctx, repair, orchestration.Skipped, reason)
 		},
@@ -102,25 +98,21 @@ func (m *Module) ToStarDict(s *scriptrt.Session, logger *slog.Logger) scriptrt.S
 }
 
 func (m *Module) decide(ctx workflow.Context, repair *RepairContext, state orchestration.IngestionState, reason string) (*RepairContext, error) {
-	info := workflow.GetInfo(ctx)
-	if repair == nil || repair.WorkflowID != info.WorkflowExecution.ID {
-		return nil, fmt.Errorf("repair context must belong to the current workflow")
+	if repair == nil || repair.Fact == nil {
+		return nil, fmt.Errorf("repair context must contain a provider observation")
 	}
-	result, err := m.SetIngestionDecision(ctx, state, reason)
-	if err != nil {
+	if _, err := m.SetIngestionDecision(ctx, state, reason); err != nil {
 		return nil, err
 	}
-	return &RepairContext{Run: *result, Fact: repair.Fact}, nil
+	return repair, nil
 }
 
-// PrepareFactLaunch reads the controller's authoritative run without changing
-// module state, so a rejected launch needs no module cleanup.
-func (m *Module) PrepareFactLaunch(ctx context.Context, _ *scriptrt.Entrypoint, _ orchestration.Trigger, fact *knowledge.Fact, workflowID string) (*orchestration.PreparedLaunch, error) {
-	run, err := orchestration.NewRunStore(m.pool).Get(ctx, ModuleName, workflowID)
-	if err != nil {
-		return nil, err
-	}
-	repair := &RepairContext{Run: *run, Fact: fact}
+// PrepareFactLaunch snapshots provider data so workflow input needs no run metadata
+// or database lookup. Ingestion decisions use the current Temporal execution.
+func (*Module) PrepareFactLaunch(_ context.Context, _ *scriptrt.Entrypoint, _ orchestration.Trigger, fact *knowledge.Fact, _ string) (*orchestration.PreparedLaunch, error) {
+	observation := *fact
+	observation.Properties = slices.Clone(fact.Properties)
+	repair := &RepairContext{Fact: &observation}
 	return &orchestration.PreparedLaunch{Args: map[string]any{"repair": repair}}, nil
 }
 
@@ -130,7 +122,7 @@ func (*Module) FactLaunchSucceeded(context.Context, *orchestration.PreparedLaunc
 	return nil
 }
 
-// FactLaunchFailed needs no module cleanup because preparation only reads the run.
+// FactLaunchFailed needs no module cleanup because preparation only builds workflow arguments.
 func (*Module) FactLaunchFailed(context.Context, *orchestration.PreparedLaunch, error) error {
 	return nil
 }
