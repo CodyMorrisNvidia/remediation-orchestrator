@@ -141,6 +141,9 @@ func (c *Controller) activitySetIngestionDecision(ctx context.Context, args inge
 	runs := NewRunStore(tx)
 	run, err := runs.GetForUpdate(ctx, c.orchestrationType, args.WorkflowID)
 	if err != nil {
+		if errors.Is(err, ErrRunNotFound) {
+			return nil, temporal.NewNonRetryableApplicationError("orchestration run not found for the current workflow", "orchestration_run_not_found", err)
+		}
 		return nil, err
 	}
 	if run.IngestionState == Ingesting && !time.Now().Before(run.IngestionDeadline) {

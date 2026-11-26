@@ -128,6 +128,18 @@ func TestAdmissionDeadlineAndConcurrentRetries(t *testing.T) {
 }
 
 func TestAdmissionScopeAndValidation(t *testing.T) {
+	t.Run("missing run", func(t *testing.T) {
+		c, _, ctx, _ := newAdmission(t)
+		for _, state := range []IngestionState{Accepted, Skipped} {
+			_, err := c.activitySetIngestionDecision(ctx, ingestionDecisionArgs{
+				WorkflowID: uuid.NewString(), RunID: uuid.NewString(), State: state, Reason: "eligible",
+			})
+			var applicationErr *temporal.ApplicationError
+			if !errors.Is(err, ErrRunNotFound) || !errors.As(err, &applicationErr) || !applicationErr.NonRetryable() || applicationErr.Type() != "orchestration_run_not_found" {
+				t.Fatalf("missing run decision %s error = %v, want non-retryable not-found error", state, err)
+			}
+		}
+	})
 	t.Run("orchestration type", func(t *testing.T) {
 		c, _, ctx, run := newAdmission(t)
 		other := *c

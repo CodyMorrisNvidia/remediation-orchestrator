@@ -4,9 +4,9 @@
 > that can be extended to multiple workflow concepts, including Break-Fix and
 > Screen Test. Its design and APIs may change as concrete modules adopt it.
 
-This package defines the common Go interface and fields for fact-triggered
-flows. Fact-driven workflow modules such as Break-Fix and Screen Test extend the
-shared `Run` with their own typed context and admission policy.
+This package defines the shared contracts and run storage for fact-triggered
+flows. Concrete modules define their own workflow context, inputs, and admission
+policy. `RunStore` keeps orchestration metadata in `orchestration_runs`.
 
 A **fact-triggered workflow** is a script-defined workflow registered through
 `on_fact()` to launch when a provider observation matches its trigger. A
@@ -66,8 +66,8 @@ validation and observation identity, and `reconcile.go` follows up pending runs.
 
 Every concrete module implements `LaunchLifecycle.ValidateRegistration` to check
 its expected workflow inputs during `OnFact`, before registration is saved.
-Break-Fix validates its `repair` input here. Modules needing no additional checks
-must still implement the method and return `nil`.
+Modules needing no additional checks must still implement the method and
+return `nil`.
 
 ### Controller configuration
 
@@ -168,10 +168,11 @@ for modules that only need to record admission. It schedules the
 Temporal run IDs. The activity permits only `ACCEPTED` or `SKIPPED`, requires a
 nonblank reason, locks the tenant- and module-scoped run, and checks its ingestion
 deadline. It records the execution identity and decision in one transaction,
-returning `*Run` for the concrete module to wrap in its own context. Identical
-retries preserve the committed outcome, including after the deadline; conflicting
-decisions or execution IDs are rejected. Both execution and metadata-only
-controllers register this activity.
+returning the persisted `*Run` for callers that need it. Break-Fix ignores that
+return value and returns the original fact-only `RepairContext` to the script.
+Identical retries preserve the committed outcome, including after the deadline;
+conflicting decisions or execution IDs are rejected. Both execution and
+metadata-only controllers register this activity.
 
 `RunStore.TransitionIngestion` records the supplied decision without enforcing
 the deadline. Modules that must create domain records atomically with acceptance
