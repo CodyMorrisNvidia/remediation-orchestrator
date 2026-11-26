@@ -32,10 +32,13 @@ type Module interface {
 	OrchestrationController() *Controller
 }
 
-// LaunchLifecycle is implemented by a fact-driven workflow module. It builds the
-// workflow arguments before each fact-triggered launch, and the controller calls
-// FactLaunchSucceeded or FactLaunchFailed once the start's outcome is known.
+// LaunchLifecycle is implemented by a fact-driven workflow module. It validates
+// registration and builds workflow arguments before each fact-triggered launch.
+// The controller reports the start's outcome through the launch hooks.
 type LaunchLifecycle interface {
+	// ValidateRegistration rejects incompatible workflow inputs before on_fact
+	// saves the entrypoint. Return nil when no module-specific checks are needed.
+	ValidateRegistration(*scriptrt.Session, *scriptrt.Workflow) error
 	// PrepareFactLaunch reads and validates data to build Args for the workflow
 	// with ID workflowID. Return nil, nil to skip the launch. It runs before the
 	// Temporal start; each blocked retry prepares again without a cleanup hook. Do not
@@ -211,6 +214,9 @@ func (c *Controller) OnFact(s *scriptrt.Session, callbackName string, wf *workfl
 	}
 	if wf == nil || wf.Spec == nil || wf.Spec.MainFn == nil {
 		return fmt.Errorf("on_fact workflow must be registered with register_workflow")
+	}
+	if err := c.lifecycle.ValidateRegistration(s, wf.Spec); err != nil {
+		return fmt.Errorf("%s.on_fact: %w", c.orchestrationType, err)
 	}
 	for _, key := range slices.Sorted(maps.Keys(trigger.Match)) {
 		if strings.TrimSpace(key) == "" {

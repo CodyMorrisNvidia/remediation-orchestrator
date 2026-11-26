@@ -29,7 +29,7 @@ runtime structures:
 | --- | --- |
 | `Module` | Interface for a fact-driven workflow module: Starlark bindings, schedule declarations, and access to its controller. |
 | `Controller` | Owns fact discovery, matching, scheduling, workflow identity, and execution. Retains the fact-driven workflow module's `LaunchLifecycle` implementation. |
-| `LaunchLifecycle` | Lifecycle interface implemented by a fact-driven workflow module to prepare workflow launches and handle launch success or failure. |
+| `LaunchLifecycle` | Lifecycle interface implemented by a fact-driven workflow module to validate registrations, prepare workflow launches, and handle launch outcomes. |
 
 The module interface is:
 
@@ -63,6 +63,11 @@ pass reconciles existing pending runs before polling facts and considering launc
 `controller.go` implements polling and launch, `facts.go` implements selector
 validation and observation identity, and `reconcile.go` follows up pending runs.
 `run.go` defines the persisted `Run`, ingestion states, and `RunStore`.
+
+Every concrete module implements `LaunchLifecycle.ValidateRegistration` to check
+its expected workflow inputs during `OnFact`, before registration is saved.
+Break-Fix validates its `repair` input here. Modules needing no additional checks
+must still implement the method and return `nil`.
 
 ### Controller configuration
 
@@ -179,17 +184,20 @@ committed decision is preserved.
 ## Controlling workflow launch
 
 Fact-driven workflow modules implement `orchestration.LaunchLifecycle` to customize
-workflow launch preparation and best-effort outcome reporting:
+registration validation, workflow launch preparation, and best-effort outcome reporting:
 
 ```go
 type LaunchLifecycle interface {
+    ValidateRegistration(*scriptrt.Session, *scriptrt.Workflow) error
     PrepareFactLaunch(context.Context, *scriptrt.Entrypoint, Trigger, *knowledge.Fact, string) (*PreparedLaunch, error)
     FactLaunchSucceeded(context.Context, *PreparedLaunch, client.WorkflowRun) error
     FactLaunchFailed(context.Context, *PreparedLaunch, error) error
 }
 ```
 
-The controller calls `PrepareFactLaunch` with the entrypoint, trigger, observation,
+`ValidateRegistration` runs before an entrypoint is saved; an error rejects
+registration during script loading. The controller later calls
+`PrepareFactLaunch` with the entrypoint, trigger, observation,
 and deterministic workflow ID after inserting an `INGESTING` run or claiming a
 blocked run for retry.
 Preparation may read that run and other data, validate inputs, and build an
@@ -295,7 +303,7 @@ for interrupted preparation. A database failure while recording `BLOCKED` is
 returned to the caller; no additional background retry mechanism is provided.
 
 `LaunchLifecycle` is implemented by a fact-driven workflow module and defines
-read-only preparation independently of the execution data.
+registration validation and read-only preparation independently of the execution data.
 
 ## Registering a fact-triggered workflow
 

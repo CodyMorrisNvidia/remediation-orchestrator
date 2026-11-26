@@ -84,6 +84,40 @@ func (m *Module) ToStarDict(s *scriptrt.Session, logger *slog.Logger) scriptrt.S
 	return bindings
 }
 
+// ValidateRegistration catches incompatible inputs before a fact can claim a run.
+// Break-Fix supplies only repair; additional parameters must have defaults.
+func (*Module) ValidateRegistration(s *scriptrt.Session, wf *scriptrt.Workflow) error {
+	fn := wf.MainFn
+	count := fn.NumParams()
+	if fn.HasVarargs() {
+		count--
+	}
+	if fn.HasKwargs() {
+		count--
+	}
+	hasRepair := false
+	required := ""
+	for i := 0; i < count; i++ {
+		name, _ := fn.Param(i)
+		if name == "repair" {
+			hasRepair = true
+		} else if required == "" && fn.ParamDefault(i) == nil {
+			required = name
+		}
+	}
+	if !hasRepair {
+		return fmt.Errorf("workflow %q must accept a parameter named %q", fn.Name(), "repair")
+	}
+	if required != "" {
+		return fmt.Errorf("workflow %q requires parameter %q, but Break-Fix supplies only repair", fn.Name(), required)
+	}
+	// Use the executor's argument validation for the documented input types too.
+	if _, err := scriptrt.NewArgsFromMap(s.Runtime(), fn, map[string]any{"repair": &RepairContext{}}); err != nil {
+		return fmt.Errorf("workflow %q cannot accept the repair context: %w", fn.Name(), err)
+	}
+	return nil
+}
+
 func (m *Module) decide(ctx workflow.Context, repair *RepairContext, state orchestration.IngestionState, reason string) (*RepairContext, error) {
 	if repair == nil || repair.Fact == nil {
 		return nil, fmt.Errorf("repair context must contain a provider observation")

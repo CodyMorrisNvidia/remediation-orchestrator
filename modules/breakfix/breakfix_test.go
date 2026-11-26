@@ -6,6 +6,7 @@ package breakfix
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"log"
 	"log/slog"
 	"os"
@@ -305,6 +306,95 @@ ingestion_timeout = "4m"
 	} {
 		if _, err := NewModule(&ModuleConfig{ControllerConfig: invalid}, workertest.NewRecordingWorker(), nil); err == nil || !strings.Contains(err.Error(), "must not be negative") {
 			t.Fatalf("negative timing accepted: %+v, error=%v", invalid, err)
+		}
+	}
+}
+
+func TestOnFactWorkflowParameters(t *testing.T) {
+	m, err := NewModule(&ModuleConfig{}, workertest.NewRecordingWorker(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	catalog, err := knowledgestar.NewFactCatalog(map[string]*knowledge.Fact{
+		"asset_health": {System: "inventory"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt := scriptrt.NewRuntimeWithModules(slogt.New(t), scriptrt.NewModules(
+		scriptrt.WithBuiltin(workflows.NewModule(nil)), scriptrt.WithModule("breakfix", m),
+		scriptrt.WithModule("inventory", scriptrt.ModuleFunc("Inventory facts", func(*scriptrt.Session, *slog.Logger) scriptrt.StarDict {
+			return scriptrt.StarDict{"facts": scriptrt.MakeStarValue("Facts", catalog)}
+		}, knowledgestar.StarTypes()...)),
+	))
+	for _, tc := range []struct {
+		name, params, docs, want string
+	}{
+		{name: "repair", params: "repair", docs: "Args:\n        repair: breakfix.RepairContext, Triggering observation."},
+		{name: "renamed parameter", params: "node", docs: "Args:\n        node: breakfix.RepairContext, Triggering observation.", want: `must accept a parameter named "repair"`},
+		{name: "missing parameter", want: `must accept a parameter named "repair"`},
+		{name: "additional required parameter", params: "repair, region", docs: "Args:\n        repair: breakfix.RepairContext, Triggering observation.\n        region: string, Region.", want: `requires parameter "region"`},
+		{name: "required keyword parameter", params: "repair, *, region", docs: "Args:\n        repair: breakfix.RepairContext, Triggering observation.\n    Kwargs:\n        region: string, Region.", want: `requires parameter "region"`},
+		{name: "incompatible type", params: "repair", docs: "Args:\n        repair: int, Invalid context type.", want: "cannot accept the repair context"},
+		{name: "optional parameter", params: `repair, region="local"`, docs: "Args:\n        repair: breakfix.RepairContext, Triggering observation.\n    Kwargs:\n        region: string, Optional region."},
+		{name: "keyword repair", params: "*, repair", docs: "Kwargs:\n        repair: breakfix.RepairContext, Triggering observation."},
+		{name: "variadic repair is not a named parameter", params: "*repair", want: `must accept a parameter named "repair"`},
+	} {
+		for _, direct := range []bool{false, true} {
+			for _, validation := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/direct=%t/validation=%t", tc.name, direct, validation), func(t *testing.T) {
+					script := &scriptrt.Script{Name: "registration.star", Contents: fmt.Sprintf(`
+def repair_asset(%s):
+    """Process an observation.
+
+    %s
+    """
+    pass
+wf = register_workflow(repair_asset)
+`, tc.params, tc.docs)}
+					if !direct {
+						script.Contents += `breakfix.on_fact("repair_candidate", wf, "inventory", inventory.facts.asset_health)`
+					}
+					var options []scriptrt.SessionOption
+					if validation {
+						options = append(options, scriptrt.WithMetadataValidationSession())
+					}
+					session, err := rt.LoadScript(script, options...)
+					if direct {
+						if err != nil {
+							t.Fatal(err)
+						}
+						value, getErr := session.GetGlobal("wf")
+						if getErr != nil {
+							t.Fatal(getErr)
+						}
+						raw, convertErr := scriptrt.FromStarValue(value)
+						if convertErr != nil {
+							t.Fatal(convertErr)
+						}
+						err = m.OnFact(session, "repair_candidate", raw.(*workflows.Workflow), orchestration.Trigger{
+							Source: "inventory", FactName: "asset_health", Fact: &knowledge.Fact{System: "inventory"},
+						})
+					}
+					if tc.want != "" {
+						if err == nil || !strings.Contains(err.Error(), tc.want) {
+							t.Fatalf("registration error = %v, want %q", err, tc.want)
+						}
+						if direct {
+							if _, lookupErr := session.GetEntrypoint(scriptrt.EntrypointTypeOnFact, "repair_candidate"); lookupErr == nil {
+								t.Fatal("incompatible workflow registered an entrypoint")
+							}
+						}
+						return
+					}
+					if err != nil {
+						t.Fatal(err)
+					}
+					if _, err := session.GetEntrypoint(scriptrt.EntrypointTypeOnFact, "repair_candidate"); err != nil {
+						t.Fatal(err)
+					}
+				})
+			}
 		}
 	}
 }

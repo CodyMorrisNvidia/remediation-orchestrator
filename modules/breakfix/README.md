@@ -65,6 +65,12 @@ breakfix.on_fact(
 )
 ```
 
+`breakfix.on_fact()` validates the workflow inputs during script loading. The
+workflow must declare a `repair` parameter whose documented type accepts
+`breakfix.RepairContext`. Additional parameters must have defaults and be
+documented as optional in `Kwargs`. Incompatible registrations fail before any
+orchestration run is created.
+
 The controller launches the workflow for current Slurm facts containing `DRAIN`
 in their `state` properties. The workflow
 then skips maintenance reservations or accepts the observation and proceeds with

@@ -49,6 +49,10 @@ type launchHooks struct {
 	prepare                       func() (*PreparedLaunch, error)
 }
 
+func (*launchHooks) ValidateRegistration(*scriptrt.Session, *scriptrt.Workflow) error {
+	return nil
+}
+
 func (h *launchHooks) PrepareFactLaunch(_ context.Context, _ *scriptrt.Entrypoint, _ Trigger, _ *knowledge.Fact, id string) (*PreparedLaunch, error) {
 	h.prepares.Add(1)
 	if h.prepare != nil {

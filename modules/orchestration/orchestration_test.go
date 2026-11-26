@@ -42,6 +42,10 @@ var (
 	_ LaunchLifecycle = (*testModule)(nil)
 )
 
+func (*testModule) ValidateRegistration(*scriptrt.Session, *scriptrt.Workflow) error {
+	return nil
+}
+
 func (*testModule) PrepareFactLaunch(context.Context, *scriptrt.Entrypoint, Trigger, *knowledge.Fact, string) (*PreparedLaunch, error) {
 	return nil, fmt.Errorf("registration must not prepare a workflow launch")
 }
