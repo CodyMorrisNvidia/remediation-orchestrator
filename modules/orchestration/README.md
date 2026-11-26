@@ -47,13 +47,14 @@ method and the common `on_fact()` function. Alternatively, the module can keep a
 named controller field, return it from the accessor, and forward its
 `ToStarDict()` and `ScheduleSpecs()` methods.
 
-The module passes its orchestration type, `LaunchLifecycle`, worker, and
-`ControllerConfig` to `NewController`. Embedding the controller also supplies
-`ScheduleSpecs()`; the module loader installs the declared polling schedule.
+The module passes its orchestration type, `LaunchLifecycle`, worker,
+`ControllerConfig`, and runtime dependencies to `NewController`. Embedding the
+controller also supplies `ScheduleSpecs()`; the module loader installs the
+declared polling schedule.
 
 `controller.go` supplies `Controller.SetIngestionDecision` and its shared activity for
 recording acceptance or skipping from a workflow. Concrete modules retain their
-admission policy and wrap the returned run in their own context.
+admission policy; orchestration metadata stays in the shared run store.
 Construction registers the polling workflow and reconciliation activity on the
 worker, without creating schedules or starting execution. The declared schedule
 uses the `SKIP` overlap policy; the loader scopes its ID by tenant. Each scheduled
@@ -69,14 +70,13 @@ An execution-enabled module constructs the controller with its infrastructure:
 
 ```go
 controller, err := orchestration.NewController("breakfix", module, w,
-    orchestration.ControllerConfig{
-        Runtime: &orchestration.ControllerRuntime{
-            Graph:            graph,
-            Store:            scriptStore,
-            Runs:             orchestration.NewRunStore(pool),
-            WorkflowExecutor: executor,
-            ExecuteWorkflow:  maestro.ExecuteWorkflow,
-        },
+    orchestration.ControllerConfig{PollInterval: time.Minute},
+    &orchestration.ControllerRuntime{
+        Graph:            graph,
+        Store:            scriptStore,
+        Runs:             orchestration.NewRunStore(pool),
+        WorkflowExecutor: executor,
+        ExecuteWorkflow:  maestro.ExecuteWorkflow,
     })
 ```
 
@@ -90,7 +90,23 @@ together. The graph and store operations use the tenant from the execution conte
 | `PollInterval` | One minute | Interval between scheduled reconciliation passes. |
 | `ActivityTimeout` | Five minutes | Start-to-close and schedule-to-close limits for the reconciliation activity. |
 | `IngestionTimeout` | Five minutes | Timeout used to compute the deadline for a new run or blocked retry. |
-| `Runtime` | `nil` | Registration-only construction; no polling schedule is declared. |
+
+`ControllerConfig` contains only tenant settings and can be embedded in a
+concrete module's configuration without repeating the fields or validation:
+
+```go
+type ModuleConfig struct {
+    orchestration.ControllerConfig
+    // Additional module-specific settings go here.
+}
+```
+
+The embedded fields retain their TOML names (`poll_interval`, `activity_timeout`,
+and `ingestion_timeout`) directly under the concrete module's table. A module
+that defines its own `Validate()` must call `ControllerConfig.Validate()` before
+checking its additional settings. Runtime dependencies are passed separately to
+`NewController`; a nil runtime enables registration-only construction without a
+polling schedule.
 
 Durations must not be negative; zero selects the default. Registration-only
 construction still requires a worker and registers the same handlers, so a

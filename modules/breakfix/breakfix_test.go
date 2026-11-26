@@ -298,12 +298,12 @@ ingestion_timeout = "4m"
 	if !ok || timing.PollInterval != 2*time.Minute || timing.ActivityTimeout != 3*time.Minute || timing.IngestionTimeout != 4*time.Minute {
 		t.Fatalf("timing configuration = %+v", cfg)
 	}
-	for _, invalid := range []ModuleConfig{
+	for _, invalid := range []orchestration.ControllerConfig{
 		{PollInterval: -time.Second},
 		{ActivityTimeout: -time.Second},
 		{IngestionTimeout: -time.Second},
 	} {
-		if _, err := NewModule(&invalid, workertest.NewRecordingWorker(), nil); err == nil || !strings.Contains(err.Error(), "must not be negative") {
+		if _, err := NewModule(&ModuleConfig{ControllerConfig: invalid}, workertest.NewRecordingWorker(), nil); err == nil || !strings.Contains(err.Error(), "must not be negative") {
 			t.Fatalf("negative timing accepted: %+v, error=%v", invalid, err)
 		}
 	}

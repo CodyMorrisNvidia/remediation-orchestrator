@@ -9,7 +9,6 @@ import (
 	"log/slog"
 	"maps"
 	"slices"
-	"time"
 
 	"go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/workflow"
@@ -26,16 +25,7 @@ const ModuleName = "breakfix"
 // ModuleConfig sets the polling and admission time limits. Zero uses the shared
 // controller defaults; enabling the module requires an explicit configuration table.
 type ModuleConfig struct {
-	PollInterval     time.Duration `toml:"poll_interval" json:"poll_interval"`
-	ActivityTimeout  time.Duration `toml:"activity_timeout" json:"activity_timeout"`
-	IngestionTimeout time.Duration `toml:"ingestion_timeout" json:"ingestion_timeout"`
-}
-
-func (c ModuleConfig) Validate() error {
-	if c.PollInterval < 0 || c.ActivityTimeout < 0 || c.IngestionTimeout < 0 {
-		return fmt.Errorf("breakfix intervals and timeouts must not be negative")
-	}
-	return nil
+	orchestration.ControllerConfig
 }
 
 // Module owns physical-asset admission. The shared controller owns registration,
@@ -59,10 +49,7 @@ func NewModule(config *ModuleConfig, w worker.Worker, runtime *orchestration.Con
 		return nil, err
 	}
 	m := &Module{}
-	controller, err := orchestration.NewController(ModuleName, m, w, orchestration.ControllerConfig{
-		PollInterval:    config.PollInterval,
-		ActivityTimeout: config.ActivityTimeout, IngestionTimeout: config.IngestionTimeout, Runtime: runtime,
-	})
+	controller, err := orchestration.NewController(ModuleName, m, w, config.ControllerConfig, runtime)
 	if err != nil {
 		return nil, err
 	}

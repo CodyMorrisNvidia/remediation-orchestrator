@@ -59,7 +59,7 @@ func factRuntime(t *testing.T) *scriptrt.Runtime {
 	options := []scriptrt.ModuleOptions{scriptrt.WithBuiltin(workflows.NewModule(nil))}
 	for _, name := range []string{"breakfix", "screentest"} {
 		module := &testModule{}
-		controller, err := NewController(name, module, workertest.NewRecordingWorker(), ControllerConfig{})
+		controller, err := NewController(name, module, workertest.NewRecordingWorker(), ControllerConfig{}, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -209,13 +209,13 @@ def runtime_registration():
 }
 
 func TestNewControllerRequiresTypeAndLifecycle(t *testing.T) {
-	if _, err := NewController(" ", &testModule{}, workertest.NewRecordingWorker(), ControllerConfig{}); err == nil {
+	if _, err := NewController(" ", &testModule{}, workertest.NewRecordingWorker(), ControllerConfig{}, nil); err == nil {
 		t.Fatal("NewController accepted an empty orchestration type")
 	}
-	if _, err := NewController("breakfix", nil, workertest.NewRecordingWorker(), ControllerConfig{}); err == nil {
+	if _, err := NewController("breakfix", nil, workertest.NewRecordingWorker(), ControllerConfig{}, nil); err == nil {
 		t.Fatal("NewController accepted a missing lifecycle implementation")
 	}
-	if _, err := NewController("breakfix", &testModule{}, nil, ControllerConfig{}); err == nil {
+	if _, err := NewController("breakfix", &testModule{}, nil, ControllerConfig{}, nil); err == nil {
 		t.Fatal("NewController accepted a missing worker")
 	}
 }
@@ -238,7 +238,7 @@ func TestOnFactSourceAvailability(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		controller, err := NewController("breakfix", &testModule{}, workertest.NewRecordingWorker(), ControllerConfig{})
+		controller, err := NewController("breakfix", &testModule{}, workertest.NewRecordingWorker(), ControllerConfig{}, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -257,7 +257,7 @@ func TestOnFactSourceAvailability(t *testing.T) {
 
 func TestNewControllerRegistersHandlersWithoutRuntime(t *testing.T) {
 	w := workertest.NewRecordingWorker()
-	c, err := NewController("breakfix", &testModule{}, w, ControllerConfig{})
+	c, err := NewController("breakfix", &testModule{}, w, ControllerConfig{}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

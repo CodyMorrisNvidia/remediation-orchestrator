@@ -17,7 +17,10 @@ activity_timeout = "5m"
 ingestion_timeout = "5m"
 ```
 
-Omitted timing fields use these defaults. Configuration enables the module;
+Break-Fix embeds `orchestration.ControllerConfig`, sharing its timing settings
+and validation while keeping runtime dependencies separate. Each tenant can set
+these values independently. Omitted timing fields use these defaults.
+Configuration enables the module;
 scripts must also register triggers through `breakfix.on_fact()`.
 
 ## Provider registration

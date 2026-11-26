@@ -78,13 +78,15 @@ type Controller struct {
 	lifecycle              LaunchLifecycle
 	worker                 worker.Worker
 	config                 ControllerConfig
+	runtime                *ControllerRuntime
 	reconcileFn            temporalutil.ExecuteActivityFunc[struct{}, struct{}]
 	setIngestionDecisionFn temporalutil.ExecuteActivityFunc[ingestionDecisionArgs, Run]
 }
 
 // NewController binds the orchestration type and lifecycle implementation
-// to shared mechanics. Scripts cannot override the type through on_fact arguments.
-func NewController(orchestrationType string, lifecycle LaunchLifecycle, w worker.Worker, config ControllerConfig) (*Controller, error) {
+// to shared mechanics. A nil runtime supports registration-only loading.
+// Scripts cannot override the type through on_fact arguments.
+func NewController(orchestrationType string, lifecycle LaunchLifecycle, w worker.Worker, config ControllerConfig, runtime *ControllerRuntime) (*Controller, error) {
 	if strings.TrimSpace(orchestrationType) == "" {
 		return nil, fmt.Errorf("orchestration type must not be empty")
 	}
@@ -97,11 +99,16 @@ func NewController(orchestrationType string, lifecycle LaunchLifecycle, w worker
 	if err := config.Validate(); err != nil {
 		return nil, err
 	}
+	if runtime != nil {
+		if err := runtime.Validate(); err != nil {
+			return nil, err
+		}
+	}
 	config.applyDefaults()
 	c := &Controller{orchestrationType: orchestrationType, lifecycle: lifecycle, worker: w, config: config}
-	if config.Runtime != nil {
-		runtime := *config.Runtime
-		c.config.Runtime = &runtime
+	if runtime != nil {
+		snapshot := *runtime
+		c.runtime = &snapshot
 	}
 	// Both execution and registration-only builds must expose the same handlers.
 	c.reconcileFn = temporalutil.RegisterActivity(w, c.orchestrationType,
