@@ -106,19 +106,16 @@ func insertScreentestResets(ctx context.Context, db pgConn, createdBy string, ar
 // that spins until its schedule-to-close timeout.
 var ErrResetValidation = errors.New("reset validation failed")
 
-// ResetTest names one screen test a reset clears. WorkflowName may be given with or without
-// the screen test entrypoint prefix; the reset normalizes it before matching history or
-// writing the cutoff. SuiteName, when set, is the suite whose runs the reset clears; it is
-// matched against the history phase_name, since each dispatch suite runs as its own phase named
-// after the suite. The cutoff then applies to that suite alone, since several suites can share
-// one validator
-type ResetTest struct {
+// Test identifies a validator by its script and workflow. SuiteName scopes its
+// history to a dispatch suite when several suites share the same validator.
+// Reset callers may supply WorkflowName with or without the screen test entrypoint prefix.
+type Test struct {
 	ScriptName   string
 	WorkflowName string
 	SuiteName    string
 }
 
-func (t ResetTest) label() string {
+func (t Test) label() string {
 	if t.SuiteName == "" {
 		return t.ScriptName + "/" + t.WorkflowName
 	}
@@ -130,7 +127,7 @@ func (t ResetTest) label() string {
 type ResetPipelineTestsArgs struct {
 	Scope                   PipelineScope
 	Phase                   PhaseType
-	Tests                   []ResetTest
+	Tests                   []Test
 	DomainName              string
 	RackName                string
 	DatacenterNodeIDs       []string
@@ -177,12 +174,12 @@ func ResetPipelineTests(ctx context.Context, db txBeginner, createdBy string, ar
 		return nil, fmt.Errorf("reset pipeline test: %w: domain_name is required for registered pipeline scope", ErrResetValidation)
 	}
 
-	var resettable, unrun []ResetTest
+	var resettable, unrun []Test
 	for _, test := range args.Tests {
 		// normalize here rather than trusting the caller: get_status matches a cutoff against
 		// history by exact string equality, so an unprefixed name would write a row that matches
 		// nothing
-		normalized := ResetTest{
+		normalized := Test{
 			ScriptName:   test.ScriptName,
 			WorkflowName: testnames.NormalizeTestWorkflowName(test.WorkflowName),
 			SuiteName:    strings.TrimSpace(test.SuiteName),
@@ -260,7 +257,7 @@ func ResetPipelineTests(ctx context.Context, db txBeginner, createdBy string, ar
 //
 // Nothing in the reset writes screentest history, so this runs before the reset's transaction
 // opens rather than inside it: a mistyped target fails without locking any projection rows.
-func testTargetHasHistory(ctx context.Context, db pgConn, tenantUUID uuid.UUID, datacenterNodeIDs []string, test ResetTest) (bool, error) {
+func testTargetHasHistory(ctx context.Context, db pgConn, tenantUUID uuid.UUID, datacenterNodeIDs []string, test Test) (bool, error) {
 	var exists bool
 	err := db.QueryRow(ctx, `
 		SELECT EXISTS (
