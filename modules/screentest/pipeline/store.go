@@ -106,16 +106,16 @@ func insertScreentestResets(ctx context.Context, db pgConn, createdBy string, ar
 // that spins until its schedule-to-close timeout.
 var ErrResetValidation = errors.New("reset validation failed")
 
-// Test identifies a validator by its script and workflow. SuiteName scopes its
+// Validator identifies a validator workflow for pipeline evidence. SuiteName scopes its
 // history to a dispatch suite when several suites share the same validator.
 // Reset callers may supply WorkflowName with or without the screen test entrypoint prefix.
-type Test struct {
+type Validator struct {
 	ScriptName   string
 	WorkflowName string
 	SuiteName    string
 }
 
-func (t Test) label() string {
+func (t Validator) label() string {
 	if t.SuiteName == "" {
 		return t.ScriptName + "/" + t.WorkflowName
 	}
@@ -127,7 +127,7 @@ func (t Test) label() string {
 type ResetPipelineTestsArgs struct {
 	Scope                   PipelineScope
 	Phase                   PhaseType
-	Tests                   []Test
+	Tests                   []Validator
 	DomainName              string
 	RackName                string
 	DatacenterNodeIDs       []string
@@ -174,12 +174,12 @@ func ResetPipelineTests(ctx context.Context, db txBeginner, createdBy string, ar
 		return nil, fmt.Errorf("reset pipeline test: %w: domain_name is required for registered pipeline scope", ErrResetValidation)
 	}
 
-	var resettable, unrun []Test
+	var resettable, unrun []Validator
 	for _, test := range args.Tests {
 		// normalize here rather than trusting the caller: get_status matches a cutoff against
 		// history by exact string equality, so an unprefixed name would write a row that matches
 		// nothing
-		normalized := Test{
+		normalized := Validator{
 			ScriptName:   test.ScriptName,
 			WorkflowName: testnames.NormalizeTestWorkflowName(test.WorkflowName),
 			SuiteName:    strings.TrimSpace(test.SuiteName),
@@ -257,7 +257,7 @@ func ResetPipelineTests(ctx context.Context, db txBeginner, createdBy string, ar
 //
 // Nothing in the reset writes screentest history, so this runs before the reset's transaction
 // opens rather than inside it: a mistyped target fails without locking any projection rows.
-func testTargetHasHistory(ctx context.Context, db pgConn, tenantUUID uuid.UUID, datacenterNodeIDs []string, test Test) (bool, error) {
+func testTargetHasHistory(ctx context.Context, db pgConn, tenantUUID uuid.UUID, datacenterNodeIDs []string, test Validator) (bool, error) {
 	var exists bool
 	err := db.QueryRow(ctx, `
 		SELECT EXISTS (
