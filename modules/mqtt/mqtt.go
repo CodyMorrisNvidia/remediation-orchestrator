@@ -71,7 +71,7 @@ func NewModule(cfg *ModuleConfig, w worker.Worker, ss *signalstoremod.Module, lo
 }
 
 // Retain the former schedule workflow so an in-flight run can replay and
-// terminate; the schedule itself starts mqtt/collect after that run finishes.
+// terminate; new schedule runs use the collector launcher.
 func (m *Module) ensureConnectedWorkflow(ctx workflow.Context) error {
 	_, err := m.ensureConnectedFn(ctx, ensureConnectedArgs{}).Get(ctx)
 	return err
@@ -110,14 +110,13 @@ func (m *Module) collectLauncherWorkflow(ctx workflow.Context) error {
 	child, err := m.runtime.tenantExecutor.ExecuteChild(ctx, workflowexec.TenantChildRequest{
 		ID: workflowexec.LogicalID(collectOwnerID),
 		Options: workflow.ChildWorkflowOptions{
-			ParentClosePolicy:     enums.PARENT_CLOSE_POLICY_TERMINATE,
-			WorkflowIDReusePolicy: enums.WORKFLOW_ID_REUSE_POLICY_ALLOW_DUPLICATE,
+			ParentClosePolicy: enums.PARENT_CLOSE_POLICY_TERMINATE,
 		},
 	}, collectWorkflowName, collectorState{})
 	if err != nil {
 		return err
 	}
-	if err := child.GetChildWorkflowExecution().Get(ctx, nil); err != nil {
+	if err := child.Get(ctx, nil); err != nil {
 		var already *temporal.ChildWorkflowExecutionAlreadyStartedError
 		if errors.As(err, &already) {
 			// A recreated schedule must not cancel or take over the live owner.
@@ -125,7 +124,7 @@ func (m *Module) collectLauncherWorkflow(ctx workflow.Context) error {
 		}
 		return err
 	}
-	return child.Get(ctx, nil)
+	return nil
 }
 
 // ScheduleSpecs starts a tenant-scoped launcher on the tenant task queue.

@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/neilotoole/slogt"
 	enums "go.temporal.io/api/enums/v1"
 	"go.temporal.io/sdk/activity"
@@ -24,8 +25,11 @@ import (
 	signalstoremod "github.com/dsx-ai-factory/remediation-orchestrator/modules/signalstore"
 	"github.com/dsx-ai-factory/remediation-orchestrator/modules/workflows"
 	"github.com/dsx-ai-factory/remediation-orchestrator/sdk/scriptrt"
+	"github.com/dsx-ai-factory/remediation-orchestrator/sdk/temporaltest"
+	"github.com/dsx-ai-factory/remediation-orchestrator/sdk/tenantcontext"
 	"github.com/dsx-ai-factory/remediation-orchestrator/sdk/worker"
 	"github.com/dsx-ai-factory/remediation-orchestrator/sdk/worker/workertest"
+	"github.com/dsx-ai-factory/remediation-orchestrator/sdk/workflowexec"
 )
 
 func newTestSignalstoreModule(w worker.Worker) *signalstoremod.Module {
@@ -230,6 +234,170 @@ func TestScheduleSpecs(t *testing.T) {
 	}
 	if action.TaskQueue != "test-queue" {
 		t.Errorf("expected task queue %q, got %q", "test-queue", action.TaskQueue)
+	}
+}
+
+func TestCollectorScheduleRecreationKeepsOneTenantOwner(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
+	defer cancel()
+	tc := temporaltest.GetSharedTemporal(t, temporaltest.WithContextPropagators(tenantcontext.NewPropagator())).GetClient()
+	queue := "mqtt-owner-" + uuid.NewString()
+	tenantUUIDs := map[string]string{"alpha": uuid.NewString(), "beta": uuid.NewString()}
+	executor := workflowexec.NewTenantExecutor(workflowexec.ModeMulti)
+	registrationWorker := worker.NewMockWorker()
+	m, err := NewModule(&ModuleConfig{BrokerURL: "tcp://127.0.0.1:1"}, registrationWorker, newTestSignalstoreModule(registrationWorker), slogt.New(t), WithTenantWorkflowExecutor(executor))
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := worker.NewTemporalWorker(tc, queue)
+	w.RegisterWorkflow(collectLauncherWorkflowName, m.collectLauncherWorkflow)
+	w.RegisterWorkflow(collectWorkflowName, m.collectWorkflow)
+	type collection struct {
+		tenant, workflowID, runID string
+		previous                  collectorState
+	}
+	collected := make(chan collection, 8)
+	w.RegisterActivity(collectActivityName, func(ctx context.Context, previous collectorState) (*collectorState, error) {
+		info := activity.GetInfo(ctx)
+		tenantID := tenantcontext.TenantIDFromActivityContext(ctx)
+		collected <- collection{tenant: tenantID, workflowID: info.WorkflowExecution.ID, runID: info.WorkflowExecution.RunID, previous: previous}
+		if tenantID == "alpha" && len(previous.Topics) == 0 {
+			return &collectorState{Topics: []string{"checkpoint"}}, nil
+		}
+		<-ctx.Done()
+		return nil, ctx.Err()
+	})
+	stop, err := w.Start()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stop()
+
+	newSchedule := func(tenantID string) (string, client.ScheduleHandle) {
+		t.Helper()
+		tenantCtx := tenantcontext.WithTenantIDInContext(tenantcontext.WithTenantUUIDInContext(ctx, tenantUUIDs[tenantID]), tenantID)
+		spec := m.ScheduleSpecs(queue)[0]
+		spec.ID = ""
+		action := *spec.Action.(*client.ScheduleWorkflowAction)
+		action.ID = ""
+		spec.Action = &action
+		id, createErr := executor.CreateOrUpdateSchedule(tenantCtx, tc, workflowexec.TenantScheduleRequest{
+			ID: workflowexec.LogicalID(collectScheduleID), ActionID: workflowexec.LogicalID(collectScheduleID), Options: spec,
+		})
+		if createErr != nil {
+			t.Fatal(createErr)
+		}
+		h := tc.ScheduleClient().GetHandle(tenantCtx, id)
+		t.Cleanup(func() {
+			cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cleanupCancel()
+			_ = h.Delete(cleanupCtx)
+		})
+		return id, h
+	}
+	trigger := func(h client.ScheduleHandle) {
+		t.Helper()
+		if triggerErr := h.Trigger(ctx, client.ScheduleTriggerOptions{}); triggerErr != nil {
+			t.Fatal(triggerErr)
+		}
+	}
+	waitCollection := func(tenantID string) collection {
+		t.Helper()
+		select {
+		case got := <-collected:
+			if got.tenant != tenantID {
+				t.Fatalf("collector tenant = %q, want %q", got.tenant, tenantID)
+			}
+			return got
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+			return collection{}
+		}
+	}
+
+	id, schedule := newSchedule("alpha")
+	trigger(schedule)
+	first := waitCollection("alpha")
+	successor := waitCollection("alpha")
+	if first.workflowID != successor.workflowID || first.runID == successor.runID || len(successor.previous.Topics) != 1 || successor.previous.Topics[0] != "checkpoint" {
+		t.Fatalf("collector Continue-As-New state: first=%+v successor=%+v", first, successor)
+	}
+	firstRun, err := tc.DescribeWorkflowExecution(ctx, first.workflowID, first.runID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parent := firstRun.WorkflowExecutionInfo.ParentExecution
+	if parent == nil {
+		t.Fatal("collector has no attached launcher")
+	}
+	parentRun, err := tc.DescribeWorkflowExecution(ctx, parent.WorkflowId, parent.RunId)
+	if err != nil || parentRun.GetWorkflowExecutionInfo().GetStatus() != enums.WORKFLOW_EXECUTION_STATUS_RUNNING {
+		t.Fatalf("launcher did not wait across child Continue-As-New: status=%v err=%v", parentRun.GetWorkflowExecutionInfo().GetStatus(), err)
+	}
+	if deleteErr := schedule.Delete(ctx); deleteErr != nil {
+		t.Fatal(deleteErr)
+	}
+	owner, err := tc.DescribeWorkflowExecution(ctx, first.workflowID, "")
+	if err != nil || owner.GetWorkflowExecutionInfo().GetStatus() != enums.WORKFLOW_EXECUTION_STATUS_RUNNING {
+		t.Fatalf("schedule deletion stopped the collector: status=%v err=%v", owner.GetWorkflowExecutionInfo().GetStatus(), err)
+	}
+
+	recreatedID, recreated := newSchedule("alpha")
+	if recreatedID != id {
+		t.Fatalf("recreated schedule ID = %q, want %q", recreatedID, id)
+	}
+	trigger(recreated)
+	var duplicateParent client.WorkflowRun
+	deadline := time.Now().Add(10 * time.Second)
+	for duplicateParent == nil && time.Now().Before(deadline) {
+		desc, describeErr := recreated.Describe(ctx)
+		if describeErr != nil {
+			t.Fatal(describeErr)
+		}
+		for _, action := range desc.Info.RecentActions {
+			if result := action.StartWorkflowResult; result != nil {
+				duplicateParent = tc.GetWorkflow(ctx, result.WorkflowID, result.FirstExecutionRunID)
+				break
+			}
+		}
+	}
+	if duplicateParent == nil {
+		t.Fatal("recreated schedule never started its launcher")
+	}
+	if resultErr := duplicateParent.Get(ctx, nil); resultErr != nil {
+		t.Fatalf("duplicate schedule failed instead of yielding: %v", resultErr)
+	}
+	select {
+	case unexpected := <-collected:
+		t.Fatalf("duplicate schedule started another collector: %+v", unexpected)
+	default:
+	}
+	_, otherSchedule := newSchedule("beta")
+	trigger(otherSchedule)
+	other := waitCollection("beta")
+	if other.workflowID == first.workflowID {
+		t.Fatalf("other tenant shared collector %q", other.workflowID)
+	}
+	if cancelErr := tc.CancelWorkflow(ctx, parent.WorkflowId, parent.RunId); cancelErr != nil {
+		t.Fatal(cancelErr)
+	}
+	if resultErr := tc.GetWorkflow(ctx, first.workflowID, "").Get(ctx, nil); resultErr == nil {
+		t.Fatal("child completed normally after attached parent cancellation")
+	}
+	owner, err = tc.DescribeWorkflowExecution(ctx, first.workflowID, "")
+	if err != nil || owner.GetWorkflowExecutionInfo().GetStatus() == enums.WORKFLOW_EXECUTION_STATUS_RUNNING {
+		t.Fatalf("child remained active after parent cancellation: status=%v err=%v", owner.GetWorkflowExecutionInfo().GetStatus(), err)
+	}
+	otherOwner, err := tc.DescribeWorkflowExecution(ctx, other.workflowID, other.runID)
+	if err != nil || otherOwner.GetWorkflowExecutionInfo().GetStatus() != enums.WORKFLOW_EXECUTION_STATUS_RUNNING {
+		t.Fatalf("other tenant collector stopped: status=%v err=%v", otherOwner.GetWorkflowExecutionInfo().GetStatus(), err)
+	}
+	otherParent := otherOwner.WorkflowExecutionInfo.ParentExecution
+	if otherParent == nil {
+		t.Fatal("other tenant collector has no launcher")
+	}
+	if cancelErr := tc.CancelWorkflow(ctx, otherParent.WorkflowId, otherParent.RunId); cancelErr != nil {
+		t.Fatal(cancelErr)
 	}
 }
 
