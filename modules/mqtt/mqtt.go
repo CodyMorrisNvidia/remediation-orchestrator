@@ -4,6 +4,7 @@
 package mqtt
 
 import (
+	"errors"
 	"fmt"
 	"log/slog"
 	"time"
@@ -12,6 +13,7 @@ import (
 	"go.opentelemetry.io/otel/metric"
 	enums "go.temporal.io/api/enums/v1"
 	"go.temporal.io/sdk/client"
+	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/workflow"
 
 	signalstoremod "github.com/dsx-ai-factory/remediation-orchestrator/modules/signalstore"
@@ -19,15 +21,18 @@ import (
 	"github.com/dsx-ai-factory/remediation-orchestrator/sdk/scriptrt"
 	"github.com/dsx-ai-factory/remediation-orchestrator/sdk/temporalutil"
 	"github.com/dsx-ai-factory/remediation-orchestrator/sdk/worker"
+	"github.com/dsx-ai-factory/remediation-orchestrator/sdk/workflowexec"
 )
 
 const (
 	// Keep the schedule ID so an existing tenant schedule is updated in place.
-	collectScheduleID   = "schedule_mqtt_ensure_connected"
-	collectActivityName = "mqtt/collect"
-	collectWorkflowName = collectActivityName
-	legacyWorkflowName  = "ensure_connected"
-	cleanupVersion      = "mqtt-collector-cleanup"
+	collectScheduleID           = "schedule_mqtt_ensure_connected"
+	collectActivityName         = "mqtt/collect"
+	collectWorkflowName         = collectActivityName
+	collectLauncherWorkflowName = "mqtt/launch-collector"
+	collectOwnerID              = "mqtt-collector"
+	legacyWorkflowName          = "ensure_connected"
+	cleanupVersion              = "mqtt-collector-cleanup"
 )
 
 var _ core.ScheduleProvider = (*Module)(nil)
@@ -60,6 +65,7 @@ func NewModule(cfg *ModuleConfig, w worker.Worker, ss *signalstoremod.Module, lo
 	}
 	m.registerActivities(w)
 	w.RegisterWorkflow(collectWorkflowName, m.collectWorkflow)
+	w.RegisterWorkflow(collectLauncherWorkflowName, m.collectLauncherWorkflow)
 	w.RegisterWorkflow(legacyWorkflowName, m.ensureConnectedWorkflow)
 	return m, nil
 }
@@ -95,7 +101,34 @@ func (m *Module) collectWorkflow(ctx workflow.Context, previous collectorState) 
 	return nil, workflow.NewContinueAsNewError(ctx, collectWorkflowName, *current)
 }
 
-// ScheduleSpecs starts one collector workflow for each tenant on its task queue.
+// Each schedule run starts the same tenant-owned child. Waiting on the child
+// keeps the schedule's SKIP overlap policy effective while the collector runs.
+func (m *Module) collectLauncherWorkflow(ctx workflow.Context) error {
+	if m.runtime.tenantExecutor == nil {
+		return fmt.Errorf("mqtt collector requires a tenant workflow executor")
+	}
+	child, err := m.runtime.tenantExecutor.ExecuteChild(ctx, workflowexec.TenantChildRequest{
+		ID: workflowexec.LogicalID(collectOwnerID),
+		Options: workflow.ChildWorkflowOptions{
+			ParentClosePolicy:     enums.PARENT_CLOSE_POLICY_TERMINATE,
+			WorkflowIDReusePolicy: enums.WORKFLOW_ID_REUSE_POLICY_ALLOW_DUPLICATE,
+		},
+	}, collectWorkflowName, collectorState{})
+	if err != nil {
+		return err
+	}
+	if err := child.GetChildWorkflowExecution().Get(ctx, nil); err != nil {
+		var already *temporal.ChildWorkflowExecutionAlreadyStartedError
+		if errors.As(err, &already) {
+			// A recreated schedule must not cancel or take over the live owner.
+			return nil
+		}
+		return err
+	}
+	return child.Get(ctx, nil)
+}
+
+// ScheduleSpecs starts a tenant-scoped launcher on the tenant task queue.
 func (m *Module) ScheduleSpecs(taskQueue string) []client.ScheduleOptions {
 	return []client.ScheduleOptions{{
 		ID:      collectScheduleID,
@@ -105,9 +138,8 @@ func (m *Module) ScheduleSpecs(taskQueue string) []client.ScheduleOptions {
 		},
 		Action: &client.ScheduleWorkflowAction{
 			ID:        collectScheduleID,
-			Workflow:  collectWorkflowName,
+			Workflow:  collectLauncherWorkflowName,
 			TaskQueue: taskQueue,
-			Args:      []any{collectorState{}},
 		},
 	}}
 }

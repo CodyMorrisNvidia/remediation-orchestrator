@@ -222,8 +222,11 @@ func TestScheduleSpecs(t *testing.T) {
 	if !ok {
 		t.Fatal("expected ScheduleWorkflowAction")
 	}
-	if action.Workflow != collectWorkflowName {
-		t.Errorf("expected workflow %q, got %q", collectWorkflowName, action.Workflow)
+	if action.Workflow != collectLauncherWorkflowName {
+		t.Errorf("expected workflow %q, got %q", collectLauncherWorkflowName, action.Workflow)
+	}
+	if len(action.Args) != 0 {
+		t.Errorf("launcher arguments = %v, want none", action.Args)
 	}
 	if action.TaskQueue != "test-queue" {
 		t.Errorf("expected task queue %q, got %q", "test-queue", action.TaskQueue)

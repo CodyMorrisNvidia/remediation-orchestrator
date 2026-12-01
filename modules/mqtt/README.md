@@ -123,6 +123,14 @@ If the broker is exposed with `ssl://` or `tls://`, also configure
 
 ## Delivery and sessions
 
+Each tenant's schedule runs `mqtt/launch-collector`. The launcher starts a
+fixed-ID, tenant-scoped `mqtt/collect` child and waits through its
+Continue-As-New runs. The schedule skips overlapping runs; if the schedule is
+deleted and recreated while a collector remains active, a new launcher yields
+to that child rather than starting or cancelling another one. Pausing or
+deleting the schedule prevents future launches but does not stop its running
+launcher or collector. Cancelling the launcher stops its attached child.
+
 Consuming `on_topic` registers a waiter in signalstore; constructing the event
 source does not. Two workflows waiting on the same filter share one broker
 subscription. The collector discovers filters and reads current waiters again
@@ -261,4 +269,6 @@ config, the dynamic dispatcher cannot find the activity and fails before
 invoking it. New workflows do not schedule cleanup. The former
 `ensure_connected` workflow remains registered so scheduled runs can finish or
 fail rather than stall. Its activity fails non-retryably without opening a broker
-connection. Check running workflows and histories before upgrading.
+connection. Existing timestamped `mqtt/collect` workflows continue on their
+recorded IDs; fixed-ID ownership applies to new launchers, not old broker
+sockets. Check running workflows and histories before upgrading.
