@@ -28,9 +28,15 @@ test.describe('Screen Test Navigation', () => {
             )
             .toBeVisible()
 
-        await screenTests
-            .getByRole('heading', { name: 'Screen Tests', exact: true })
-            .click()
+        if (
+            (await screenTests
+                .locator('nve-accordion')
+                .getAttribute('expanded')) === null
+        ) {
+            await screenTests
+                .getByRole('heading', { name: 'Screen Tests', exact: true })
+                .click()
+        }
 
         await test.step('standard navigation items render as links', async () => {
             for (const { label, path } of [

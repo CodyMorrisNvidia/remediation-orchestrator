@@ -77,3 +77,22 @@ func TestNavigationLayoutValidation(t *testing.T) {
 		}
 	}
 }
+
+func TestNavigationRejectsAmbiguousWireDocuments(t *testing.T) {
+	for _, tc := range []struct{ key, value string }{
+		{"pinned-pages", `{"FormatVersion":1,"pins":[]}`},
+		{"pinned-pages", `{"formatVersion":1,"Pins":[]}`},
+		{"pinned-pages", `{"formatVersion":1,"pins":[],"pins":[]}`},
+		{"pinned-pages", `{"formatVersion":1,"pins":["/history\uFEFF"]}`},
+		{"layout", `{"FormatVersion":1,"position":"top"}`},
+		{"layout", `{"formatVersion":1,"Position":"top"}`},
+		{"layout", `{"formatVersion":1,"position":"top","position":null}`},
+		{"layout", `{"formatVersion":1,"formatVersion":null,"position":"top"}`},
+	} {
+		t.Run(tc.value, func(t *testing.T) {
+			if err := Validate("navigation", tc.key, json.RawMessage(tc.value)); err == nil {
+				t.Errorf("accepted ambiguous document %s", tc.value)
+			}
+		})
+	}
+}

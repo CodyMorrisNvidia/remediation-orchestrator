@@ -156,6 +156,24 @@ test('menu position retries a stale revision without changing the pinned documen
     const saved = layout('side', 1)
     await saved.setPosition('top')
     expect(saved.position).toBe('top')
+    expect(fetchPreference).toHaveBeenCalledTimes(3)
+    expect(fetchPreference).toHaveBeenNthCalledWith(
+        1,
+        '/api/v1/preferences/navigation/layout',
+        expect.objectContaining({
+            method: 'PUT',
+            headers: {
+                'Content-Type': 'application/json',
+                'X-Preference-Revision': '2',
+            },
+            body: JSON.stringify({ formatVersion: 1, position: 'top' }),
+        })
+    )
+    expect(fetchPreference).toHaveBeenNthCalledWith(
+        2,
+        '/api/v1/preferences/navigation/layout',
+        { cache: 'no-store' }
+    )
     expect(fetchPreference).toHaveBeenLastCalledWith(
         '/api/v1/preferences/navigation/layout',
         expect.objectContaining({
@@ -190,4 +208,14 @@ test.each([
     expect(() => {
         return new NavigationLayoutPreferences(JSON.stringify(value), 1)
     }).toThrow()
+})
+
+test('a failed conflict retry retains only the refreshed confirmed pins', async () => {
+    fetchPreference
+        .mockResolvedValueOnce(response(409))
+        .mockResolvedValueOnce(response(200, ['/history', '/script'], 4))
+        .mockResolvedValueOnce(response(500))
+    const saved = preferences(['/history'], 3)
+    await expect(saved.setPinned('/history', false)).rejects.toThrow('500')
+    expect(saved.pins).toEqual(['/history', '/script'])
 })

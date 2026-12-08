@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"html"
 	"html/template"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"reflect"
@@ -103,49 +104,28 @@ func (m MapPage) PageDescription() string {
 	return ""
 }
 
-// RenderTemplate renders an individual template with a shared layout.
-func RenderTemplate(ctx context.Context, individualFS embed.FS, individualTemplate string, w http.ResponseWriter, data PageData) {
-	templates, err := template.New("maestro_htmlutil").Funcs(Funcs(ctx)).ParseFS(layoutFS, "layout/layout.html")
-	if err != nil {
-		http.Error(w, "failed to parse template: "+err.Error(), http.StatusInternalServerError)
-		return
-	}
-
-	templates, err = templates.ParseFS(individualFS, individualTemplate)
-	if err != nil {
-		http.Error(w, "failed to parse template: "+err.Error(), http.StatusInternalServerError)
-		return
-	}
-
-	err = templates.ExecuteTemplate(w, "base", data)
-	if err != nil {
-		http.Error(w, "unable to render template: "+err.Error(), http.StatusInternalServerError)
-		return
-	}
+// Buffer complete pages so a failing preference lookup cannot commit a partial
+// successful response or expose a template error in the page body.
+func RenderTemplate(r *http.Request, individualFS embed.FS, individualTemplate string, w http.ResponseWriter, data PageData) {
+	page, err := RenderTemplateBytes(r.Context(), individualFS, individualTemplate, data)
+	writeRenderedPage(r, w, page, err)
 }
 
-func RenderTemplateWithFuncs(ctx context.Context, individualFS embed.FS, individualTemplate string, w http.ResponseWriter, data PageData, funcs template.FuncMap) {
-	mergedFuncs := Funcs(ctx)
-	for k, v := range funcs {
-		mergedFuncs[k] = v
-	}
+func RenderTemplateWithFuncs(r *http.Request, individualFS embed.FS, individualTemplate string, w http.ResponseWriter, data PageData, funcs template.FuncMap) {
+	page, err := RenderTemplateBytesWithFuncs(r.Context(), individualFS, individualTemplate, data, funcs)
+	writeRenderedPage(r, w, page, err)
+}
 
-	templates, err := template.New("maestro_htmlutil").Funcs(mergedFuncs).ParseFS(layoutFS, "layout/layout.html")
+func writeRenderedPage(r *http.Request, w http.ResponseWriter, page []byte, err error) {
 	if err != nil {
-		http.Error(w, "failed to parse template: "+err.Error(), http.StatusInternalServerError)
+		slog.ErrorContext(r.Context(), "failed to render page", "error", err)
+		// The original request lets the shared renderer preserve background and
+		// HTMX error responses instead of treating every template as a navigation.
+		WriteInternalServerError(w, r, "Unable to render page")
 		return
 	}
-
-	templates, err = templates.ParseFS(individualFS, individualTemplate)
-	if err != nil {
-		http.Error(w, "failed to parse template: "+err.Error(), http.StatusInternalServerError)
-		return
-	}
-
-	err = templates.ExecuteTemplate(w, "base", data)
-	if err != nil {
-		http.Error(w, "unable to render template: "+err.Error(), http.StatusInternalServerError)
-		return
+	if _, err := w.Write(page); err != nil {
+		slog.ErrorContext(r.Context(), "failed to write page", "error", err)
 	}
 }
 

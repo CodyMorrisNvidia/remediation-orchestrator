@@ -304,6 +304,10 @@ test('sidebar width can be dragged, restored, and adjusted with the keyboard', a
     await slider.press('Home')
     await expect.soft(sidebar).toHaveCSS('width', '64px')
     await slider.press('End')
+    await expect(sidebar).toHaveCSS('width', '480px')
+    await page.setViewportSize({ width: 480, height: 900 })
+    await expect.soft(sidebar).toHaveCSS('width', '320px')
+    await page.setViewportSize({ width: 1440, height: 1080 })
     await expect.soft(sidebar).toHaveCSS('width', '480px')
 
     await resizeHandle.dblclick()
@@ -1108,6 +1112,10 @@ test('top navigation keeps every page available through responsive More overflow
     await profile.click()
     await page.getByTestId('menu-position-control').click()
     await position.selectOption('side')
+    await expect(
+        page.getByRole('complementary', { name: 'Side navigation' })
+    ).toBeVisible()
+    await expect(topNav).toBeHidden()
     await profile.click()
     await page.getByTestId('menu-position-control').click()
     await position.selectOption('top')
@@ -1189,9 +1197,12 @@ test('duplicate pinned labels include their parent and simplify after unpinning'
         )
         .toHaveAttribute('href', '/kubernetes/nodes?tenant=default')
     await page.reload()
-    await pinned
-        .getByRole('button', { name: 'Unpin Slurm / Nodes', exact: true })
-        .click()
+    const unpinSlurm = pinned.getByRole('button', {
+        name: 'Unpin Slurm / Nodes',
+        exact: true,
+    })
+    await unpinSlurm.focus()
+    await unpinSlurm.press('Enter')
     await expect
         .soft(pinned.getByRole('link', { name: 'Nodes', exact: true }))
         .toHaveAttribute('href', '/kubernetes/nodes?tenant=default')
@@ -1203,4 +1214,279 @@ test('duplicate pinned labels include their parent and simplify after unpinning'
             })
         )
         .toHaveCount(0)
+})
+
+test('unpinning with the keyboard restores focus to the next pin and then settings', async ({
+    page,
+}) => {
+    await page.goto('/script')
+    const automation = moduleSection(page, 'Automation')
+    const pinned = page.getByRole('region', { name: 'Pinned', exact: true })
+    for (const name of ['Scripts', 'Workflow Runs']) {
+        await automation
+            .getByRole('button', { name: `Pin ${name}`, exact: true })
+            .click()
+        await expect(
+            pinned.getByRole('button', { name: `Unpin ${name}`, exact: true })
+        ).toBeEnabled()
+    }
+    const first = pinned.getByRole('button', {
+        name: 'Unpin Scripts',
+        exact: true,
+    })
+    await first.focus()
+    await first.press('Enter')
+    const remaining = pinned.getByRole('button', {
+        name: 'Unpin Workflow Runs',
+        exact: true,
+    })
+    await expect(remaining).toBeFocused()
+    await remaining.press('Enter')
+    await expect
+        .soft(
+            page.getByRole('button', {
+                name: 'Profile and settings',
+                exact: true,
+            })
+        )
+        .toBeFocused()
+    await expect.soft(pinned.getByRole('link')).toHaveCount(0)
+})
+
+test('failed pin retries render the refreshed server snapshot without the unsaved action', async ({
+    page,
+}) => {
+    await page.goto('/script')
+    let writes = 0
+    await page.route(
+        '**/api/v1/preferences/navigation/pinned-pages*',
+        async function conflictThenFail(route) {
+            if (route.request().method() === 'GET') {
+                await route.fulfill({
+                    status: 200,
+                    contentType: 'application/json',
+                    headers: { 'X-Preference-Revision': '7' },
+                    body: JSON.stringify({
+                        formatVersion: 1,
+                        pins: ['/script'],
+                    }),
+                })
+            } else {
+                writes++
+                await route.fulfill({
+                    status: writes === 1 ? 409 : 500,
+                    body: 'Save failed',
+                })
+            }
+        }
+    )
+    await withExpectedConsoleErrors(
+        page,
+        async function pinWithConflict() {
+            await moduleSection(page, 'Automation')
+                .getByRole('button', { name: 'Pin Workflow Runs', exact: true })
+                .click()
+            await expect(
+                page.getByText('Could not save pinned pages', { exact: true })
+            ).toBeVisible()
+        },
+        {
+            expectedErrors: [
+                /Failed to load resource: the server responded with a status of 409/,
+                /Failed to load resource: the server responded with a status of 500/,
+            ],
+        }
+    )
+    const pinned = page.getByRole('region', { name: 'Pinned', exact: true })
+    await expect
+        .soft(pinned.getByRole('link', { name: 'Scripts', exact: true }))
+        .toBeVisible()
+    await expect
+        .soft(pinned.getByRole('link', { name: 'Workflow Runs', exact: true }))
+        .toHaveCount(0)
+    await expect
+        .soft(
+            moduleSection(page, 'Automation').getByRole('button', {
+                name: 'Pin Workflow Runs',
+                exact: true,
+            })
+        )
+        .toBeEnabled()
+})
+
+test('unavailable pins can be removed to make room without becoming navigation links', async ({
+    page,
+}) => {
+    const paths = Array.from(
+        { length: 128 },
+        function unavailablePath(_, index) {
+            return `/unavailable/${index}`
+        }
+    )
+    const matchScript = function matchScript(url: URL) {
+        return url.pathname === '/script'
+    }
+    await page.route(matchScript, async function savedUnavailablePins(route) {
+        const response = await route.fetch()
+        const body = await response.text()
+        const snapshot = JSON.stringify({
+            formatVersion: 1,
+            pins: paths,
+        }).replaceAll('"', '&quot;')
+        await route.fulfill({
+            response,
+            body: body.replace(
+                /data-preference-pins="[^"]*"/,
+                `data-preference-pins="${snapshot}"`
+            ),
+        })
+    })
+    await page.goto('/script')
+    await page.unroute(matchScript)
+    const pinned = page.getByRole('region', { name: 'Pinned', exact: true })
+    await pinned
+        .getByRole('heading', { name: 'Unavailable pages (128)', exact: true })
+        .click()
+    await expect.soft(pinned.getByRole('link')).toHaveCount(0)
+    await pinned
+        .getByRole('button', {
+            name: 'Remove unavailable pin /unavailable/0',
+            exact: true,
+        })
+        .click()
+    await expect(
+        pinned.getByRole('heading', {
+            name: 'Unavailable pages (127)',
+            exact: true,
+        })
+    ).toBeVisible()
+    await moduleSection(page, 'Automation')
+        .getByRole('button', { name: 'Pin Scripts', exact: true })
+        .click()
+    await expect(
+        pinned.getByRole('link', { name: 'Scripts', exact: true })
+    ).toBeVisible()
+    await page.reload()
+    await expect
+        .soft(
+            pinned.getByRole('heading', {
+                name: 'Unavailable pages (127)',
+                exact: true,
+            })
+        )
+        .toBeVisible()
+    await expect.soft(pinned.getByRole('link')).toHaveCount(1)
+})
+
+test('tenant search stays open when top navigation overflows', async ({
+    page,
+}) => {
+    await page.setViewportSize({ width: 2560, height: 1080 })
+    await page.goto('/script')
+    await page
+        .getByRole('button', { name: 'Profile and settings', exact: true })
+        .click()
+    await page.getByTestId('menu-position-control').click()
+    await page
+        .getByRole('combobox', { name: 'Menu position', exact: true })
+        .selectOption('top')
+    const topNav = page.getByRole('navigation', {
+        name: 'Top modules',
+        exact: true,
+    })
+    await expect(topNav).toBeVisible()
+    await topNav.getByRole('button', { name: /^Switch tenant:/ }).click()
+    const search = page.getByRole('searchbox', {
+        name: 'Search all tenants',
+        exact: true,
+    })
+    await search.fill('default')
+    await page.setViewportSize({ width: 768, height: 1024 })
+    await expect
+        .soft(page.getByLabel('Tenant switcher', { exact: true }))
+        .toHaveCSS('opacity', '1')
+    await expect.soft(search).toHaveValue('default')
+    await expect.soft(search).toBeFocused()
+})
+
+test('More stays reachable without overlapping other controls on a narrow viewport', async ({
+    page,
+}, testInfo) => {
+    await page.goto('/script')
+    await page
+        .getByRole('button', { name: 'Profile and settings', exact: true })
+        .click()
+    await page.getByTestId('menu-position-control').click()
+    await page
+        .getByRole('combobox', { name: 'Menu position', exact: true })
+        .selectOption('top')
+    const topNav = page.getByRole('navigation', {
+        name: 'Top modules',
+        exact: true,
+    })
+    await expect(topNav).toBeVisible()
+    await page.setViewportSize({ width: 320, height: 720 })
+    const more = topNav.getByRole('button', { name: 'More', exact: true })
+    await expect(more).toBeInViewport({ ratio: 1 })
+    const moreBounds = await more.boundingBox()
+    expect(moreBounds).not.toBeNull()
+    for (const control of [
+        topNav.getByRole('button', {
+            name: 'Profile and settings',
+            exact: true,
+        }),
+        topNav.getByRole('button', { name: /^Switch tenant:/ }),
+    ]) {
+        const bounds = await control.boundingBox()
+        expect(bounds).not.toBeNull()
+        const overlaps =
+            moreBounds!.x < bounds!.x + bounds!.width &&
+            moreBounds!.x + moreBounds!.width > bounds!.x &&
+            moreBounds!.y < bounds!.y + bounds!.height &&
+            moreBounds!.y + moreBounds!.height > bounds!.y
+        expect.soft(overlaps).toBe(false)
+    }
+    await more.click()
+    const dropdown = topNav.locator('#top-nav-more-dropdown')
+    await dropdown
+        .getByRole('button', { name: 'Automation', exact: true })
+        .click()
+    await expect
+        .soft(
+            dropdown.getByRole('link', { name: 'Workflow Runs', exact: true })
+        )
+        .toBeVisible()
+    await expect.soft(dropdown).toHaveCSS('opacity', '1')
+    await takeScreenshot(page, testInfo, 'top-nav-narrow-more')
+})
+
+test('touch navigation keeps pin controls visible without hovering', async ({
+    page,
+    browser,
+}, testInfo) => {
+    await page.goto('/script')
+    const context = await browser.newContext({
+        baseURL: new URL(page.url()).origin,
+        hasTouch: true,
+        isMobile: true,
+        viewport: { width: 390, height: 844 },
+    })
+    try {
+        const touch = await context.newPage()
+        await withUserEmail(touch, `${navigationUserEmail(testInfo)}-touch`)
+        await touch.goto('/script')
+        const pin = moduleSection(touch, 'Automation').getByRole('button', {
+            name: 'Pin Scripts',
+            exact: true,
+        })
+        await expect.soft(pin).toHaveCSS('opacity', '1')
+        await pin.tap()
+        const unpin = touch
+            .getByRole('region', { name: 'Pinned', exact: true })
+            .getByRole('button', { name: 'Unpin Scripts', exact: true })
+        await expect.soft(unpin).toHaveCSS('opacity', '1')
+        await takeScreenshot(touch, testInfo, 'touch-pins')
+    } finally {
+        await context.close()
+    }
 })

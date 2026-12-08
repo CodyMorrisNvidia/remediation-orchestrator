@@ -9,6 +9,8 @@ import (
 	"embed"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"html"
 	"html/template"
 	"net/http"
@@ -834,6 +836,74 @@ func TestBuildInfoSeparatesVersionAndCommit(t *testing.T) {
 					!strings.Contains(markup, `href="https://`+repository.module+repository.treePath+revision+`"`) ||
 					!strings.Contains(markup, ">"+displayRevision+"</a") {
 					t.Errorf("build info lost the release version, abbreviated commit, or repository-specific full-SHA link: %s", markup)
+				}
+			})
+		}
+	}
+}
+
+func TestPreferenceRenderFailuresDoNotCommitPartialPages(t *testing.T) {
+	for _, name := range []string{"navigationPreferences", "navigationLayoutPreferences"} {
+		t.Run(name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/page", nil)
+			req.Header.Set("Accept", "text/html")
+			RenderTemplateWithFuncs(req, layoutFS, "layout/layout.html", rec, MapPage{"Title": "partial page must not escape"}, template.FuncMap{name: func() (any, error) { return nil, errors.New("private database failure") }})
+			if rec.Code != http.StatusInternalServerError {
+				t.Errorf("status = %d, want 500", rec.Code)
+			}
+			body := rec.Body.String()
+			if strings.Contains(body, "private database failure") || strings.Contains(body, "partial page must not escape") {
+				t.Errorf("response exposed partial output or failure details: %s", body)
+			}
+			if !strings.Contains(body, "Unable to render page") {
+				t.Errorf("missing safe shared error message: %s", body)
+			}
+		})
+	}
+}
+
+func TestTemplateErrorsPreserveRequestResponseTypes(t *testing.T) {
+	for _, withFuncs := range []bool{false, true} {
+		for _, tc := range []struct {
+			name, method, path, accept, header, value string
+			html                                      bool
+		}{
+			{name: "browser", method: http.MethodGet, path: "/page", accept: "text/html", html: true},
+			{name: "HTMX", method: http.MethodGet, path: "/page", accept: "text/html", header: "HX-Request", value: "true"},
+			{name: "background", method: http.MethodGet, path: "/page", accept: "text/html", header: "Sec-Fetch-Dest", value: "empty"},
+			{name: "JSON", method: http.MethodGet, path: "/page", accept: "application/json"},
+			{name: "API", method: http.MethodGet, path: "/api/v1/page", accept: "text/html"},
+			{name: "mutation", method: http.MethodPost, path: "/page", accept: "text/html"},
+		} {
+			t.Run(fmt.Sprintf("%s/withFuncs=%t", tc.name, withFuncs), func(t *testing.T) {
+				req := httptest.NewRequestWithContext(t.Context(), tc.method, tc.path, nil)
+				req.Header.Set("Accept", tc.accept)
+				if tc.header != "" {
+					req.Header.Set(tc.header, tc.value)
+				}
+				rec := httptest.NewRecorder()
+				if withFuncs {
+					RenderTemplateWithFuncs(req, layoutFS, "missing-template.html", rec, MapPage{}, nil)
+				} else {
+					RenderTemplate(req, layoutFS, "missing-template.html", rec, MapPage{})
+				}
+				if rec.Code != http.StatusInternalServerError {
+					t.Errorf("status = %d, want 500", rec.Code)
+				}
+				wantType := "text/plain; charset=utf-8"
+				if tc.html {
+					wantType = "text/html; charset=utf-8"
+				}
+				if got := rec.Header().Get("Content-Type"); got != wantType {
+					t.Errorf("Content-Type = %q, want %q", got, wantType)
+				}
+				body := rec.Body.String()
+				if !strings.Contains(body, "Unable to render page") || strings.Contains(body, "missing-template.html") {
+					t.Errorf("unsafe error body: %s", body)
+				}
+				if !tc.html && body != "Unable to render page\n" {
+					t.Errorf("background error body = %q", body)
 				}
 			})
 		}

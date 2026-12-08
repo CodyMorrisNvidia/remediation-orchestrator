@@ -23,6 +23,10 @@ export function setupTopNavOverflow(topNav: HTMLElement): () => void {
         // change. Popovers stay mounted so their anchor state survives resizing.
         for (const entry of entries) entry.hidden = false
         more.hidden = false
+        // Reserve the overflow control itself. The surrounding header can wrap
+        // when its controls cannot share a row, keeping every module reachable.
+        const moreWidth = more.getBoundingClientRect().width
+        links.style.setProperty('--top-nav-min-width', `${moreWidth}px`)
         const gap = parseFloat(getComputedStyle(links).columnGap) || 0
         const widths = entries.map(function measureEntry(entry) {
             return entry.getBoundingClientRect().width
@@ -34,7 +38,7 @@ export function setupTopNavOverflow(topNav: HTMLElement): () => void {
             Math.max(0, entries.length - 1) * gap
         let count = entries.length
         if (total > links.clientWidth) {
-            let used = more.getBoundingClientRect().width
+            let used = moreWidth
             count = 0
             for (const width of widths) {
                 if (used + gap + width > links.clientWidth) break
@@ -51,7 +55,7 @@ export function setupTopNavOverflow(topNav: HTMLElement): () => void {
                     return index >= count && entry.contains(active)
                 })
             for (const popover of topNav.querySelectorAll<HTMLElement>(
-                ':popover-open'
+                '[data-top-nav-entry] :popover-open, #top-nav-more-dropdown:popover-open'
             )) {
                 popover.hidePopover()
             }

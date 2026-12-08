@@ -143,13 +143,17 @@ func (s *Store) Save(ctx context.Context, userID, kind, key string, document Doc
 	return nil
 }
 
-// Delete restores absence so future loads use the kind's defaults.
+// Navigation resets must retain revisions so stale tabs cannot overwrite newer
+// choices. Table documents retain their existing absence-based reset contract.
 func (s *Store) Delete(ctx context.Context, userID, kind, key string) error {
 	if err := ValidateKind(kind); err != nil {
 		return err
 	}
 	if err := ValidateKey(key); err != nil {
 		return fmt.Errorf("invalid preference key: %w", err)
+	}
+	if kind == "navigation" {
+		return s.resetNavigation(ctx, userID, key)
 	}
 	_, err := s.pool.Exec(ctx, `DELETE FROM user_preferences WHERE user_id = @user_id AND kind = @kind AND key = @key`, pgx.NamedArgs{"user_id": userID, "kind": kind, "key": key})
 	if err != nil {

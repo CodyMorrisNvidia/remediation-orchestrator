@@ -64,13 +64,13 @@ function setupSideNav(
     function syncWidth(): void {
         const collapsed = panel.hasAttribute('data-collapsed')
         const maxWidth = Math.max(240, Math.min(480, window.innerWidth - 160))
-        expandedWidth = Math.max(240, Math.min(maxWidth, expandedWidth))
-        panel.style.setProperty('--side-nav-width', `${expandedWidth}px`)
+        const displayWidth = Math.max(240, Math.min(maxWidth, expandedWidth))
+        panel.style.setProperty('--side-nav-width', `${displayWidth}px`)
         resizeHandle.max = maxWidth
         // Keep the handle's raw position while dragging across the snap region.
         if (!resizing) {
             resizeHandle.min = 64
-            resizeHandle.valueAsNumber = collapsed ? 64 : expandedWidth
+            resizeHandle.valueAsNumber = collapsed ? 64 : displayWidth
         }
     }
 
@@ -142,13 +142,34 @@ function setupSideNav(
     }
 
     async function savePin(path: string): Promise<void> {
+        const active = document.activeElement
+        const focusedPin =
+            active instanceof HTMLElement && pinnedList.contains(active)
+                ? active
+                : null
+        const previousControls = Array.from(
+            pinnedList.querySelectorAll<HTMLElement>('.side-nav-pin')
+        )
+        const focusIndex = previousControls.indexOf(focusedPin!)
+        let saved = false
         setPinsBusy(true)
         try {
             const pinned = !pins.includes(path)
             await preferences!.setPinned(path, pinned)
             pins = preferences!.pins
             renderPins()
+            saved = true
         } catch (error) {
+            const confirmed = preferences!.pins
+            if (
+                confirmed.length !== pins.length ||
+                confirmed.some((pin, index) => {
+                    return pin !== pins[index]
+                })
+            ) {
+                pins = confirmed
+                renderPins()
+            }
             window.maestro.displayNotification({
                 title: 'Could not save pinned pages',
                 description: String(error),
@@ -156,6 +177,35 @@ function setupSideNav(
             })
         } finally {
             setPinsBusy(false)
+            if (
+                focusedPin &&
+                (document.activeElement === document.body ||
+                    document.activeElement === focusedPin)
+            ) {
+                const controls = Array.from(
+                    pinnedList.querySelectorAll<HTMLElement>('.side-nav-pin')
+                ).filter(function visibleGroup(button) {
+                    return (
+                        button
+                            .closest('nve-accordion')
+                            ?.hasAttribute('expanded') ?? true
+                    )
+                })
+                const unchanged = controls.find(function samePage(button) {
+                    return (
+                        button.closest<HTMLElement>('.side-nav-item')?.dataset
+                            .navPath === path
+                    )
+                })
+                const target = saved
+                    ? controls[Math.min(focusIndex, controls.length - 1)]
+                    : unchanged
+                const stable = panel.querySelector<HTMLElement>(
+                    '[popovertarget="user-menu"]'
+                )!
+                const destination = target ?? stable
+                destination.focus()
+            }
         }
     }
 
@@ -271,6 +321,9 @@ function setupSideNav(
             labelCounts.set(label, (labelCounts.get(label) || 0) + 1)
         }
 
+        const unavailableExpanded = pinnedList
+            .querySelector('.side-nav-unavailable')
+            ?.hasAttribute('expanded')
         pinnedList.replaceChildren()
         for (const path of pins) {
             const source = available.get(path)
@@ -336,6 +389,47 @@ function setupSideNav(
             pinnedList.append(row)
         }
 
+        const unavailable = pins.filter(function unavailablePath(path) {
+            return !available.has(path)
+        })
+        if (unavailable.length) {
+            const group = document.createElement('nve-accordion')
+            group.setAttribute('container', 'flat')
+            group.className = 'side-nav-unavailable'
+            if (unavailableExpanded) group.setAttribute('expanded', '')
+            const header = document.createElement('nve-accordion-header')
+            const heading = document.createElement('h3')
+            heading.setAttribute('slot', 'prefix')
+            heading.setAttribute('nve-text', 'body sm muted')
+            heading.textContent = `Unavailable pages (${unavailable.length})`
+            header.append(heading)
+            group.append(header)
+            const content = document.createElement('nve-accordion-content')
+            for (const path of unavailable) {
+                const row = document.createElement('div')
+                row.className = 'side-nav-item flex min-w-0 items-center gap-2'
+                row.dataset.navPath = path
+                const label = document.createElement('span')
+                label.className = 'min-w-0 flex-1 break-all'
+                label.setAttribute('nve-text', 'body sm muted')
+                label.textContent = path
+                row.append(label)
+                const button = document.createElement('nve-icon-button')
+                button.className = 'side-nav-pin'
+                button.setAttribute('role', 'button')
+                button.setAttribute('icon-name', 'cancel')
+                button.setAttribute('container', 'flat')
+                button.setAttribute('size', 'sm')
+                button.setAttribute(
+                    'aria-label',
+                    `Remove unavailable pin ${path}`
+                )
+                row.append(button)
+                content.append(row)
+            }
+            group.append(content)
+            pinnedList.append(group)
+        }
         markActive(activeSourcePath())
     }
 

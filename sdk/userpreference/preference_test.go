@@ -184,3 +184,52 @@ func TestNavigationLayoutDefaultsAndIsolation(t *testing.T) {
 		t.Errorf("another user's layout = (%+v, %v)", other, err)
 	}
 }
+
+func TestNavigationResetPreservesRevisionOrdering(t *testing.T) {
+	preferenceStore, err := NewStore(dbtest.NewMaestroTestDB(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := t.Context()
+	for _, tc := range []struct{ key, initial string }{
+		{"pinned-pages", `{"formatVersion":1,"pins":["/history"]}`},
+		{"layout", `{"formatVersion":1,"position":"top"}`},
+	} {
+		t.Run(tc.key, func(t *testing.T) {
+			initial := Document{Value: json.RawMessage(tc.initial), Revision: 3}
+			if err := preferenceStore.Save(ctx, "alice@example.com", "navigation", tc.key, initial); err != nil {
+				t.Fatal(err)
+			}
+			if err := preferenceStore.Delete(ctx, "alice@example.com", "navigation", tc.key); err != nil {
+				t.Fatal(err)
+			}
+			reset, found, err := preferenceStore.Load(ctx, "alice@example.com", "navigation", tc.key)
+			if err != nil || !found || reset.Revision != 4 {
+				t.Fatalf("reset = %+v, found = %v, err = %v", reset, found, err)
+			}
+			var defaults struct {
+				Pins     []string
+				Position string
+			}
+			if err := json.Unmarshal(reset.Value, &defaults); err != nil {
+				t.Fatal(err)
+			}
+			if tc.key == "layout" && defaults.Position != "side" {
+				t.Errorf("reset position = %q", defaults.Position)
+			}
+			if tc.key == "pinned-pages" && (defaults.Pins == nil || len(defaults.Pins) != 0) {
+				t.Errorf("reset pins = %v", defaults.Pins)
+			}
+			newer := initial
+			newer.Revision = 5
+			if err := preferenceStore.Save(ctx, "alice@example.com", "navigation", tc.key, newer); err != nil {
+				t.Fatal(err)
+			}
+			stale := initial
+			stale.Revision = 4
+			if err := preferenceStore.Save(ctx, "alice@example.com", "navigation", tc.key, stale); !errors.Is(err, ErrStaleRevision) {
+				t.Errorf("stale save after reset = %v", err)
+			}
+		})
+	}
+}

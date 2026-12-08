@@ -162,9 +162,6 @@
                 --padding: var(--nve-ref-space-xs) var(--nve-ref-space-md);
                 --margin-inline: 0;
             }
-            #top-nav-more {
-                --padding: 0 var(--nve-ref-space-xxs);
-            }
             #top-nav-more[hidden] {
                 display: none;
             }
@@ -277,6 +274,14 @@
             #maestro-side-nav .side-nav-item:focus-within > .side-nav-pin {
                 opacity: 1;
             }
+            #maestro-side-nav .side-nav-unavailable .side-nav-pin {
+                opacity: 1;
+            }
+            @media (hover: none) {
+                #maestro-side-nav .side-nav-pin {
+                    opacity: 1;
+                }
+            }
             #maestro-side-nav .side-nav-children {
                 border-color: var(--nve-ref-border-color-muted);
             }
@@ -315,12 +320,13 @@
             {{else}}
             <nve-page-header
                 id="maestro-top-nav"
+                class="h-auto min-h-12"
                 role="navigation"
                 aria-label="Top modules"
                 hidden
             >
-                <div class="flex w-full min-w-0 items-center gap-2">
-                    <div class="flex min-w-0 max-w-[60%] shrink-0 items-center gap-4">
+                <div class="flex w-full min-w-0 flex-wrap items-center gap-2">
+                    <div class="flex min-w-0 max-w-[60%] items-center gap-4">
                         <div
                             id="top-nav-brand"
                             class="contents"
@@ -332,12 +338,12 @@
                     </div>
                     <div
                         id="top-nav-links"
-                        class="flex min-w-0 flex-1 items-center justify-end gap-1"
+                        class="flex min-w-[var(--top-nav-min-width,0px)] flex-1 items-center justify-end gap-1"
                     >
                         {{range navigation}} {{$item := navigationItem .}}
                         <div
                             data-top-nav-entry
-                            class="shrink-0 [&[hidden]]:hidden [&>nve-button]:[--padding:0_var(--nve-ref-space-xxs)]"
+                            class="shrink-0 [&[hidden]]:hidden"
                         >
                             {{if .Formatter}} {{call .Formatter $item}} {{else if .Children}}
                             <nve-button

@@ -13,6 +13,8 @@ import (
 	"strings"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/jackc/pgx/v5"
 )
 
 // NavigationPreferences retains ordered route paths independently of the current
@@ -35,14 +37,9 @@ func validateNavigation(key string, data json.RawMessage) error {
 }
 
 func validatePinnedPages(data json.RawMessage) error {
-	decoder := json.NewDecoder(bytes.NewReader(data))
-	decoder.DisallowUnknownFields()
 	var preferences NavigationPreferences
-	if err := decoder.Decode(&preferences); err != nil {
+	if err := decodeNavigationPreference(data, &preferences, "pins"); err != nil {
 		return err
-	}
-	if err := decoder.Decode(new(any)); !errors.Is(err, io.EOF) {
-		return errors.New("expected one preference document")
 	}
 	if preferences.FormatVersion != formatVersion {
 		return fmt.Errorf("unsupported navigation preference format version %d", preferences.FormatVersion)
@@ -56,7 +53,7 @@ func validatePinnedPages(data json.RawMessage) error {
 			return errors.New("pins must contain local route paths without fragments")
 		}
 		for _, r := range path {
-			if unicode.IsControl(r) || unicode.IsSpace(r) {
+			if unicode.IsControl(r) || unicode.IsSpace(r) || r == '\uFEFF' {
 				return errors.New("pin paths must not contain whitespace or control characters")
 			}
 		}
@@ -95,14 +92,9 @@ type NavigationLayoutPreferences struct {
 }
 
 func validateNavigationLayout(data json.RawMessage) error {
-	decoder := json.NewDecoder(bytes.NewReader(data))
-	decoder.DisallowUnknownFields()
 	var preferences NavigationLayoutPreferences
-	if err := decoder.Decode(&preferences); err != nil {
+	if err := decodeNavigationPreference(data, &preferences, "position"); err != nil {
 		return err
-	}
-	if err := decoder.Decode(new(any)); !errors.Is(err, io.EOF) {
-		return errors.New("expected one preference document")
 	}
 	if preferences.FormatVersion != formatVersion {
 		return fmt.Errorf("unsupported navigation layout format version %d", preferences.FormatVersion)
@@ -128,4 +120,72 @@ func NavigationLayoutForContext(ctx context.Context) (Document, error) {
 		}
 	}
 	return Document{Value: json.RawMessage(`{"formatVersion":1,"position":"side"}`)}, nil
+}
+
+// JSONB keeps the last duplicate while Go's decoder can keep an earlier value,
+// and Go accepts field-name casing that JavaScript rejects. Validate the wire
+// keys before decoding so an accepted document has the same meaning everywhere.
+func decodeNavigationPreference(data json.RawMessage, destination any, valueKey string) error {
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	opening, err := decoder.Token()
+	if err != nil {
+		return err
+	}
+	if opening != json.Delim('{') {
+		return errors.New("expected a navigation preference object")
+	}
+	seen := make(map[string]bool)
+	for decoder.More() {
+		token, err := decoder.Token()
+		if err != nil {
+			return err
+		}
+		key, ok := token.(string)
+		if !ok || (key != "formatVersion" && key != valueKey) {
+			return fmt.Errorf("unknown navigation preference field %q", key)
+		}
+		if seen[key] {
+			return fmt.Errorf("duplicate navigation preference field %q", key)
+		}
+		seen[key] = true
+		var value json.RawMessage
+		if err := decoder.Decode(&value); err != nil {
+			return err
+		}
+	}
+	if _, err := decoder.Token(); err != nil {
+		return err
+	}
+	if err := decoder.Decode(new(any)); !errors.Is(err, io.EOF) {
+		return errors.New("expected one preference document")
+	}
+	return json.Unmarshal(data, destination)
+}
+
+// Reset writes a new version instead of restoring revision zero, so a stale tab
+// cannot overwrite preferences saved after another tab cleared its navigation.
+func (s *Store) resetNavigation(ctx context.Context, userID, key string) error {
+	var value string
+	switch key {
+	case "pinned-pages":
+		value = `{"formatVersion":1,"pins":[]}`
+	case "layout":
+		value = `{"formatVersion":1,"position":"side"}`
+	default:
+		return fmt.Errorf("unsupported navigation preference key %q", key)
+	}
+	result, err := s.pool.Exec(ctx, `
+  INSERT INTO user_preferences (user_id, kind, key, preferences, revision)
+  VALUES (@user_id, 'navigation', @key, @preferences::jsonb, 1)
+  ON CONFLICT (user_id, kind, key) DO UPDATE
+  SET preferences = EXCLUDED.preferences, revision = user_preferences.revision + 1, updated_at = now()
+  WHERE user_preferences.revision < @max_revision
+ `, pgx.NamedArgs{"user_id": userID, "key": key, "preferences": value, "max_revision": MaxRevision})
+	if err != nil {
+		return fmt.Errorf("reset navigation preferences: %w", err)
+	}
+	if result.RowsAffected() == 0 {
+		return ErrStaleRevision
+	}
+	return nil
 }
