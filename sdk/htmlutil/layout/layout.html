@@ -162,6 +162,10 @@
                 --padding: var(--nve-ref-space-xs) var(--nve-ref-space-md);
                 --margin-inline: 0;
             }
+            #maestro-top-nav {
+                height: auto;
+                min-height: 3rem;
+            }
             #top-nav-more[hidden] {
                 display: none;
             }
@@ -320,7 +324,6 @@
             {{else}}
             <nve-page-header
                 id="maestro-top-nav"
-                class="h-auto min-h-12"
                 role="navigation"
                 aria-label="Top modules"
                 hidden
